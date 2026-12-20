@@ -4,6 +4,7 @@ use crate::mode::Mode;
 use crate::tray::{create_tray, TrayCommand, TrayController};
 use crate::widget::{show_widget, WidgetAction, WidgetState, ABOUT_SIZE, WIDGET_SIZE};
 use eframe::egui;
+use std::collections::BTreeMap;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +18,25 @@ enum BackendEvent {
     RefreshFinished {
         mode: Mode,
         revision: u64,
+    },
+    /// First phase of the agent-mode enable chain: original LIDACTION values
+    /// read from every target scheme. Must reach the config backup before any
+    /// zero is written, so the apply phase is spawned only here.
+    LidCaptureFinished {
+        captured: BTreeMap<String, [u32; 2]>,
+        errors: Vec<String>,
+    },
+    /// Second phase of the enable chain: zeros written, active scheme
+    /// reactivated. This completes the logical enable operation.
+    LidApplyFinished {
+        result: Result<(), String>,
+        elapsed: Duration,
+    },
+    /// Agent-mode disable operation: original values written back.
+    LidRestoreFinished {
+        result: Result<(), String>,
+        vanished: Vec<String>,
+        elapsed: Duration,
     },
 }
 
@@ -34,6 +54,10 @@ pub struct PowerModeApp {
     refresh_in_progress: bool,
     mode_revision: u64,
     current_mode: Mode,
+    /// One LIDACTION worker chain at a time. Rapid toggles need no queue of
+    /// their own: `config.agent_mode` always holds the latest user intent and
+    /// the completion handler simply compares it with the finished operation.
+    lid_op_in_progress: bool,
     widget: WidgetState,
     status_message: Option<String>,
     exit_requested: bool,
@@ -62,6 +86,8 @@ impl PowerModeApp {
             current_mode,
             store.config.show_widget,
             store.config.autostart,
+            store.config.agent_mode,
+            store.config.keep_screen_on,
             tx,
         )?;
         // winit/Windows can physically show a newly created window even when the
@@ -80,7 +106,7 @@ impl PowerModeApp {
             status_message = Some(warning.to_owned());
         }
 
-        Ok(Self {
+        let mut app = Self {
             widget: WidgetState::new(store.config.show_widget),
             store,
             backend,
@@ -95,9 +121,30 @@ impl PowerModeApp {
             refresh_in_progress: false,
             mode_revision: 0,
             current_mode,
+            lid_op_in_progress: false,
             status_message,
             exit_requested: false,
-        })
+        };
+        app.reassert_power_toggles_at_startup();
+        Ok(app)
+    }
+
+    /// Startup re-assertion of the two independent power toggles. The
+    /// execution-state half is dynamic and dies with the process, so it is
+    /// re-applied on this (long-lived UI) thread at every start. The
+    /// persistent LIDACTION half converges through the same worker machinery
+    /// the toggles use: enabled agent mode rewrites and re-captures
+    /// idempotently, while a leftover backup with agent mode off means an
+    /// interrupted restore that is completed now.
+    fn reassert_power_toggles_at_startup(&mut self) {
+        if self.store.config.agent_mode || self.store.config.keep_screen_on {
+            if let Err(err) =
+                crate::execstate::apply(self.store.config.agent_mode, self.store.config.keep_screen_on)
+            {
+                self.status_message = Some(format!("Power assertions unavailable: {err}"));
+            }
+        }
+        self.start_lid_op();
     }
 
     fn process_command(&mut self, ctx: &egui::Context, command: TrayCommand) {
@@ -107,6 +154,9 @@ impl PowerModeApp {
             TrayCommand::ToggleWidget => self.set_widget_visible(ctx, !self.widget.visible),
             TrayCommand::ShowWidget => self.set_widget_visible(ctx, true),
             TrayCommand::ToggleAutostart => self.toggle_autostart(),
+            TrayCommand::ToggleAgentMode => self.set_agent_mode(!self.store.config.agent_mode),
+            TrayCommand::ToggleKeepScreenOn => self.set_keep_screen_on(!self.store.config.keep_screen_on),
+            TrayCommand::DisplayOffNow => self.display_off_now(),
             TrayCommand::OpenConfig => self.open_config(),
             TrayCommand::About => {
                 self.widget.about_open = true;
@@ -240,6 +290,86 @@ impl PowerModeApp {
                 }
                 self.update_tray_mode();
             }
+            BackendEvent::LidCaptureFinished { captured, errors } => {
+                for err in &errors {
+                    crate::logging::log_line(&format!("lid capture: {err}"));
+                }
+                let inserted =
+                    crate::agent::merge_backup(&mut self.store.config.windows.agent_lid_backup, &captured);
+                crate::logging::log_line(&format!(
+                    "lid capture: {} schemes read, {inserted} new backup entries",
+                    captured.len()
+                ));
+                self.save_config();
+                // The apply phase writes zeros exactly to backup-covered
+                // schemes: never to a scheme whose original value is unknown.
+                let schemes: Vec<String> = self
+                    .store
+                    .config
+                    .windows
+                    .agent_lid_backup
+                    .keys()
+                    .cloned()
+                    .collect();
+                if schemes.is_empty() {
+                    self.lid_op_in_progress = false;
+                    let message = "Agent mode: no lid values could be captured; schemes untouched".to_owned();
+                    crate::logging::log_line(&message);
+                    self.status_message = Some(message);
+                    self.continue_lid_ops_if_needed(true);
+                } else {
+                    self.spawn_lid_apply(schemes);
+                }
+            }
+            BackendEvent::LidApplyFinished { result, elapsed } => {
+                self.lid_op_in_progress = false;
+                match &result {
+                    Ok(()) => {
+                        crate::logging::log_line(&format!(
+                            "agent mode lid apply finished in {:.1} ms",
+                            elapsed.as_secs_f64() * 1000.0
+                        ));
+                        self.status_message =
+                            Some("Agent mode on — no sleep, lid close ignored".to_owned());
+                    }
+                    Err(err) => {
+                        crate::logging::log_line(&format!("lid apply failed: {err}"));
+                        self.status_message = Some(format!("Agent mode lid writes failed: {err}"));
+                    }
+                }
+                self.continue_lid_ops_if_needed(true);
+            }
+            BackendEvent::LidRestoreFinished {
+                result,
+                vanished,
+                elapsed,
+            } => {
+                self.lid_op_in_progress = false;
+                for scheme in &vanished {
+                    crate::logging::log_line(&format!(
+                        "lid restore: scheme {scheme} no longer exists; dropping backup entry"
+                    ));
+                    self.store.config.windows.agent_lid_backup.remove(scheme);
+                }
+                match &result {
+                    Ok(()) => {
+                        self.store.config.windows.agent_lid_backup.clear();
+                        crate::logging::log_line(&format!(
+                            "agent mode lid restore finished in {:.1} ms; backup cleared",
+                            elapsed.as_secs_f64() * 1000.0
+                        ));
+                        self.status_message = Some("Agent mode off — lid action restored".to_owned());
+                    }
+                    Err(err) => {
+                        // The backup is deliberately kept: the next startup's
+                        // convergence logic retries the incomplete restore.
+                        crate::logging::log_line(&format!("lid restore incomplete: {err}"));
+                        self.status_message = Some(format!("Lid restore incomplete: {err}"));
+                    }
+                }
+                self.save_config();
+                self.continue_lid_ops_if_needed(false);
+            }
         }
     }
 
@@ -301,6 +431,138 @@ impl PowerModeApp {
         }
         if let Some(tray) = &mut self.tray {
             tray.update_autostart_state(self.store.config.autostart);
+        }
+    }
+
+    fn set_agent_mode(&mut self, enabled: bool) {
+        self.store.config.agent_mode = enabled;
+        self.save_config();
+        // Dynamic half first: instant, in-process and automatically released
+        // with the process. It must run on this long-lived UI thread rather
+        // than on a power worker — execution-state is per-thread state.
+        let apply_result = crate::execstate::apply(enabled, self.store.config.keep_screen_on);
+        if let Some(tray) = &mut self.tray {
+            tray.update_agent_mode_state(enabled);
+        }
+        self.status_message = Some(match (enabled, &apply_result) {
+            (true, Ok(())) => "Agent mode on — no sleep, lid close ignored".to_owned(),
+            (false, Ok(())) => "Agent mode off — restoring lid action".to_owned(),
+            (_, Err(err)) => format!("Agent mode: execution-state failed: {err}"),
+        });
+        // Persistent half: LIDACTION writes through powercfg on a worker thread.
+        self.start_lid_op();
+    }
+
+    fn set_keep_screen_on(&mut self, enabled: bool) {
+        self.store.config.keep_screen_on = enabled;
+        self.save_config();
+        // Pure execution-state feature: no persistent writes exist to revert.
+        let apply_result = crate::execstate::apply(self.store.config.agent_mode, enabled);
+        if let Some(tray) = &mut self.tray {
+            tray.update_keep_screen_on_state(enabled);
+        }
+        self.status_message = Some(match (enabled, &apply_result) {
+            (true, Ok(())) => "Keep screen on".to_owned(),
+            (false, Ok(())) => "Screen timeout restored".to_owned(),
+            (_, Err(err)) => format!("Keep screen on: execution-state failed: {err}"),
+        });
+    }
+
+    fn display_off_now(&mut self) {
+        match crate::execstate::turn_off_display_now() {
+            Ok(()) => self.status_message = Some("Display powering off".to_owned()),
+            Err(err) => {
+                self.status_message = Some(format!("Cannot power off display: {err}"));
+                crate::logging::log_line(&format!("display-off failed: {err}"));
+            }
+        }
+    }
+
+    /// Start the persistent LIDACTION worker chain matching the current
+    /// `config.agent_mode` intent, unless one is already running. There is no
+    /// separate toggle queue: the completion handler re-reads the config,
+    /// so rapid toggles converge on the latest intent automatically.
+    fn start_lid_op(&mut self) {
+        if self.lid_op_in_progress {
+            return;
+        }
+        let enabled = self.store.config.agent_mode;
+        if !enabled && self.store.config.windows.agent_lid_backup.is_empty() {
+            // Already converged: agent mode off and nothing left to restore.
+            return;
+        }
+        self.lid_op_in_progress = true;
+        if enabled {
+            let configured = configured_scheme_guids(&self.store.config.windows);
+            let tx = self.backend_tx.clone();
+            let egui_ctx = self.egui_ctx.clone();
+            let spawn_result = thread::Builder::new()
+                .name("power-mode-lid-capture".to_owned())
+                .spawn(move || {
+                    let (captured, errors) = crate::agent::capture_phase(&configured);
+                    let _ = tx.send(BackendEvent::LidCaptureFinished { captured, errors });
+                    egui_ctx.request_repaint();
+                });
+            if let Err(err) = spawn_result {
+                self.lid_op_in_progress = false;
+                crate::logging::log_line(&format!("lid capture worker spawn failed: {err}"));
+                self.status_message = Some(format!("Agent mode lid capture could not start: {err}"));
+            }
+        } else {
+            self.spawn_lid_restore();
+        }
+    }
+
+    fn spawn_lid_apply(&mut self, schemes: Vec<String>) {
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-lid-apply".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let result = crate::agent::apply_lid_nothing(&schemes);
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::LidApplyFinished { result, elapsed });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.lid_op_in_progress = false;
+            crate::logging::log_line(&format!("lid apply worker spawn failed: {err}"));
+            self.status_message = Some(format!("Agent mode lid apply could not start: {err}"));
+        }
+    }
+
+    fn spawn_lid_restore(&mut self) {
+        let backup = self.store.config.windows.agent_lid_backup.clone();
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-lid-restore".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let (result, vanished) = crate::agent::restore_lid_values(&backup);
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::LidRestoreFinished {
+                    result,
+                    vanished,
+                    elapsed,
+                });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.lid_op_in_progress = false;
+            crate::logging::log_line(&format!("lid restore worker spawn failed: {err}"));
+            self.status_message = Some(format!("Lid action restore could not start: {err}"));
+        }
+    }
+
+    /// After a lid operation chain completes, the system materializes the
+    /// operation's target — not necessarily the latest user intent. When they
+    /// differ the opposite operation starts immediately; otherwise the state
+    /// has converged.
+    fn continue_lid_ops_if_needed(&mut self, finished_enable: bool) {
+        if self.store.config.agent_mode != finished_enable {
+            self.start_lid_op();
         }
     }
 
@@ -392,6 +654,8 @@ impl eframe::App for PowerModeApp {
         let actions = show_widget(
             ui,
             self.current_mode,
+            self.store.config.agent_mode,
+            self.store.config.keep_screen_on,
             self.status_message.as_deref(),
             self.widget.about_open,
             &config_path,
@@ -412,6 +676,15 @@ impl eframe::App for PowerModeApp {
                     self.widget.about_open = false;
                     self.resize_window(&ctx);
                 }
+                WidgetAction::ToggleAgentMode => {
+                    let next = !self.store.config.agent_mode;
+                    self.set_agent_mode(next);
+                }
+                WidgetAction::ToggleKeepScreenOn => {
+                    let next = !self.store.config.keep_screen_on;
+                    self.set_keep_screen_on(next);
+                }
+                WidgetAction::DisplayOffNow => self.display_off_now(),
             }
         }
     }
@@ -430,4 +703,15 @@ impl Drop for PowerModeApp {
         self.flush_pending_widget_position();
         self.save_config();
     }
+}
+
+/// Scheme GUIDs currently recorded for the three PowerMode schemes. Missing
+/// entries (backend initialization never completed) are simply absent; the
+/// lid orchestration still covers a foreign active scheme in that case.
+fn configured_scheme_guids(windows: &crate::config::WindowsConfig) -> Vec<String> {
+    [&windows.eco_scheme, &windows.normal_scheme, &windows.max_scheme]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
 }

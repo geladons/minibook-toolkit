@@ -2,7 +2,7 @@ use crate::mode::Mode;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke};
 use std::time::Instant;
 
-pub const WIDGET_SIZE: [f32; 2] = [338.0, 50.0];
+pub const WIDGET_SIZE: [f32; 2] = [338.0, 74.0];
 pub const ABOUT_SIZE: [f32; 2] = [380.0, 190.0];
 
 #[derive(Debug, Clone)]
@@ -30,11 +30,16 @@ pub enum WidgetAction {
     Hide,
     StartDrag,
     CloseAbout,
+    ToggleAgentMode,
+    ToggleKeepScreenOn,
+    DisplayOffNow,
 }
 
 pub fn show_widget(
     ui: &mut egui::Ui,
     current_mode: Mode,
+    agent_mode: bool,
+    keep_screen_on: bool,
     status_text: Option<&str>,
     about_open: bool,
     config_path: &str,
@@ -92,6 +97,25 @@ pub fn show_widget(
         });
     });
 
+    // Compact second row: the two independent power toggles plus the immediate
+    // display power-off. These are deliberately small chips rather than full
+    // buttons — they are set-and-forget states, not the primary mode control.
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add_space(9.0);
+        if toggle_chip(ui, "Agent", agent_mode, (168, 122, 214)) {
+            actions.push(WidgetAction::ToggleAgentMode);
+        }
+        ui.add_space(5.0);
+        if toggle_chip(ui, "Screen", keep_screen_on, (218, 182, 84)) {
+            actions.push(WidgetAction::ToggleKeepScreenOn);
+        }
+        ui.add_space(5.0);
+        if action_chip(ui, "Display off") {
+            actions.push(WidgetAction::DisplayOffNow);
+        }
+    });
+
     if let Some(status) = status_text {
         ui.add_space(1.0);
         ui.horizontal(|ui| {
@@ -138,6 +162,70 @@ pub fn show_widget(
     }
 
     actions
+}
+
+fn toggle_chip(ui: &mut egui::Ui, label: &str, active: bool, accent_rgb: (u8, u8, u8)) -> bool {
+    let text_width = label.len() as f32 * 5.6;
+    let size = egui::vec2(text_width + 24.0, 17.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let (r, g, b) = accent_rgb;
+    let fill = if active {
+        Color32::from_rgb(r, g, b).gamma_multiply(0.82)
+    } else if response.hovered() {
+        Color32::from_rgba_unmultiplied(r, g, b, 64)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 13)
+    };
+    ui.painter().rect_filled(rect, 7.5, fill);
+    if active {
+        ui.painter().rect_stroke(
+            rect.shrink(0.5),
+            7.5,
+            Stroke::new(0.9, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    // Small state pip on the left: accent dot when the toggle is on.
+    let pip_center = egui::pos2(rect.min.x + 8.5, rect.center().y);
+    let pip_color = if active {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(r, g, b).gamma_multiply(1.1)
+    };
+    ui.painter()
+        .circle_filled(pip_center, if active { 3.0 } else { 2.2 }, pip_color);
+    ui.painter().text(
+        egui::pos2(rect.min.x + 15.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(10.0),
+        if active {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(190)
+        },
+    );
+    response.clicked()
+}
+
+fn action_chip(ui: &mut egui::Ui, label: &str) -> bool {
+    let text_width = label.len() as f32 * 5.6;
+    let size = egui::vec2(text_width + 16.0, 17.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if response.hovered() {
+        Color32::from_rgba_unmultiplied(150, 170, 220, 72)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 13)
+    };
+    ui.painter().rect_filled(rect, 7.5, fill);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(10.0),
+        Color32::from_gray(200),
+    );
+    response.clicked()
 }
 
 fn close_button(ui: &mut egui::Ui) -> bool {

@@ -17,6 +17,9 @@ pub enum TrayCommand {
     ToggleWidget,
     ShowWidget,
     ToggleAutostart,
+    ToggleAgentMode,
+    ToggleKeepScreenOn,
+    DisplayOffNow,
     OpenConfig,
     About,
     Exit,
@@ -31,6 +34,8 @@ struct PreparedTray {
     eco_item: CheckMenuItem,
     normal_item: CheckMenuItem,
     max_item: CheckMenuItem,
+    agent_item: CheckMenuItem,
+    screen_item: CheckMenuItem,
     widget_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     settings_menu: Submenu,
@@ -50,6 +55,8 @@ struct TrayParts {
     normal_item: CheckMenuItem,
     #[allow(dead_code)]
     max_item: CheckMenuItem,
+    agent_item: CheckMenuItem,
+    screen_item: CheckMenuItem,
     widget_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     #[allow(dead_code)]
@@ -57,7 +64,13 @@ struct TrayParts {
 }
 
 impl PreparedTray {
-    fn build(mode: Mode, widget_visible: bool, autostart_enabled: bool) -> Result<Self, String> {
+    fn build(
+        mode: Mode,
+        widget_visible: bool,
+        autostart_enabled: bool,
+        agent_mode: bool,
+        keep_screen_on: bool,
+    ) -> Result<Self, String> {
         let menu = Menu::new();
         let eco_item = CheckMenuItem::with_id("mode.eco", Mode::Eco.menu_hint(), true, mode == Mode::Eco, None);
         let normal_item = CheckMenuItem::with_id(
@@ -68,6 +81,21 @@ impl PreparedTray {
             None,
         );
         let max_item = CheckMenuItem::with_id("mode.max", Mode::Max.menu_hint(), true, mode == Mode::Max, None);
+        let agent_item = CheckMenuItem::with_id(
+            "power.agent_mode",
+            "Agent mode — never sleep, ignore lid close",
+            true,
+            agent_mode,
+            None,
+        );
+        let screen_item = CheckMenuItem::with_id(
+            "power.keep_screen_on",
+            "Keep screen on",
+            true,
+            keep_screen_on,
+            None,
+        );
+        let display_off_item = MenuItem::with_id("power.display_off", "Turn off display now", true, None);
         let widget_item = CheckMenuItem::with_id("widget.toggle", "Show widget", true, widget_visible, None);
 
         let autostart_item = CheckMenuItem::with_id(
@@ -94,6 +122,10 @@ impl PreparedTray {
             &normal_item,
             &max_item,
             &PredefinedMenuItem::separator(),
+            &agent_item,
+            &screen_item,
+            &display_off_item,
+            &PredefinedMenuItem::separator(),
             &widget_item,
             &settings_menu,
             &about_item,
@@ -112,6 +144,8 @@ impl PreparedTray {
             eco_item,
             normal_item,
             max_item,
+            agent_item,
+            screen_item,
             widget_item,
             autostart_item,
             settings_menu,
@@ -136,6 +170,8 @@ impl PreparedTray {
             eco_item: self.eco_item,
             normal_item: self.normal_item,
             max_item: self.max_item,
+            agent_item: self.agent_item,
+            screen_item: self.screen_item,
             widget_item: self.widget_item,
             autostart_item: self.autostart_item,
             settings_menu: self.settings_menu,
@@ -150,6 +186,8 @@ pub struct TrayController {
     mode: Mode,
     widget_visible: bool,
     autostart_enabled: bool,
+    agent_mode: bool,
+    keep_screen_on: bool,
 }
 
 impl TrayController {
@@ -195,7 +233,13 @@ impl TrayController {
     fn recreate(&mut self, mode: Mode) -> Result<(), String> {
         // Build everything fallible first; the current registration is still
         // fully intact at this point.
-        let prepared = PreparedTray::build(mode, self.widget_visible, self.autostart_enabled)?;
+        let prepared = PreparedTray::build(
+            mode,
+            self.widget_visible,
+            self.autostart_enabled,
+            self.agent_mode,
+            self.keep_screen_on,
+        )?;
         // Remove the old registration before re-adding the same GUID. Taking
         // the parts out drops the tray icon, which issues NIM_DELETE.
         drop(self.parts.take());
@@ -238,6 +282,20 @@ impl TrayController {
             parts.autostart_item.set_checked(enabled);
         }
     }
+
+    pub fn update_agent_mode_state(&mut self, enabled: bool) {
+        self.agent_mode = enabled;
+        if let Some(parts) = &self.parts {
+            parts.agent_item.set_checked(enabled);
+        }
+    }
+
+    pub fn update_keep_screen_on_state(&mut self, enabled: bool) {
+        self.keep_screen_on = enabled;
+        if let Some(parts) = &self.parts {
+            parts.screen_item.set_checked(enabled);
+        }
+    }
 }
 
 pub fn create_tray(
@@ -245,11 +303,19 @@ pub fn create_tray(
     initial_mode: Mode,
     widget_visible: bool,
     autostart_enabled: bool,
+    agent_mode: bool,
+    keep_screen_on: bool,
     command_sender: mpsc::Sender<TrayCommand>,
 ) -> Result<TrayController, String> {
     install_event_handlers(egui_ctx, command_sender);
 
-    let prepared = PreparedTray::build(initial_mode, widget_visible, autostart_enabled)?;
+    let prepared = PreparedTray::build(
+        initial_mode,
+        widget_visible,
+        autostart_enabled,
+        agent_mode,
+        keep_screen_on,
+    )?;
     let parts = prepared.register(initial_mode)?;
 
     Ok(TrayController {
@@ -257,6 +323,8 @@ pub fn create_tray(
         mode: initial_mode,
         widget_visible,
         autostart_enabled,
+        agent_mode,
+        keep_screen_on,
     })
 }
 
@@ -274,6 +342,9 @@ fn install_event_handlers(
             "mode.normal" => Some(TrayCommand::SetMode(Mode::Normal)),
             "mode.max" => Some(TrayCommand::SetMode(Mode::Max)),
             "widget.toggle" => Some(TrayCommand::ToggleWidget),
+            "power.agent_mode" => Some(TrayCommand::ToggleAgentMode),
+            "power.keep_screen_on" => Some(TrayCommand::ToggleKeepScreenOn),
+            "power.display_off" => Some(TrayCommand::DisplayOffNow),
             "settings.autostart" => Some(TrayCommand::ToggleAutostart),
             "settings.open_config" => Some(TrayCommand::OpenConfig),
             "app.about" => Some(TrayCommand::About),

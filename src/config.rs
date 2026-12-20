@@ -19,6 +19,13 @@ pub struct Config {
     pub widget_x: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub widget_y: Option<f32>,
+    /// Agent mode: the system must not sleep — neither on idle nor on lid
+    /// close — so GUI and headless agents keep working with the display off.
+    /// Persisted so the assertion is re-applied at every application start.
+    pub agent_mode: bool,
+    /// Keep screen on: the display never powers down on idle. Independent of
+    /// agent mode; combined on top of it when both are enabled.
+    pub keep_screen_on: bool,
     pub windows: WindowsConfig,
     pub hooks: Hooks,
 }
@@ -32,6 +39,8 @@ impl Default for Config {
             widget_always_on_top: false,
             widget_x: None,
             widget_y: None,
+            agent_mode: false,
+            keep_screen_on: false,
             windows: WindowsConfig::default(),
             hooks: Hooks::default(),
         }
@@ -47,6 +56,18 @@ pub struct WindowsConfig {
     pub normal_scheme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_scheme: Option<String>,
+    /// Original LIDACTION (lid close action) AC/DC values captured per scheme
+    /// GUID before agent mode rewrote them to "do nothing". The map is keyed
+    /// by scheme GUID rather than mode so a foreign active scheme covered by
+    /// agent mode is restored just like the three PowerMode schemes. Entries
+    /// are never overwritten once captured: they describe the state before
+    /// agent mode first engaged, and re-capturing after our own writes would
+    /// mistake our zeros for user data. The map is empty when agent mode has
+    /// never run or after a completed restore, so a non-empty map with
+    /// `agent_mode = false` means an interrupted restore that startup
+    /// convergence re-completes.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agent_lid_backup: std::collections::BTreeMap<String, [u32; 2]>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -179,5 +200,46 @@ mod tests {
         assert!(cfg.autostart);
         assert!(!cfg.widget_always_on_top);
         assert!(cfg.windows.eco_scheme.is_none());
+    }
+
+    #[test]
+    fn power_toggles_default_off_and_backup_empty() {
+        let cfg = Config::default();
+        assert!(!cfg.agent_mode);
+        assert!(!cfg.keep_screen_on);
+        assert!(cfg.windows.agent_lid_backup.is_empty());
+    }
+
+    #[test]
+    fn lid_backup_survives_toml_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.agent_mode = true;
+        cfg.windows
+            .agent_lid_backup
+            .insert("05923c5a-bfc7-4f71-baf5-387e5a00c534".to_owned(), [1, 1]);
+        cfg.windows
+            .agent_lid_backup
+            .insert("dc9c4ba4-ddae-4f9c-b6e4-fd78293d3b15".to_owned(), [2, 0]);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert!(parsed.agent_mode);
+        assert!(!parsed.keep_screen_on);
+        assert_eq!(
+            parsed.windows.agent_lid_backup["05923c5a-bfc7-4f71-baf5-387e5a00c534"],
+            [1, 1]
+        );
+        assert_eq!(
+            parsed.windows.agent_lid_backup["dc9c4ba4-ddae-4f9c-b6e4-fd78293d3b15"],
+            [2, 0]
+        );
+    }
+
+    #[test]
+    fn empty_backup_is_not_serialized() {
+        let cfg = Config::default();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!text.contains("agent_lid_backup"));
+        assert!(text.contains("agent_mode = false"));
+        assert!(text.contains("keep_screen_on = false"));
     }
 }

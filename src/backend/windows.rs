@@ -24,6 +24,13 @@ const STANDBY_IDLE_TIMEOUT: &str = "29f6c1db-86da-48c5-9fdb-f2b67b1f44da";
 const SUB_DISK: &str = "0012ee47-9041-4b5d-9b77-535fba8b1442";
 const DISK_IDLE_TIMEOUT: &str = "6738e2c4-e8a5-4a42-b16a-e040e769756e";
 
+pub const SUB_BUTTONS: &str = "4f971e89-eebd-4455-a8de-9e59040e7347";
+/// Lid close action. Index 0 = do nothing, 1 = sleep, 2 = hibernate,
+/// 3 = shut down. Hidden power setting: only `powercfg /qh` surfaces it,
+/// plain `/query` prints nothing for the explicit GUID triple (verified
+/// empirically on the round-3 validation machine).
+pub const LIDACTION: &str = "5ca83367-6e45-459f-a27b-476b1d01c936";
+
 #[derive(Debug, Clone)]
 struct SchemeGuids {
     eco: String,
@@ -300,6 +307,85 @@ fn set_ac_dc(scheme: &str, subgroup: &str, setting: &str, ac: u32, dc: u32) -> R
     Ok(())
 }
 
+/// GUID string of the currently active legacy scheme through the direct FFI,
+/// for worker-thread use without a powercfg subprocess.
+pub fn active_scheme_guid_string() -> Result<String> {
+    powrprof::get_active_scheme()
+        .map(|guid| guid.to_string())
+        .map_err(BackendError::from)
+}
+
+/// Read the lid close action AC/DC indices of one scheme through the hidden-
+/// settings query. Every powercfg subprocess inherits the centralized
+/// `CREATE_NO_WINDOW` flag via `run_powercfg`, so this helper is safe to call
+/// from power worker threads without ever flashing a console.
+pub fn read_lid_action(scheme: &str) -> Result<(u32, u32)> {
+    let output = run_powercfg(&["/qh", scheme, SUB_BUTTONS, LIDACTION])?;
+    parse_lid_indices(&output).ok_or_else(|| {
+        BackendError::from(format!(
+            "could not parse LIDACTION indices for scheme {scheme} from powercfg /qh output: {output:?}"
+        ))
+    })
+}
+
+/// Write both supply branches of the lid close action for one scheme.
+/// The caller is responsible for reactivating the active scheme afterwards;
+/// writes to inactive schemes apply the next time they become active.
+pub fn write_lid_action(scheme: &str, ac: u32, dc: u32) -> Result<()> {
+    set_ac_dc(scheme, SUB_BUTTONS, LIDACTION, ac, dc)
+}
+
+/// True when the scheme GUID is still present in `powercfg /list`. Restore
+/// paths use this to treat a user-deleted scheme as trivially restored
+/// instead of retrying impossible writes forever.
+pub fn scheme_exists(scheme: &str) -> Result<bool> {
+    let output = run_powercfg(&["/list"])?;
+    Ok(output.to_ascii_lowercase().contains(&scheme.to_ascii_lowercase()))
+}
+
+/// Re-assert the currently active scheme so power setting writes performed
+/// after the original activation take effect immediately. The direct FFI
+/// round trip is the same documented call `powercfg /setactive` wraps;
+/// `SCHEME_CURRENT` remains as the defensive subprocess fallback.
+pub fn reactivate_active_scheme() -> Result<()> {
+    let active = powrprof::get_active_scheme().map_err(BackendError::from)?;
+    match powrprof::set_active_scheme(active) {
+        Ok(()) => Ok(()),
+        Err(direct_err) => run_powercfg(&["/setactive", "SCHEME_CURRENT"])
+            .map(|_| ())
+            .map_err(|process_err| {
+                BackendError::from(format!(
+                    "PowerSetActiveScheme re-assert failed: {direct_err}; powercfg fallback failed: {process_err}"
+                ))
+            }),
+    }
+}
+
+/// Parse the `Current AC/DC Power Setting Index` hex lines of a
+/// `powercfg /qh <scheme> <SUB_BUTTONS> <LIDACTION>` query. The possible-value
+/// lines are ignored by keying on the exact `Current` prefixes.
+fn parse_lid_indices(text: &str) -> Option<(u32, u32)> {
+    let mut ac = None;
+    let mut dc = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(value) = trimmed.strip_prefix("Current AC Power Setting Index:") {
+            ac = parse_hex_index(value.trim());
+        } else if let Some(value) = trimmed.strip_prefix("Current DC Power Setting Index:") {
+            dc = parse_hex_index(value.trim());
+        }
+    }
+    match (ac, dc) {
+        (Some(ac), Some(dc)) => Some((ac, dc)),
+        _ => None,
+    }
+}
+
+fn parse_hex_index(text: &str) -> Option<u32> {
+    let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
+    u32::from_str_radix(hex, 16).ok()
+}
+
 fn run_powercfg(args: &[&str]) -> Result<String> {
     let mut command = Command::new("powercfg.exe");
     command.args(args);
@@ -371,6 +457,29 @@ mod tests {
     #[test]
     fn rejects_guid_like_text_with_bad_hex() {
         assert!(extract_guid("zzzzzzzz-f694-41f0-9685-ff5bb260df2e").is_none());
+    }
+
+    #[test]
+    fn parses_lid_indices_from_qh_output() {
+        let text = "Power Scheme GUID: 05923c5a-bfc7-4f71-baf5-387e5a00c534  (PowerMode Eco)\r\n  \
+                    Subgroup GUID: 4f971e89-eebd-4455-a8de-9e59040e7347  (Power buttons and lid)\r\n    \
+                    Power Setting GUID: 5ca83367-6e45-459f-a27b-476b1d01c936  (Lid close action)\r\n      \
+                    Possible Setting Index: 000\r\n      \
+                    Possible Setting Friendly Name: Do nothing\r\n      \
+                    Possible Setting Index: 001\r\n      \
+                    Possible Setting Friendly Name: Sleep\r\n    \
+                    Current AC Power Setting Index: 0x00000001\r\n    \
+                    Current DC Power Setting Index: 0x00000000\r\n";
+        assert_eq!(parse_lid_indices(text), Some((1, 0)));
+    }
+
+    #[test]
+    fn lid_indices_parser_rejects_missing_lines() {
+        assert_eq!(parse_lid_indices("nothing relevant"), None);
+        assert_eq!(
+            parse_lid_indices("Current AC Power Setting Index: 0x00000001"),
+            None
+        );
     }
 
     #[test]
