@@ -14,6 +14,10 @@ Early clean-room implementation (`0.1.0`). Windows is the primary tested platfor
   - orange lightning bolt: Max.
 - Left-clicking the tray icon opens a menu with the three modes; the detected current mode is checked.
 - Switches power mode in one click; latency-sensitive Windows power calls run in-process and off the UI thread.
+- Offers two independent, persistent power toggles in the tray menu and in the widget's compact second row:
+  - **Agent mode** — the system never sleeps: neither on idle nor when the laptop lid is closed. GUI applications and agents keep working; the display is still allowed to power off, which is a power-saving feature, not a bug.
+  - **Keep screen on** — the display never powers down on idle. No persistent system settings are written for this toggle at all.
+- **Turn off display now** menu item and widget chip: blanks the monitor immediately while everything keeps running.
 - Provides an optional frameless floating widget with three mode buttons. It can be dragged, hidden with its close button or a double-click, and remembers its position in the TOML config. The widget does not consume a taskbar slot and uses normal window z-order by default; `widget_always_on_top` is available for users who explicitly want it above other windows.
 - Can start with the operating system at user level:
   - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
@@ -49,6 +53,21 @@ Mode switching updates both. The legacy scheme is activated in-process through `
 The `powrprof` entry points are resolved at runtime with `LoadLibraryA`/`GetProcAddress`; no driver, service, MSR access, administrator elevation, `windows-sys` dependency or bundled Microsoft code is used. Switch execution is moved to a short-lived worker thread so the tray and widget remain responsive while the Windows power service processes the call. Any remaining console subprocesses (`powercfg`, hook shells) are spawned with the Win32 `CREATE_NO_WINDOW` flag, preventing console-window flicker from the GUI process.
 
 The machine-specific verification measurements are in [`AGENT_LOG.md`](AGENT_LOG.md).
+
+### Agent mode and keep screen on (Windows)
+
+The two toggles are orthogonal to the three power modes and to each other. Both are stored in the config file and re-asserted at every application start.
+
+**Agent mode** combines two mechanisms:
+
+1. `SetThreadExecutionState` with `ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED`, applied on the application's long-lived UI thread. Execution-state is per-thread state, so applying it from one of the short-lived power workers would silently lose the assertion when the worker exits; the process-lifetime placement is deliberate. The assertion is dynamic: Windows releases it automatically when the process exits, even on a crash, so nothing can leak. `ES_SYSTEM_REQUIRED` prevents idle sleep. Away mode is best-effort semantics for externally initiated sleep (screen off, system keeps running); it cannot be validated remotely and is documented as such.
+2. Persistent `LIDACTION = 0` ("do nothing") writes in the hidden `SUB_BUTTONS` power subgroup, because lid close is a hardware button that execution-state cannot intercept. The values are written for AC and DC into all three `PowerMode *` schemes — so the behavior survives mode switches — plus a foreign active scheme if one is in use. Before the first write, the original per-scheme values are captured into the config (`windows.agent_lid_backup`); disabling the toggle writes them back and clears the backup. Backup entries are never overwritten once captured, so a crash anywhere in the sequence cannot mistake the application's own zeros for user data; startup convergence completes or re-applies whatever state the config describes. The writes go through `powercfg` on worker threads with `CREATE_NO_WINDOW`, and the active scheme is re-asserted afterwards so the change applies immediately.
+
+**Keep screen on** is purely `SetThreadExecutionState` with `ES_DISPLAY_REQUIRED` added (plus `ES_SYSTEM_REQUIRED`, because a sleeping machine cannot keep its display on). No persistent power settings are written and nothing needs restoration.
+
+**Turn off display now** broadcasts `WM_SYSCOMMAND`/`SC_MONITORPOWER` with lparam 2 — the documented immediate display power-off — without sleeping the system.
+
+The validation machine is a classic S3 (`Standby (S3)`) system; `Standby (S0 Low Power Idle)` is not supported by its firmware, so no Modern Standby semantics apply. The behavioral validation chain (display idle-timeout experiments with power-setting notification monitoring) is recorded in `AGENT_LOG.md`.
 
 ### Linux
 
@@ -174,11 +193,17 @@ show_widget = false
 widget_always_on_top = false
 widget_x = 120.0
 widget_y = 80.0
+agent_mode = false
+keep_screen_on = false
 
 [windows]
 eco_scheme = "..."
 normal_scheme = "..."
 max_scheme = "..."
+# Populated automatically while agent mode is active; original lid close
+# actions awaiting restore. Normally absent/empty.
+# [windows.agent_lid_backup]
+# 05923c5a-.... = [1, 1]
 
 [hooks]
 on_eco = "C:\\Tools\\quiet-profile.cmd"
@@ -217,6 +242,9 @@ Notes:
 ## Limitations and known issues
 
 - Windows mode detection outside the three `PowerMode *` schemes is a presentation heuristic. Clicking a mode always performs an explicit switch.
+- Agent mode, keep screen on and immediate display power-off are implemented for Windows. On Linux the toggles are persisted but currently have no effect; logind inhibitor locks are the natural future implementation.
+- The physical lid-close path cannot be proven remotely: closing the lid requires someone at the machine. What is proven is that `LIDACTION` becomes 0 in all schemes and that Windows reports no error applying it; the end-to-end lid behavior follows documented `powercfg` semantics. See `AGENT_LOG.md`.
+- `ES_AWAYMODE_REQUIRED` is latched without error, but its real-world effect (converting externally initiated sleep into display-off operation) cannot be validated without deliberately sleeping the machine, which is unrecoverable in a remote session.
 - Linux has compile coverage but no runtime hardware validation in this workspace.
 - The autostart-after-relogin path is created and inspectable, but a full reboot/relogin validation was not part of the development-machine test unless explicitly noted in `AGENT_LOG.md`.
 - The floating widget uses an OpenGL (`glow`) window. Very old or broken OpenGL drivers may prevent it from opening; the tray remains the primary interface.
@@ -231,7 +259,7 @@ Notes:
 
 ## Русский раздел
 
-`power-mode` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. На Windows она переключает и классическую схему питания, и современный ползунок Windows 11 через `powrprof`, без драйверов и прав администратора; оставшиеся `powercfg`/hook-процессы скрыты флагом `CREATE_NO_WINDOW`. На Linux используется `powerprofilesctl`. Виджет не занимает место в таскбаре и по умолчанию не находится поверх окон (`widget_always_on_top` включается вручную). Сборка: `cargo build --release`, запуск: `target\release\power-mode.exe`. Подробности измерений и ограничений — в `AGENT_LOG.md`.
+`power-mode` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. На Windows она переключает и классическую схему питания, и современный ползунок Windows 11 через `powrprof`, без драйверов и прав администратора; оставшиеся `powercfg`/hook-процессы скрыты флагом `CREATE_NO_WINDOW`. На Linux используется `powerprofilesctl`. Два независимых переключателя: **Agent mode** — система не спит ни по простою, ни при закрытии крышки (`SetThreadExecutionState` + persistent `LIDACTION=0` с восстановлением исходных значений при выключении), **Keep screen on** — экран никогда не гаснет; оба сохраняются в конфиге и восстанавливаются при старте. Пункт **Turn off display now** гасит монитор немедленно, не прерывая работу. Виджет не занимает место в таскбаре и по умолчанию не находится поверх окон (`widget_always_on_top` включается вручную). Сборка: `cargo build --release`, запуск: `target\release\power-mode.exe`. Подробности измерений и ограничений — в `AGENT_LOG.md`.
 
 ## License
 
