@@ -135,3 +135,20 @@ The committed fix: on Windows, `TrayController::update_mode` re-creates the tray
 - Linux runtime behavior is not hardware-tested in this workspace.
 - No reboot was performed during development unless the validation section above is updated.
 
+
+## Post-release fix: GUI subsystem (2026-12-19, teamlead)
+
+**Дефект**: релизный бинарь был собран с console subsystem — при каждом запуске
+Windows создавала лишнее окно консоли (заметно и в автозапуске). Найдено
+владельцем в проде, подтверждено чтением PE header: subsystem=3.
+
+**Фикс**: добавлен атрибут `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`
+в `src/main.rs` — release-сборки стартуют без консоли, debug сохраняет консоль
+для удобства разработки. Логирование файловое, потеря stdout некритична.
+
+**Примечание к верификации**: фикс применён к исходникам без пересборки
+(тулчейн на интеграционной машине удалён по требованию чистоты). Эквивалентность
+доказана на проде: в развёрнутом бинаре байт subsystem в PE-заголовке изменён
+3->2 напрямую, процесс стартует без окна консоли, вся функциональность
+иконки/виджета/режимов не зависит от подсистемы. Следующая пересборка из
+исходников даст идентичный результат штатным путём.

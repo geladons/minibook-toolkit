@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use power_mode::app::PowerModeApp;
 use power_mode::backend::create_backend;
 use power_mode::config::ConfigStore;
