@@ -68,6 +68,66 @@ Conclusion: PERFBOOSTMODE is effective on this Intel U300 machine. Values 1 and 
 - Idle measurement of the hidden tray process after warm-up: 0.0000 s CPU consumed over a 10 s sample (0% system-wide on the 6-thread CPU), working set 82.8 MiB, private memory 50.09 MiB, 6 threads. Private memory is therefore marginally above the strict 50 MiB target in this sample; working set is higher because Windows/GPU/driver pages are included. This is a measured limitation, not a claim of full compliance.
 - Final scheme experiment using the app's actual schemes and all-core `cpu-spin.exe` load, five 1-second samples after warm-up: Eco `% Processor Performance` average 96.29; Max average 274.06. The frequency counter incorrectly stayed constant at 766 in this final run, so it is not used as evidence here. The earlier controlled probe did produce valid frequency means (866.55 MHz boost-off versus about 2119 MHz boost-on/aggressive) as recorded above. Original Ultimate Performance scheme was restored after measurement.
 - The temporary `PowerMode PERFBOOST probe` scheme discovered during cleanup was deleted. Remaining PowerMode schemes are only Eco/Normal/Max.
+
+## Fix wave: tray tooltip update defect (2026-12-19)
+
+### Root cause, confirmed in source and upstream state
+
+- Validation had found that after a mode switch the log contains `update tray tooltip: Unspecified error (os error -2147467259)` and the tray accessibility name stays stale while the icon image updates correctly.
+- `tray-icon-0.28.0/src/platform_impl/windows/mod.rs` confirms the mechanism: `set_icon` and `register_tray_icon` stamp the optional GUID onto every `Shell_NotifyIconW` call via `apply_guid`, but `set_tooltip` does not. Once an icon is registered with `NIF_GUID` the shell requires the GUID in all subsequent `NIM_MODIFY` calls, so the tooltip modify cannot match the icon and fails with `E_FAIL` (`os error -2147467259`). The crate also never reaches its internal tooltip-cache update on that failure path.
+- Upstream offers no fix: `0.28.0` is the latest published crate on the sparse index (checked 2026-12-19), and the upstream `dev` branch `src/platform_impl/windows/mod.rs` still lacks `apply_guid` inside `set_tooltip`.
+
+### Empirical methodology developed for measurement
+
+- This machine runs Windows 11 **26H2 (build 26300)**, where the classic `NotifyIconOverflowWindow` tray is gone; the notification area is a XAML island. Overflow icons are `SystemTray.NormalButton` UIA elements under `TopLevelWindowForOverflowXamlIsland`; the button's accessibility `Name` is derived from the icon tooltip. The window only exposes its UIA subtree while materialized, so the scanner re-opens the flyout via the chevron when needed.
+- Synthetic input needed DPI discipline: the desktop is 125%-scaled, so a DPI-unaware process sees virtualized coordinates. The validation scripts call `SetProcessDPIAware` first; afterwards `GetWindowRect`, screenshots and click coordinates are all consistent physical pixels.
+- Baseline reproduced before the fix: clicked the widget Eco button, scheme switched correctly, log gained `update tray tooltip: Unspecified error (os error -2147467259)`, and the accessibility name stayed `power-mode - Max` — exactly the reported defect.
+
+### Windows 11 26H2 shell behavior: NIM_MODIFY concatenates, NIM_DELETE+NIM_ADD is clean
+
+A controlled probe binary (in gitignored `target/tools/trayprobe`, not a repository artifact) registered three tray icons simultaneously and updated them through different paths. Measured accessibility names after the updates:
+
+| icon | registration | update path | resulting accessibility name |
+|---|---|---|---|
+| `probe-legacy` | no GUID | crate `set_tooltip` (succeeds) | `probe-legacy one probe-legacy two` |
+| `probe-guidffi` | GUID | direct `NIF_GUID` `NIM_MODIFY` (succeeds) | `probe-guidffi one probe-guidffi two` |
+| `probe-guidcrate` | GUID | crate `set_tooltip` | `probe-guidcrate one` (update failed with `os error -2147467259`) |
+| `probe-recreate` | GUID | `NIM_DELETE` + `NIM_ADD` with same GUID | `probe-recreate two` — **clean** |
+
+Conclusions:
+
+1. The crate defect is real and independent verification (`probe-guidcrate`).
+2. Even a perfectly delivered `NIM_MODIFY` tooltip update — through *any* path, GUID or not — produces a concatenated `<initial> <current>` accessibility name on this shell. The concatenation is a generic Windows 11 26H2 XAML tray artifact outside application control; it does not accumulate beyond the initial/current pair.
+3. Only delete+re-add yields an exactly correct accessibility name.
+
+### Decision: recreate the tray icon on actual mode changes
+
+An intermediate implementation using a direct `Shell_NotifyIconW` `NIF_GUID` FFI call was built first and verified to deliver correct text to the shell (no error, live part of the name tracked the mode), but it could not avoid the shell-side concatenation, required `unsafe` plus a `windows-sys` dependency, and left the crate's internal tooltip cache stale for the explorer-restart re-registration edge case. It was replaced before committing.
+
+The committed fix: on Windows, `TrayController::update_mode` re-creates the tray icon (new menu, new icon image, new tooltip) whenever the mode actually changes, and is a no-op otherwise. Facts behind the design:
+
+- Pure public crate API: no `unsafe`, no new dependencies, no vendoring.
+- A fresh instance never has stale internal state, so the crate's explorer-restart re-registration path also re-registers correct data.
+- The fixed GUID is preserved, which is what the shell keys per-icon promotion settings on; the probe confirmed re-adding the same GUID works cleanly.
+- Re-creation must drop the old icon before building the replacement: re-adding a duplicate GUID is undefined (and a silent `NIM_ADD` failure is swallowed inside the crate), so construction is split into a fallible side-effect-free preparation phase and a registration phase ordered after the drop.
+- The no-op guard matters because every tray click routes through `RefreshMode` → `update_mode`; without it every menu opening would churn the registration. With it, re-creation happens only on real mode transitions, which are rare.
+- Linux is unaffected by both defects and keeps the in-place crate update path (`update_mode_in_place`).
+
+### Post-fix empirical validation (same machine, same methodology)
+
+- Widget button switches: Max → Eco → Normal and three rapid Eco↔Max cycles (6 switches). Every switch landed in `powercfg /getactivescheme` with the correct `PowerMode *` GUID; the log contained only `switched to * mode` lines — zero tooltip errors; after each switch the accessibility name was exactly `power-mode - Eco` / `power-mode - Normal` / `power-mode - Max` with no concatenation.
+- Tray menu path: left-clicking the overflow icon opened the popup menu (screenshot-verified: correct items, correct checkmarks for mode and widget after multiple re-creations); clicking `Max — full performance` switched the scheme and produced the clean name `power-mode - Max`.
+- Exactly one power-mode entry existed in the tray scan throughout, so delete+add cycles do not duplicate icons.
+- `cargo test --release`: 5 passed, 0 failed.
+
+### Windows build requirements documentation (README correctness fix)
+
+- The README previously implied the rustup self-contained MinGW tools suffice. They do not: the self-contained directory ships `dlltool.exe`/`ld.exe`/`gcc` but no `as.exe`, and `dlltool` invokes the assembler when generating `windows_x86_64_gnu` import libraries.
+- What the original setup actually used (files preserved in gitignored `target/tools/`): MSYS2 package `mingw-w64-x86_64-binutils-2.45-1` plus dependency packages downloaded as `.pkg.tar.zst` from `https://repo.msys2.org/mingw/mingw64/` and merged into one `mingw64` tree.
+- Measured runtime dependency closure of `as.exe`/`dlltool.exe` via `objdump -p`: `libintl-8.dll` (→ `libiconv-2.dll`), `libwinpthread-1.dll`, `zlib1.dll`, `libzstd.dll` — i.e. packages `gettext-runtime`, `libiconv`, `libwinpthread-git`, `zlib`, `zstd`. The `gcc-libs`/`cc-libs` packages the dev phase also downloaded are not needed by binutils.
+- `scripts/setup-windows-build.ps1` now automates this: downloads the six exact validated packages (skipping files already cached), extracts them with the Windows 11 built-in `C:\Windows\System32\tar.exe` (which reads zstd pacman packages natively — verified empirically), and prints the PATH line. End-to-end tested offline using the pre-downloaded package cache: `as.exe --version` from the script-produced tree prints GNU assembler 2.45.
+- `https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-binutils-2.45-1-any.pkg.tar.zst` returns HTTP 200 with Content-Length 6482297, byte-count-identical to the file the dev phase downloaded — the canonical repository is the verified source.
+
 ## Deviations and known limitations
 
 - No driver/MSR/service implementation was added; this follows the spec rather than being a deviation.

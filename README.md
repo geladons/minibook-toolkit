@@ -57,22 +57,57 @@ The release profile uses `opt-level = "z"`, thin LTO, one codegen unit, `panic =
 
 ## Build
 
-### Windows host used for development
+### Windows requirements
 
-The project targets `stable-x86_64-pc-windows-gnu`. If the rustup self-contained MinGW tools are not already on `PATH`, include them for the build command:
+The project targets `stable-x86_64-pc-windows-gnu` and needs **no Visual Studio**.
+It does, however, need a complete enough MinGW binutils set on `PATH`, and this is
+a real, easy-to-miss requirement:
 
-```powershell
-$env:PATH = 'C:\Users\MiniBook\.cargo\bin;' +
-  'C:\Users\MiniBook\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained;' +
-  $env:PATH
-cargo build --release
-```
+1. Install rustup with the GNU toolchain:
 
-On a conventional Windows GNU Rust installation where `dlltool.exe` and the linker are already discoverable, this is simply:
+   ```powershell
+   rustup install stable-x86_64-pc-windows-gnu
+   ```
 
-```powershell
-cargo build --release
-```
+2. **The rustup self-contained MinGW directory is not sufficient by itself.**
+   It ships `dlltool.exe`, `ld.exe` and `gcc` but **no `as.exe`**. `dlltool`
+   invokes the assembler at runtime while generating the `windows_x86_64_gnu`
+   import libraries, so the link step fails on a fresh machine with a
+   `dlltool ... CreateProcess` error. You need a full binutils installation —
+   the MSYS2 `mingw-w64-x86_64-binutils` package is the canonical source.
+
+   Either install [MSYS2](https://www.msys2.org/) and run
+   `pacman -S mingw-w64-x86_64-binutils` (its `C:\msys64\mingw64\bin` then
+   contains everything needed), **or** use the repository script, which
+   downloads the exact same packages directly from `repo.msys2.org` without an
+   MSYS2 installation and extracts them into the gitignored `target\tools\`:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\setup-windows-build.ps1
+   ```
+
+   The script uses only Windows' built-in `tar.exe` (which reads the
+   zstd-compressed pacman packages) and caches the downloaded packages, so
+   re-running it is cheap. It is exactly the setup used on the development
+   machine; the precise package versions and runtime DLL dependency analysis
+   are recorded in `AGENT_LOG.md`.
+
+3. Build with both cargo and the binutils on `PATH`:
+
+   ```powershell
+   $env:PATH = "$env:USERPROFILE\.cargo\bin;" +
+     "$PWD\target\tools\msys2-binutils\extracted\mingw64\bin;" +
+     $env:PATH
+   cargo build --release
+   ```
+
+   With a full MSYS2 installation, use `C:\msys64\mingw64\bin` instead of the
+   `target\tools\...` path. Any shell that already resolves `as.exe`/`dlltool.exe`
+   needs nothing but:
+
+   ```powershell
+   cargo build --release
+   ```
 
 The single executable is:
 
