@@ -1,0 +1,305 @@
+use super::{BackendError, PowerBackend, Result};
+use crate::config::WindowsConfig;
+use crate::mode::Mode;
+use std::process::Command;
+
+const BALANCED_SCHEME: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+const POWER_SAVER_SCHEME: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
+const HIGH_PERFORMANCE_SCHEME: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+const ULTIMATE_PERFORMANCE_SCHEME: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
+
+const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
+const PERFBOOSTMODE: &str = "be337238-0d82-4146-a960-4f3749d470c7";
+const PROCTHROTTLEMAX: &str = "bc5038f7-23e0-4960-96da-33abaf5935ec";
+const PROCTHROTTLEMIN: &str = "893dee8e-2bef-41e0-89c6-b55d0929964c";
+const SYSTEM_COOLING_POLICY: &str = "94d3a615-a899-4ac5-ae2b-e4d8f634367f";
+
+const SUB_WIFI: &str = "19cbb8fa-5279-450e-9fac-8a3d5fedd0c1";
+const WIFI_POWER_MODE: &str = "12bbebe6-58d6-4636-95bb-3217ef867c1a";
+
+const SUB_VIDEO: &str = "7516b95f-f776-4464-8c53-06167f40cc99";
+const VIDEO_IDLE_TIMEOUT: &str = "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e";
+const SUB_SLEEP: &str = "238c9fa8-0aad-41ed-83f4-97be242c8f20";
+const STANDBY_IDLE_TIMEOUT: &str = "29f6c1db-86da-48c5-9fdb-f2b67b1f44da";
+const SUB_DISK: &str = "0012ee47-9041-4b5d-9b77-535fba8b1442";
+const DISK_IDLE_TIMEOUT: &str = "6738e2c4-e8a5-4a42-b16a-e040e769756e";
+
+#[derive(Debug, Clone)]
+struct SchemeGuids {
+    eco: String,
+    normal: String,
+    max: String,
+}
+
+impl SchemeGuids {
+    fn for_mode(&self, mode: Mode) -> &str {
+        match mode {
+            Mode::Eco => &self.eco,
+            Mode::Normal => &self.normal,
+            Mode::Max => &self.max,
+        }
+    }
+}
+
+pub struct WindowsPowerBackend {
+    schemes: SchemeGuids,
+}
+
+impl WindowsPowerBackend {
+    /// Create missing schemes idempotently and make the two customized profiles
+    /// converge to their documented settings. `Normal` intentionally remains a
+    /// pristine clone of Balanced.
+    pub fn initialize(config: &mut WindowsConfig) -> Result<Self> {
+        let mut found = scan_powermode_schemes()?;
+
+        for mode in Mode::ALL {
+            let name = mode.scheme_name();
+            if !found.contains_key(name) {
+                let guid = duplicate_balanced()?;
+                run_powercfg(&["/changename", &guid, name])?;
+                found.insert(name.to_owned(), guid);
+            }
+        }
+
+        let schemes = SchemeGuids {
+            eco: take_scheme(&mut found, Mode::Eco)?,
+            normal: take_scheme(&mut found, Mode::Normal)?,
+            max: take_scheme(&mut found, Mode::Max)?,
+        };
+
+        configure_eco(&schemes.eco)?;
+        configure_max(&schemes.max)?;
+
+        config.eco_scheme = Some(schemes.eco.clone());
+        config.normal_scheme = Some(schemes.normal.clone());
+        config.max_scheme = Some(schemes.max.clone());
+
+        Ok(Self { schemes })
+    }
+}
+
+impl PowerBackend for WindowsPowerBackend {
+    fn get_mode(&self) -> Mode {
+        let Ok((guid, display_line)) = active_scheme() else {
+            return Mode::Normal;
+        };
+        let guid_lower = guid.to_ascii_lowercase();
+        if guid_lower == self.schemes.eco {
+            return Mode::Eco;
+        }
+        if guid_lower == self.schemes.normal {
+            return Mode::Normal;
+        }
+        if guid_lower == self.schemes.max {
+            return Mode::Max;
+        }
+
+        // A machine rarely starts life inside one of our schemes. Infer a useful
+        // visual mode for well-known stock schemes instead of leaving the menu
+        // unmarked. Every click still performs an explicit switch, so this is a
+        // presentation heuristic, not a false claim that the scheme is ours.
+        match guid_lower.as_str() {
+            BALANCED_SCHEME => return Mode::Normal,
+            POWER_SAVER_SCHEME => return Mode::Eco,
+            HIGH_PERFORMANCE_SCHEME | ULTIMATE_PERFORMANCE_SCHEME => return Mode::Max,
+            _ => {}
+        }
+
+        let text = display_line.to_lowercase();
+        if text.contains("power saver")
+            || text.contains("energy saver")
+            || text.contains("эконом")
+        {
+            Mode::Eco
+        } else if text.contains("ultimate")
+            || text.contains("high performance")
+            || text.contains("высокая производительность")
+            || text.contains("максимальная производительность")
+        {
+            Mode::Max
+        } else {
+            Mode::Normal
+        }
+    }
+
+    fn set_mode(&self, mode: Mode) -> Result<()> {
+        let wanted = self.schemes.for_mode(mode).to_owned();
+        run_powercfg(&["/setactive", &wanted])?;
+        let (actual, _) = active_scheme()?;
+        if !actual.eq_ignore_ascii_case(&wanted) {
+            return Err(BackendError::from(format!(
+                "powercfg accepted /setactive but active scheme is {actual}, expected {wanted}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn take_scheme(
+    found: &mut std::collections::HashMap<String, String>,
+    mode: Mode,
+) -> Result<String> {
+    found
+        .remove(mode.scheme_name())
+        .map(|guid| guid.to_ascii_lowercase())
+        .ok_or_else(|| BackendError::from(format!("{} disappeared from powercfg /list", mode.scheme_name())))
+}
+
+fn scan_powermode_schemes() -> Result<std::collections::HashMap<String, String>> {
+    let output = run_powercfg(&["/list"])?;
+    let mut result = std::collections::HashMap::new();
+    for line in output.lines() {
+        for mode in Mode::ALL {
+            if line.contains(mode.scheme_name()) {
+                if let Some(guid) = extract_guid(line) {
+                    result.entry(mode.scheme_name().to_owned()).or_insert(guid);
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn duplicate_balanced() -> Result<String> {
+    let output = run_powercfg(&["/duplicatescheme", BALANCED_SCHEME])?;
+    let guids = extract_guids(&output);
+    guids.last().cloned().ok_or_else(|| {
+        BackendError::from(format!(
+            "could not parse duplicated power scheme GUID from powercfg output: {output:?}"
+        ))
+    })
+}
+
+fn active_scheme() -> Result<(String, String)> {
+    let output = run_powercfg(&["/getactivescheme"])?;
+    let first_line = output.lines().next().unwrap_or_default().to_owned();
+    let guid = extract_guid(&first_line).ok_or_else(|| {
+        BackendError::from(format!(
+            "could not parse active power scheme GUID from powercfg output: {output:?}"
+        ))
+    })?;
+    Ok((guid, first_line))
+}
+
+fn configure_eco(scheme: &str) -> Result<()> {
+    // Hardware-verified on the target Intel U300 machine: PERFBOOSTMODE=0 caps
+    // full-load frequency at roughly base clock. Keep max state at 100%; the
+    // boost switch is the mechanism, not an artificial throughput cap.
+    set_both(scheme, SUB_PROCESSOR, PERFBOOSTMODE, 0, 0)?;
+    set_both(scheme, SUB_PROCESSOR, PROCTHROTTLEMIN, 5, 5)?;
+    set_both(scheme, SUB_PROCESSOR, PROCTHROTTLEMAX, 100, 100)?;
+    set_both(scheme, SUB_WIFI, WIFI_POWER_MODE, 3, 3)?;
+    set_both(scheme, SUB_PROCESSOR, SYSTEM_COOLING_POLICY, 0, 0)?;
+
+    // Conservative Eco timeouts, in seconds: quick enough to matter on battery,
+    // deliberately less annoying on AC.
+    set_ac_dc(scheme, SUB_VIDEO, VIDEO_IDLE_TIMEOUT, 300, 180)?;
+    set_ac_dc(scheme, SUB_SLEEP, STANDBY_IDLE_TIMEOUT, 900, 600)?;
+    set_ac_dc(scheme, SUB_DISK, DISK_IDLE_TIMEOUT, 600, 300)?;
+    Ok(())
+}
+
+fn configure_max(scheme: &str) -> Result<()> {
+    // Aggressive turbo; AC minimum state is pinned at the top of the documented
+    // 50-100% range, while DC gets 50% so the mode is aggressive but not absurd.
+    set_both(scheme, SUB_PROCESSOR, PERFBOOSTMODE, 2, 2)?;
+    set_ac_dc(scheme, SUB_PROCESSOR, PROCTHROTTLEMIN, 100, 50)?;
+    set_both(scheme, SUB_PROCESSOR, PROCTHROTTLEMAX, 100, 100)?;
+    set_both(scheme, SUB_WIFI, WIFI_POWER_MODE, 0, 0)?;
+    set_both(scheme, SUB_PROCESSOR, SYSTEM_COOLING_POLICY, 1, 1)?;
+    Ok(())
+}
+
+fn set_both(scheme: &str, subgroup: &str, setting: &str, ac: u32, dc: u32) -> Result<()> {
+    set_ac_dc(scheme, subgroup, setting, ac, dc)
+}
+
+fn set_ac_dc(scheme: &str, subgroup: &str, setting: &str, ac: u32, dc: u32) -> Result<()> {
+    run_powercfg(&[
+        "/setacvalueindex",
+        scheme,
+        subgroup,
+        setting,
+        &ac.to_string(),
+    ])?;
+    run_powercfg(&[
+        "/setdcvalueindex",
+        scheme,
+        subgroup,
+        setting,
+        &dc.to_string(),
+    ])?;
+    Ok(())
+}
+
+fn run_powercfg(args: &[&str]) -> Result<String> {
+    let output = Command::new("powercfg.exe")
+        .args(args)
+        .output()
+        .map_err(|err| BackendError::from(format!("failed to start powercfg.exe: {err}")))?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        if !text.ends_with('\n') && !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    if !output.status.success() {
+        return Err(BackendError::from(format!(
+            "powercfg {} failed with {}: {}",
+            args.join(" "),
+            output.status,
+            text.trim()
+        )));
+    }
+    Ok(text)
+}
+
+fn extract_guid(text: &str) -> Option<String> {
+    extract_guids(text).into_iter().next()
+}
+
+fn extract_guids(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut result = Vec::new();
+    if bytes.len() < 36 {
+        return result;
+    }
+    for start in 0..=bytes.len() - 36 {
+        let candidate = &bytes[start..start + 36];
+        if candidate[8] != b'-'
+            || candidate[13] != b'-'
+            || candidate[18] != b'-'
+            || candidate[23] != b'-'
+        {
+            continue;
+        }
+        if candidate
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit())
+        {
+            result.push(String::from_utf8_lossy(candidate).to_ascii_lowercase());
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_lowercase_guid() {
+        let text = "Power Scheme GUID: DC9C4BA4-DDAE-4F9C-B6E4-FD78293D3B15  (Ultimate Performance)";
+        assert_eq!(
+            extract_guid(text).as_deref(),
+            Some("dc9c4ba4-ddae-4f9c-b6e4-fd78293d3b15")
+        );
+    }
+
+    #[test]
+    fn rejects_guid_like_text_with_bad_hex() {
+        assert!(extract_guid("zzzzzzzz-f694-41f0-9685-ff5bb260df2e").is_none());
+    }
+}

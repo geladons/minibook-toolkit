@@ -1,0 +1,33 @@
+[package]
+name = "power-mode"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A lightweight tray utility for switching Eco, Normal and Max power modes"
+default-run = "power-mode"
+
+[dependencies]
+# Platform config directories without hand-rolled OS-specific path logic.
+dirs = "7.0"
+# TOML is the documented user-facing configuration format; serde keeps parsing strict.
+serde = { version = "1.0", features = ["derive"] }
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse", "display"] }
+# Cross-platform tray menus/icons from the Tauri ecosystem.
+# The pure-Rust KSNI backend is used on Linux so the crate can compile without GTK development libraries.
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
+# egui/eframe with the lightweight OpenGL backend. WGPU, clipboard and accessibility
+# integrations are deliberately disabled to keep download size, build time and binary size down.
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+
+[target.'cfg(windows)'.dependencies]
+# Small, focused binding used only for the per-user Run registry key.
+winreg = "0.56"
+
+[profile.release]
+# The UI is event-driven and computationally trivial, so optimize for size rather than peak speed.
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
