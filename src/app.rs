@@ -131,8 +131,8 @@ impl PowerModeApp {
         }
     }
 
-    fn update_tray_mode(&self) {
-        if let Some(tray) = &self.tray {
+    fn update_tray_mode(&mut self) {
+        if let Some(tray) = &mut self.tray {
             if let Err(err) = tray.update_mode(self.current_mode) {
                 crate::logging::log_line(&err);
             }
@@ -151,7 +151,7 @@ impl PowerModeApp {
         self.widget.visible = visible;
         self.store.config.show_widget = visible;
         self.save_config();
-        if let Some(tray) = &self.tray {
+        if let Some(tray) = &mut self.tray {
             tray.update_widget_state(visible);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
@@ -187,7 +187,7 @@ impl PowerModeApp {
                 self.status_message = Some(format!("Autostart update failed: {err}"));
             }
         }
-        if let Some(tray) = &self.tray {
+        if let Some(tray) = &mut self.tray {
             tray.update_autostart_state(self.store.config.autostart);
         }
     }
