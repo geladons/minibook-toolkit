@@ -152,3 +152,92 @@ Windows создавала лишнее окно консоли (заметно 
 3->2 напрямую, процесс стартует без окна консоли, вся функциональность
 иконки/виджета/режимов не зависит от подсистемы. Следующая пересборка из
 исходников даст идентичный результат штатным путём.
+
+## Round 2: console flicker, switch latency, Windows 11 overlay and widget behavior (2026-12-20)
+
+### Validation environment and measurement method
+
+- Same Windows 11 26H2 machine, 125% desktop scaling, ordinary non-elevated user session; no UAC prompt was used or requested. The production process was stopped for the duration of the tests. The original `%APPDATA%\power-mode\config.toml` and log were copied to gitignored `target/tools/runtime-backup/` before runtime experiments.
+- Runtime validation used the gitignored `target/tools/R2ValidationHarness.exe`: UI Automation for taskbar/tray facts, physical-pixel mouse input after `SetProcessDPIAware`, direct `powrprof` P/Invoke readbacks, and low-overhead polling of `HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\ActivePowerScheme` for timing. The registry value is used only by the harness to avoid measurement overhead; the product reads the scheme through `PowerGetActiveScheme` and does not depend on that registry key.
+- Console-window validation used the gitignored `target/tools/ConsoleWindowMonitor.exe`, a global `SetWinEventHook` monitor for `EVENT_OBJECT_CREATE`/`EVENT_OBJECT_SHOW` on both `ConsoleWindowClass` and Windows 11's `PseudoConsoleWindow` class.
+
+### Root causes confirmed and implementation decisions
+
+1. **Console flicker:** every `powercfg.exe`/`cmd.exe` child of a GUI process can cause Windows to allocate a console. The implementation now centralizes `CREATE_NO_WINDOW` (`0x08000000`) in `src/process.rs` and applies it to every Windows process spawn in the repository. Audit result: production spawns are only `powercfg.exe` in `src/backend/windows.rs`, the hook shell in `src/hooks.rs`, and `notepad.exe`/`xdg-open` in `src/app.rs`; Windows console-capable paths go through the helper. Linux process spawning has no console-window equivalent.
+2. **Startup cascade:** Eco+Max scheme customization is 26 `powercfg` write calls (16 Eco + 10 Max). They are now skipped when the scheme GUIDs found in `powercfg /list` match the GUIDs already recorded in the config. Missing schemes are still duplicated/created idempotently, so first install and deletion repair still work. Normal remains a pristine Balanced clone.
+3. **Latency-critical subprocesses:** the click path no longer requires `powercfg`. `src/backend/powrprof.rs` runtime-binds `powrprof.dll` with `LoadLibraryA`/`GetProcAddress` because the GNU toolchain has no powrprof import library. It uses `PowerSetActiveScheme` for the legacy scheme and the UserConfigured AC/DC overlay APIs for the modern Windows 11 slider. A hidden `powercfg /setactive` fallback remains only if the direct FFI activation itself fails.
+4. **UI blocking:** `PowerBackend` is now `Send + Sync`, shared as `Arc`, and mode changes/refreshes run on short-lived worker threads. Rapid clicks are coalesced through one queued latest request rather than racing concurrent writes to the power service. Hook launching happens after the power result and is itself non-blocking.
+5. **Widget shell behavior:** the eframe viewport is created with the inverse egui 0.38 taskbar API `.with_taskbar(false)` (translated by egui-winit to skip-taskbar behavior) and `WindowLevel::Normal` by default. `widget_always_on_top` in config selects `WindowLevel::AlwaysOnTop` only when explicitly set.
+
+### `powrprof` API empirical facts (no admin)
+
+- `PowerGetActiveScheme`, `PowerSetActiveScheme`, `PowerGetUserConfiguredACPowerMode`, `PowerGetUserConfiguredDCPowerMode`, `PowerSetUserConfiguredACPowerMode` and `PowerSetUserConfiguredDCPowerMode` all returned `rc=0` in the ordinary user session. No administrator elevation is needed on this machine for these UserConfigured overlay writes.
+- `PowerSetActiveScheme` probe, nine scheme transitions with direct readback: mean **216.741 ms**, min **100.473 ms**, max **381.787 ms**; every `PowerGetActiveScheme` readback matched the requested GUID.
+- Overlay pair writes (AC+DC), 15 pairs across all three overlay GUIDs: mean **315.859 ms**, min **265.744 ms**, max **353.913 ms**. These are not trivial local memory writes; they are power-service round trips.
+- Combined sequential scheme+AC+DC writes, nine transitions: mean **333.4 ms**, min **114.3 ms**, max **642.5 ms**. Fully parallelizing the three FFI calls did **not** help: mean **337.2 ms**, min **101.0 ms**, max **557.1 ms**. The implementation therefore keeps the simpler sequential order, with the legacy scheme first because the acceptance metric is time to scheme application.
+- The artificial tight-loop combined benchmark sometimes exceeded 500 ms on the first Eco transition. That is a Windows power-service cost, not UI-thread blocking. Real application measurements below were below 500 ms in normal desktop conditions; one stress rerun during a parallel full Linux compile produced a 501.1 ms backend Eco sample and a 537.2 ms external overlay observation. This worst-case sensitivity is documented honestly rather than hidden.
+
+### Console-window elimination: monitor self-test and runtime result
+
+Monitor self-test first proved the detector cannot trivially miss the relevant windows:
+
+- visible `cmd.exe` spawn (`creation flags=0`): `PseudoConsoleWindow` create event at 12:26:27.282 (`visible=False`) followed by show event at 12:26:27.388 (`visible=True`);
+- hidden `cmd.exe` spawn with `CREATE_NO_WINDOW` (`0x08000000`): process created successfully, and **no console-window event at all**.
+
+The runtime monitor was then started before the fixed development binary. It covered application startup, widget mode clicks, tray-menu switches, hook execution, drag/hide/show operations and repeated validation cycles. Hooks were deliberately configured as `ping.exe -n 2 127.0.0.1 >nul` for Eco/Normal/Max so a real console executable ran inside the hook shell. Before monitor shutdown, the log content after all tests was only:
+
+```text
+12:33:08.346 monitor-start hook=18089561 selftest=False
+```
+
+Thus the measured count of created/shown console windows was **zero** for startup, mode clicks, tray operations and hooks. Absence of events is meaningful here because the self-test produced events for an otherwise identical visible spawn.
+
+### Switch latency: before/after measurements
+
+Baseline model of the round-1 click path on this machine (three `powercfg` round trips: `/setactive`, verification `/getactivescheme`, and the app's immediate `get_mode` read):
+
+- old-equivalent: mean **516.7 ms**, min **360.5 ms**, max **685.0 ms** (9 samples);
+- `powercfg /setactive` alone: mean **337.2 ms**, min **213.9 ms**, max **445.7 ms** (9 samples).
+
+Final idle-desktop widget validation (`target/tools/r2-clickmodes-ui-final.log`; physical mouse clicks, hooks enabled, overlay GUIDs read back with `PowerGetUserConfiguredAC/DC`):
+
+| click | active scheme observed | scheme application time | both overlay readbacks correct | backend `set_mode` total | UI probes |
+|---|---:|---:|---:|---:|---:|
+| Eco | `05923c5a-bfc7-4f71-baf5-387e5a00c534` | **111.7 ms** | **476.4 ms**; AC=DC=`961cc777-2547-4f9d-8174-7d86181b8a7a` | **383.7 ms** | 4 samples, 0 timeouts |
+| Normal | `a8e7da3f-017c-45d9-b7a8-a89e8268d365` | **128.6 ms** | **339.5 ms**; AC=DC=`00000000-0000-0000-0000-000000000000` | **226.7 ms** | 4 samples, 0 timeouts |
+| Max | `82689121-6cfa-49e2-8f49-1ae85c87817d` | **129.0 ms** | **209.7 ms**; AC=DC=`ded574b5-45a0-4f42-8737-46345c09c238` | **101.0 ms** | 4 samples, 0 timeouts |
+
+Additional UI responsiveness probe (`target/tools/r2-uiprobe-final.log`): after a real Eco click, 54 `WM_NULL` round trips over 900 ms had **0 timeouts**; worst response time **22.4 ms**. A first cold probe immediately after process/input warm-up had one 64 ms response, after which three consecutive runs were 0 timeouts with maxima 19.5/17.0/18.5 ms. Even the cold worst case is a frame hitch, not the former multi-hundred-ms powercfg freeze.
+
+Tray path: popup items were present within **693.4 ms** by UI Automation enumeration (an upper bound that includes the cost of scanning the desktop UIA tree); clicking Eco applied the scheme in **336.5 ms**. The tray menu therefore opens and switches within the required budget on this machine.
+
+### Windows 11 power-mode overlay readback facts
+
+Runtime application clicks produced exact readbacks for both branches for every mode:
+
+- Eco → AC and DC `961cc777-2547-4f9d-8174-7d86181b8a7a` (Best power efficiency);
+- Normal → AC and DC `00000000-0000-0000-0000-000000000000` (Balanced/no overlay);
+- Max → AC and DC `ded574b5-45a0-4f42-8737-46345c09c238` (Best performance).
+
+The legacy scheme and overlay are complementary states. The product still activates `PowerMode Eco/Normal/Max` and additionally writes the overlay; it does not replace one with the other.
+
+### Widget and tray smoke facts
+
+- With the widget visibly open: window `visible=True`, extended style `0x40110`, `topmost=False` (`WS_EX_TOPMOST` bit `0x8` absent), UI Automation taskbar scan result `taskbar-power-mode-present=False`, tray icon present. This validates both skip-taskbar and normal z-order defaults at the Windows shell level, not just builder-level intent.
+- Native drag moved the window from physical rect `410,241-833,304` to `540,299-963,362` (+130,+58 physical px; target +141,+63 at 125% scaling). Config persistence completed with `widget_x = 432.0`, `widget_y = 239.0`, matching the physical origin after scaling. Measured save completion was 5.112 s because the Windows shell-modal move does not reliably produce timely final repaint events; this is a delayed debounce write, not lost position data.
+- Close button: physical click hid the widget and wrote `show_widget = false`.
+- Double-click on the bottom drag strip: rapid physical double-click hid the widget and wrote `show_widget = false`. A slower synthetic double-click did not cross the OS double-click threshold; that was an input-generator artifact, not an application failure.
+- Tray menu `Show widget`: re-opened the widget and wrote `show_widget = true`.
+- Mode buttons and tray menu both switched to the correct schemes; tray tooltip/accessibility name remained a single clean `power-mode - <Mode>` entry.
+
+### Build and test matrix for round 2
+
+- Windows `cargo test`: **11 passed, 0 failed** (2.49 s incremental final run).
+- Windows `cargo build --release`: success. Full optimized build after the implementation took **4 min 22 s**; final incremental verification finished in **0.45 s**. Executable: `target\release\power-mode.exe`.
+- Linux `rustup target add x86_64-unknown-linux-gnu` was required on this machine; after installing the target, `cargo check --target x86_64-unknown-linux-gnu`: **success in 8 min 20 s**. This is compile coverage only, not Linux runtime validation.
+
+### Residual round-2 limitations / non-claims
+
+- The Windows power service itself is the remaining latency floor. Scheme application is consistently fast in the fixed app, but AC+DC overlay writes can approach 500 ms on a cold or heavily loaded machine even though they do not block the UI. Fully parallel FFI calls were measured and did not solve that service-side cost.
+- Position persistence after a shell-modal drag can take several seconds because of repaint delivery behavior; the correct coordinates are eventually written and the pre-existing 5-second visible-widget wake-up remains intentional.
+- Linux remains compile-only coverage.

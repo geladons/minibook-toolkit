@@ -13,8 +13,8 @@ Early clean-room implementation (`0.1.0`). Windows is the primary tested platfor
   - blue balanced strokes: Normal,
   - orange lightning bolt: Max.
 - Left-clicking the tray icon opens a menu with the three modes; the detected current mode is checked.
-- Switches power mode in one click.
-- Provides an optional frameless floating widget with three mode buttons. It can be dragged, hidden with its close button or a double-click, and remembers its position in the TOML config.
+- Switches power mode in one click; latency-sensitive Windows power calls run in-process and off the UI thread.
+- Provides an optional frameless floating widget with three mode buttons. It can be dragged, hidden with its close button or a double-click, and remembers its position in the TOML config. The widget does not consume a taskbar slot and uses normal window z-order by default; `widget_always_on_top` is available for users who explicitly want it above other windows.
 - Can start with the operating system at user level:
   - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
   - Linux: XDG autostart `.desktop` file.
@@ -31,7 +31,22 @@ No driver, service, MSR access or administrator rights are used. On first startu
 - `PowerMode Normal`
 - `PowerMode Max`
 
-`Normal` remains a Balanced clone and is a rollback/reference profile. Eco and Max are customized through documented `powercfg` settings. In particular, Eco disables processor boost (`PERFBOOSTMODE = 0`) and Max enables aggressive boost (`PERFBOOSTMODE = 2`). Both AC and DC setting branches are written. Switching is a user-level `powercfg /setactive <scheme-guid>` call.
+`Normal` remains a Balanced clone and is a rollback/reference profile. Eco and Max are customized through documented `powercfg` settings. In particular, Eco disables processor boost (`PERFBOOSTMODE = 0`) and Max enables aggressive boost (`PERFBOOSTMODE = 2`). Both AC and DC setting branches are written. These scheme-content writes are performed only when a scheme is missing or its GUID does not match the GUID recorded in the power-mode config; normal startup and normal mode switching do not rewrite the schemes.
+
+Windows has two related but distinct power controls:
+
+1. the legacy active power scheme, and
+2. the modern Windows 11 **Power mode** overlay shown in Settings → System → Power & battery.
+
+Mode switching updates both. The legacy scheme is activated in-process through `PowerSetActiveScheme` from `powrprof.dll` (with a hidden `powercfg /setactive` fallback), and the overlay is written through `PowerSetUserConfiguredACPowerMode` and `PowerSetUserConfiguredDCPowerMode` so AC and battery behavior remain consistent:
+
+| power-mode | legacy scheme | Windows 11 overlay |
+|---|---|---|
+| Eco | `PowerMode Eco` | Best power efficiency (`961cc777-2547-4f9d-8174-7d86181b8a7a`) |
+| Normal | `PowerMode Normal` | Balanced (`00000000-0000-0000-0000-000000000000`) |
+| Max | `PowerMode Max` | Best performance (`ded574b5-45a0-4f42-8737-46345c09c238`) |
+
+The `powrprof` entry points are resolved at runtime with `LoadLibraryA`/`GetProcAddress`; no driver, service, MSR access, administrator elevation, `windows-sys` dependency or bundled Microsoft code is used. Switch execution is moved to a short-lived worker thread so the tray and widget remain responsive while the Windows power service processes the call. Any remaining console subprocesses (`powercfg`, hook shells) are spawned with the Win32 `CREATE_NO_WINDOW` flag, preventing console-window flicker from the GUI process.
 
 The machine-specific verification measurements are in [`AGENT_LOG.md`](AGENT_LOG.md).
 
@@ -52,6 +67,7 @@ The runtime dependency is `power-profiles-daemon` / `powerprofilesctl`.
 - `eframe` / `egui` with the `glow` renderer for the floating widget
 - `dirs` and `toml` for platform configuration
 - `winreg` on Windows only for the per-user Run key
+- runtime-bound Win32 `powrprof` FFI on Windows for power-scheme and overlay activation; implemented with `std`/`core` FFI and no extra crate
 
 The release profile uses `opt-level = "z"`, thin LTO, one codegen unit, `panic = "abort"` and symbol stripping. Size is prioritized over peak UI rendering speed because the application is event-driven and computationally trivial.
 
@@ -155,6 +171,7 @@ Example:
 schema_version = 1
 autostart = true
 show_widget = false
+widget_always_on_top = false
 widget_x = 120.0
 widget_y = 80.0
 
@@ -169,9 +186,33 @@ on_normal = ""
 on_max = "C:\\Tools\\cooling-profile.cmd high"
 ```
 
-Hooks are optional user-controlled shell commands executed after a successful mode switch. They are the extension point for OEM tools or advanced utilities; power-mode itself intentionally does not use drivers or undocumented hardware access.
+Hooks are optional user-controlled shell commands executed after a successful mode switch. They are the extension point for OEM tools or advanced utilities; power-mode itself intentionally does not use drivers or undocumented hardware access. On Windows the hook shell is started with `CREATE_NO_WINDOW`, so a hook does not open a flashing console window.
 
 Invalid TOML is not silently ignored: it is moved aside as `config.toml.bad` and defaults are used.
+
+### Using hooks with ThrottleStop
+
+ThrottleStop is a separate freeware utility, not open-source software. It is therefore not bundled, copied, decompiled or reimplemented in this clean-room MIT repository. The supported integration boundary is simple: install ThrottleStop yourself, keep its configuration in its own `ThrottleStop.ini`, and let power-mode start or stop that separate installation through hooks if you want mode-dependent behavior.
+
+Example (adapt the path and choose the modes yourself):
+
+```toml
+[hooks]
+# Start the user's separate ThrottleStop installation when Eco is selected.
+on_eco = "start \"\" \"C:\\Tools\\ThrottleStop\\ThrottleStop.exe\""
+
+# Stop it in the other modes. `exit /b 0` makes an already-absent process
+# a no-op instead of a hook failure.
+on_normal = "taskkill /IM ThrottleStop.exe /F >nul 2>&1 & exit /b 0"
+on_max = "taskkill /IM ThrottleStop.exe /F >nul 2>&1 & exit /b 0"
+```
+
+Notes:
+
+- This is only an example of process orchestration, not a recommended thermal or voltage profile.
+- Enable ThrottleStop's own **Start Minimized** option if you do not want its window to appear.
+- power-mode does not elevate or bypass UAC. If a particular ThrottleStop setup requires administrative rights, configure that outside power-mode (for example with the official Task Scheduler instructions) and use hooks only where Windows permissions allow them.
+- Do not redistribute `ThrottleStop.exe` or its driver files inside this repository or its release artifacts.
 
 ## Limitations and known issues
 
@@ -190,7 +231,7 @@ Invalid TOML is not silently ignored: it is moved aside as `config.toml.bad` and
 
 ## Русский раздел
 
-`power-mode` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. На Windows она использует только `powercfg`, без драйверов и прав администратора; на Linux — `powerprofilesctl`. Сборка: `cargo build --release`, запуск: `target\release\power-mode.exe`. Подробности измерений и ограничений — в `AGENT_LOG.md`.
+`power-mode` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. На Windows она переключает и классическую схему питания, и современный ползунок Windows 11 через `powrprof`, без драйверов и прав администратора; оставшиеся `powercfg`/hook-процессы скрыты флагом `CREATE_NO_WINDOW`. На Linux используется `powerprofilesctl`. Виджет не занимает место в таскбаре и по умолчанию не находится поверх окон (`widget_always_on_top` включается вручную). Сборка: `cargo build --release`, запуск: `target\release\power-mode.exe`. Подробности измерений и ограничений — в `AGENT_LOG.md`.
 
 ## License
 
