@@ -48,6 +48,7 @@ pub fn create_backend(
 
     #[cfg(target_os = "linux")]
     {
+        let _ = config;
         return linux::LinuxPowerBackend::initialize()
             .map(|backend| Box::new(backend) as Box<dyn PowerBackend>);
     }

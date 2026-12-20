@@ -144,6 +144,7 @@ Invalid TOML is not silently ignored: it is moved aside as `config.toml.bad` and
 - Linux has compile coverage but no runtime hardware validation in this workspace.
 - The autostart-after-relogin path is created and inspectable, but a full reboot/relogin validation was not part of the development-machine test unless explicitly noted in `AGENT_LOG.md`.
 - The floating widget uses an OpenGL (`glow`) window. Very old or broken OpenGL drivers may prevent it from opening; the tray remains the primary interface.
+- Measured idle memory on the Windows validation machine was marginal: 50.09 MiB private memory (82.8 MiB working set), slightly above the strict 50 MiB product target even though idle CPU measured zero. This is documented transparently in `AGENT_LOG.md`.
 
 ## Roadmap
 

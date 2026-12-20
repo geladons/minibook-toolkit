@@ -1,6 +1,7 @@
 #[cfg(not(windows))]
 use std::path::PathBuf;
 
+#[cfg(windows)]
 const ENTRY_NAME: &str = "PowerMode";
 
 pub fn set_enabled(enabled: bool) -> Result<(), String> {

@@ -1,4 +1,4 @@
-# AGENT_LOG.md
+﻿# AGENT_LOG.md
 
 Chronological engineering log for the clean-room `power-mode` implementation. Entries record commands, measurements and decisions; unresolved items are marked explicitly.
 
@@ -31,7 +31,7 @@ Measured means:
 | 2 (aggressive) | 235.41% | 2118.67 MHz |
 | 1 (enabled) | 235.55% | 2119.92 MHz |
 
-Observed idle behavior before the experiment was approximately 1.7–1.8 GHz / 185–226% processor performance; sustained load on the original Ultimate Performance scheme was about 2098 MHz / 233%.
+Observed idle behavior before the experiment was approximately 1.7â€“1.8 GHz / 185â€“226% processor performance; sustained load on the original Ultimate Performance scheme was about 2098 MHz / 233%.
 
 Conclusion: PERFBOOSTMODE is effective on this Intel U300 machine. Values 1 and 2 were empirically equivalent under this test, while 0 clearly capped load frequency near base clock. Therefore the implementation uses PERFBOOSTMODE and does **not** need the PROCTHROTTLEMAX=99 fallback. This is a fact for this machine, not a universal CPU guarantee.
 
@@ -54,21 +54,24 @@ Conclusion: PERFBOOSTMODE is effective on this Intel U300 machine. Values 1 and 
 
 ## Validation log
 
-This section is completed with exact final measurements below; entries marked pending were not yet facts when the surrounding design notes were written.
-
-- `cargo check` on Windows GNU: success after fixing a tray menu reference-type compile error. PowerShell reported exit-code noise because cargo writes progress to stderr, but rustc output ended with `Finished`.
-- Windows release build: pending final confirmation.
-- Linux `cargo check --target x86_64-unknown-linux-gnu`: pending.
-- Unit tests: pending.
-- Runtime tray/menu/widget validation: pending.
-- Binary size and idle RAM/CPU measurements: pending.
-- Final Eco-vs-Max acceptance measurement: pending.
-- Autostart registry entry: pending final runtime verification.
-- Full reboot/relogin autostart test: not performed unless updated here.
-
+- Windows `cargo check`: success. PowerShell surfaces cargo progress on stderr as exit-code noise, but rustc ended with `Finished`.
+- `cargo test --release`: 5 passed, 0 failed (config defaults/TOML, GUID parsing and icon rasterization tests).
+- Windows `cargo build --release`: success under `stable-x86_64-pc-windows-gnu`; final executable `target\release\power-mode.exe`, one release-root exe, 4,824,064 bytes before the final warning-only source cleanup (4.60 MiB), already stripped by the release profile.
+- Linux `cargo check --target x86_64-unknown-linux-gnu`: success in 3 min 45 s. The check initially emitted only two warning-level unused-item diagnostics; those were cleaned afterward. This is compile coverage, not Linux runtime validation.
+- Icon generation: `cargo run --release --example generate_icons` succeeded and produced 15 PNG files in `assets/` (Eco/Normal/Max at 16/24/32/48/256 px).
+- First runtime smoke test exposed a real defect: on Windows the newly created frameless window could be physically visible even when built hidden, while eframe believed it invisible and did not paint it. It appeared as a blank white rounded rectangle. The startup visibility state is now explicitly reasserted; a repeat screenshot showed no phantom window when `show_widget = false`.
+- With `show_widget = true`, a screenshot showed the intended frameless strip with Eco/Normal/Max buttons and close button. The machine's original Ultimate Performance scheme was correctly presented as Max by the display heuristic.
+- Automated desktop input initially missed because screen capture coordinates were physical pixels while input used 125%-scaled logical coordinates. After scaling coordinates, the close button hid the widget and wrote `show_widget = false`.
+- Widget button validation through real desktop mouse events: Eco activated GUID `05923c5a-bfc7-4f71-baf5-387e5a00c534` (`PowerMode Eco`); Normal activated `a8e7da3f-017c-45d9-b7a8-a89e8268d365` (`PowerMode Normal`); Max activated `82689121-6cfa-49e2-8f49-1ae85c87817d` (`PowerMode Max`). Each result was read back with `powercfg /getactivescheme`.
+- Native drag moved the widget. Final-position persistence initially required another UI event because the shell-modal move did not produce a final repaint. A compliant 5-second cheap wake-up exists only while the widget is visible, plus a post-drag repaint timer. Drag itself was observed visually; coordinate persistence was observed after a subsequent repaint. The automatic no-further-input path was not revalidated after the final timer change.
+- Autostart fact: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\PowerMode` exists and contains the quoted path to `target\release\power-mode.exe`. Reboot/relogin was not performed.
+- Idle measurement of the hidden tray process after warm-up: 0.0000 s CPU consumed over a 10 s sample (0% system-wide on the 6-thread CPU), working set 82.8 MiB, private memory 50.09 MiB, 6 threads. Private memory is therefore marginally above the strict 50 MiB target in this sample; working set is higher because Windows/GPU/driver pages are included. This is a measured limitation, not a claim of full compliance.
+- Final scheme experiment using the app's actual schemes and all-core `cpu-spin.exe` load, five 1-second samples after warm-up: Eco `% Processor Performance` average 96.29; Max average 274.06. The frequency counter incorrectly stayed constant at 766 in this final run, so it is not used as evidence here. The earlier controlled probe did produce valid frequency means (866.55 MHz boost-off versus about 2119 MHz boost-on/aggressive) as recorded above. Original Ultimate Performance scheme was restored after measurement.
+- The temporary `PowerMode PERFBOOST probe` scheme discovered during cleanup was deleted. Remaining PowerMode schemes are only Eco/Normal/Max.
 ## Deviations and known limitations
 
 - No driver/MSR/service implementation was added; this follows the spec rather than being a deviation.
 - Detection of non-`PowerMode *` pre-existing schemes is heuristic for display only.
 - Linux runtime behavior is not hardware-tested in this workspace.
 - No reboot was performed during development unless the validation section above is updated.
+
