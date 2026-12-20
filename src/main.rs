@@ -38,7 +38,15 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_transparent(true)
         .with_visible(store.config.show_widget)
-        .with_always_on_top()
+        // A widget should not consume a taskbar slot. In egui 0.38 the public
+        // builder API is inverse (`with_taskbar(false)`); egui-winit translates
+        // it to winit's Windows `with_skip_taskbar(true)` behavior.
+        .with_taskbar(false)
+        .with_window_level(if store.config.widget_always_on_top {
+            eframe::egui::WindowLevel::AlwaysOnTop
+        } else {
+            eframe::egui::WindowLevel::Normal
+        })
         .with_icon(icon);
 
     if let (Some(x), Some(y)) = (store.config.widget_x, store.config.widget_y) {

@@ -15,9 +15,16 @@ pub fn run_for_mode(hooks: &crate::config::Hooks, mode: Mode) -> Result<(), Stri
     }
 
     #[cfg(windows)]
-    let spawn_result = Command::new("cmd.exe").args(["/C", command]).spawn();
+    let mut process = Command::new("cmd.exe");
+    #[cfg(windows)]
+    process.args(["/C", command]);
     #[cfg(not(windows))]
-    let spawn_result = Command::new("/bin/sh").args(["-c", command]).spawn();
+    let mut process = Command::new("/bin/sh");
+    #[cfg(not(windows))]
+    process.args(["-c", command]);
+
+    crate::process::hide_console_window(&mut process);
+    let spawn_result = process.spawn();
 
     spawn_result
         .map(|_child| ())

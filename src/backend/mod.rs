@@ -2,6 +2,8 @@ use crate::mode::Mode;
 use core::fmt;
 
 #[cfg(windows)]
+mod powrprof;
+#[cfg(windows)]
 pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -32,25 +34,29 @@ impl From<&str> for BackendError {
 }
 
 /// Platform-neutral power mode control surface required by the product spec.
-pub trait PowerBackend {
+///
+/// Backends are immutable after initialization and may be invoked from worker
+/// threads. Keeping power calls off the UI thread prevents even a fast system
+/// power-service round trip from becoming a visible interface freeze.
+pub trait PowerBackend: Send + Sync {
     fn get_mode(&self) -> Mode;
     fn set_mode(&self, mode: Mode) -> Result<()>;
 }
 
 pub fn create_backend(
     config: &mut crate::config::Config,
-) -> Result<Box<dyn PowerBackend>> {
+) -> Result<std::sync::Arc<dyn PowerBackend>> {
     #[cfg(windows)]
     {
         return windows::WindowsPowerBackend::initialize(&mut config.windows)
-            .map(|backend| Box::new(backend) as Box<dyn PowerBackend>);
+            .map(|backend| std::sync::Arc::new(backend) as std::sync::Arc<dyn PowerBackend>);
     }
 
     #[cfg(target_os = "linux")]
     {
         let _ = config;
         return linux::LinuxPowerBackend::initialize()
-            .map(|backend| Box::new(backend) as Box<dyn PowerBackend>);
+            .map(|backend| std::sync::Arc::new(backend) as std::sync::Arc<dyn PowerBackend>);
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]

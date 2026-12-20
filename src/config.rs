@@ -11,6 +11,10 @@ pub struct Config {
     pub schema_version: u32,
     pub autostart: bool,
     pub show_widget: bool,
+    /// Optional override for users who explicitly want the widget above other
+    /// windows. The default is false because the widget is a small desktop
+    /// utility, not a modal overlay.
+    pub widget_always_on_top: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub widget_x: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -25,6 +29,7 @@ impl Default for Config {
             schema_version: 1,
             autostart: true,
             show_widget: false,
+            widget_always_on_top: false,
             widget_x: None,
             widget_y: None,
             windows: WindowsConfig::default(),
@@ -163,6 +168,7 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.autostart);
         assert!(!cfg.show_widget);
+        assert!(!cfg.widget_always_on_top);
         assert_eq!(cfg.schema_version, 1);
     }
 
@@ -171,6 +177,7 @@ mod tests {
         let cfg: Config = toml::from_str("show_widget = true\n").unwrap();
         assert!(cfg.show_widget);
         assert!(cfg.autostart);
+        assert!(!cfg.widget_always_on_top);
         assert!(cfg.windows.eco_scheme.is_none());
     }
 }

@@ -4,15 +4,35 @@ use crate::mode::Mode;
 use crate::tray::{create_tray, TrayCommand, TrayController};
 use crate::widget::{show_widget, WidgetAction, WidgetState, ABOUT_SIZE, WIDGET_SIZE};
 use eframe::egui;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::{Duration, Instant};
+
+enum BackendEvent {
+    SwitchFinished {
+        mode: Mode,
+        result: Result<(), String>,
+        elapsed: Duration,
+    },
+    RefreshFinished {
+        mode: Mode,
+        revision: u64,
+    },
+}
 
 pub struct PowerModeApp {
     store: ConfigStore,
-    backend: Option<Box<dyn PowerBackend>>,
+    backend: Option<Arc<dyn PowerBackend>>,
     backend_error: Option<String>,
     tray: Option<TrayController>,
     rx: mpsc::Receiver<TrayCommand>,
+    backend_tx: mpsc::Sender<BackendEvent>,
+    backend_rx: mpsc::Receiver<BackendEvent>,
+    egui_ctx: egui::Context,
+    switch_in_progress: bool,
+    queued_mode: Option<Mode>,
+    refresh_in_progress: bool,
+    mode_revision: u64,
     current_mode: Mode,
     widget: WidgetState,
     status_message: Option<String>,
@@ -23,7 +43,7 @@ impl PowerModeApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         store: ConfigStore,
-        backend_result: Result<Box<dyn PowerBackend>, String>,
+        backend_result: Result<Arc<dyn PowerBackend>, String>,
     ) -> Result<Self, String> {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let (backend, backend_error) = match backend_result {
@@ -36,6 +56,7 @@ impl PowerModeApp {
             .unwrap_or(Mode::Normal);
 
         let (tx, rx) = mpsc::channel();
+        let (backend_tx, backend_rx) = mpsc::channel();
         let tray = create_tray(
             cc.egui_ctx.clone(),
             current_mode,
@@ -66,6 +87,13 @@ impl PowerModeApp {
             backend_error,
             tray: Some(tray),
             rx,
+            backend_tx,
+            backend_rx,
+            egui_ctx: cc.egui_ctx.clone(),
+            switch_in_progress: false,
+            queued_mode: None,
+            refresh_in_progress: false,
+            mode_revision: 0,
             current_mode,
             status_message,
             exit_requested: false,
@@ -90,44 +118,128 @@ impl PowerModeApp {
     }
 
     fn apply_mode(&mut self, mode: Mode) {
-        let Some(backend) = &self.backend else {
+        if self.backend.is_none() {
             let err = self
                 .backend_error
                 .clone()
                 .unwrap_or_else(|| "backend is not initialized".to_owned());
             self.status_message = Some(format!("Cannot switch: {err}"));
             return;
-        };
+        }
 
-        match backend.set_mode(mode) {
-            Ok(()) => {
-                self.current_mode = backend.get_mode();
-                let hook_result = crate::hooks::run_for_mode(&self.store.config.hooks, mode);
-                let mut message = format!("{} mode active", self.current_mode);
-                if let Err(err) = hook_result {
-                    message.push_str(&format!("; hook failed: {err}"));
-                    crate::logging::log_line(&format!("hook failure: {err}"));
-                }
-                crate::logging::log_line(&format!("switched to {} mode", self.current_mode));
-                self.status_message = Some(message);
-                self.update_tray_mode();
-            }
-            Err(err) => {
-                let message = format!("Could not switch to {mode}: {err}");
-                crate::logging::log_line(&message);
-                self.status_message = Some(message);
-                self.refresh_mode();
-            }
+        if self.switch_in_progress {
+            // Coalesce bursts of clicks instead of racing concurrent writes to
+            // the power service. The latest request is the user's final intent.
+            self.queued_mode = Some(mode);
+            self.status_message = Some(format!("{mode} mode queued"));
+            return;
+        }
+        self.start_mode_switch(mode);
+    }
+
+    fn start_mode_switch(&mut self, mode: Mode) {
+        let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
+            return;
+        };
+        self.mode_revision = self.mode_revision.wrapping_add(1);
+        self.switch_in_progress = true;
+        self.status_message = Some(format!("Switching to {mode}…"));
+
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let thread_name = format!("power-mode-switch-{mode}");
+        let spawn_result = thread::Builder::new().name(thread_name).spawn(move || {
+            let started = Instant::now();
+            let result = backend.set_mode(mode).map_err(|err| err.to_string());
+            let elapsed = started.elapsed();
+            let _ = tx.send(BackendEvent::SwitchFinished {
+                mode,
+                result,
+                elapsed,
+            });
+            egui_ctx.request_repaint();
+        });
+        if let Err(err) = spawn_result {
+            self.switch_in_progress = false;
+            self.status_message = Some(format!("Could not start switch worker: {err}"));
+            crate::logging::log_line(&format!("switch worker spawn failed: {err}"));
         }
     }
 
     fn refresh_mode(&mut self) {
-        if let Some(backend) = &self.backend {
-            let detected = backend.get_mode();
-            if detected != self.current_mode {
-                self.current_mode = detected;
+        let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if self.refresh_in_progress || self.switch_in_progress {
+            return;
+        }
+        self.refresh_in_progress = true;
+        let revision = self.mode_revision;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-refresh".to_owned())
+            .spawn(move || {
+                let mode = backend.get_mode();
+                let _ = tx.send(BackendEvent::RefreshFinished { mode, revision });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.refresh_in_progress = false;
+            crate::logging::log_line(&format!("refresh worker spawn failed: {err}"));
+        }
+    }
+
+    fn process_backend_event(&mut self, event: BackendEvent) {
+        match event {
+            BackendEvent::SwitchFinished {
+                mode,
+                result,
+                elapsed,
+            } => {
+                self.switch_in_progress = false;
+                match result {
+                    Ok(()) => {
+                        self.current_mode = mode;
+                        let hook_result = crate::hooks::run_for_mode(&self.store.config.hooks, mode);
+                        let mut message = format!("{} mode active", self.current_mode);
+                        if let Err(err) = hook_result {
+                            message.push_str(&format!("; hook failed: {err}"));
+                            crate::logging::log_line(&format!("hook failure: {err}"));
+                        }
+                        crate::logging::log_line(&format!(
+                            "switched to {} mode; backend set_mode elapsed {:.1} ms",
+                            self.current_mode,
+                            elapsed.as_secs_f64() * 1000.0
+                        ));
+                        self.status_message = Some(message);
+                        self.update_tray_mode();
+                    }
+                    Err(err) => {
+                        let message = format!("Could not switch to {mode}: {err}");
+                        crate::logging::log_line(&message);
+                        self.status_message = Some(message);
+                        self.refresh_mode();
+                    }
+                }
+
+                if let Some(next) = self.queued_mode.take() {
+                    self.start_mode_switch(next);
+                }
             }
-            self.update_tray_mode();
+            BackendEvent::RefreshFinished { mode, revision } => {
+                self.refresh_in_progress = false;
+                // A refresh can overlap the beginning of a user-initiated
+                // switch. Dropping stale generations prevents an old external
+                // state from briefly overwriting the mode the user just chose.
+                if revision != self.mode_revision {
+                    return;
+                }
+                if mode != self.current_mode {
+                    self.current_mode = mode;
+                }
+                self.update_tray_mode();
+            }
         }
     }
 
@@ -196,9 +308,12 @@ impl PowerModeApp {
         self.save_config();
         let path = self.store.path().to_path_buf();
         #[cfg(windows)]
-        let result = std::process::Command::new("notepad.exe").arg(&path).spawn();
+        let mut command = std::process::Command::new("notepad.exe");
         #[cfg(not(windows))]
-        let result = std::process::Command::new("xdg-open").arg(&path).spawn();
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(&path);
+        crate::process::hide_console_window(&mut command);
+        let result = command.spawn();
         match result {
             Ok(_) => self.status_message = Some("Configuration opened".to_owned()),
             Err(err) => {
@@ -257,6 +372,9 @@ impl eframe::App for PowerModeApp {
             self.set_widget_visible(ctx, false);
         }
 
+        while let Ok(event) = self.backend_rx.try_recv() {
+            self.process_backend_event(event);
+        }
         while let Ok(command) = self.rx.try_recv() {
             self.process_command(ctx, command);
         }

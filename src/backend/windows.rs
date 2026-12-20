@@ -1,4 +1,4 @@
-use super::{BackendError, PowerBackend, Result};
+use super::{powrprof, BackendError, PowerBackend, Result};
 use crate::config::WindowsConfig;
 use crate::mode::Mode;
 use std::process::Command;
@@ -46,9 +46,12 @@ pub struct WindowsPowerBackend {
 }
 
 impl WindowsPowerBackend {
-    /// Create missing schemes idempotently and make the two customized profiles
-    /// converge to their documented settings. `Normal` intentionally remains a
-    /// pristine clone of Balanced.
+    /// Create missing schemes idempotently. Customized settings are written
+    /// only when the scheme GUIDs do not match the values previously recorded
+    /// in our config: that is the first-install/self-repair path. On a normal
+    /// startup this avoids the former cascade of 26 `powercfg` write processes;
+    /// mode switching itself never rewrites scheme contents. `Normal`
+    /// intentionally remains a pristine clone of Balanced.
     pub fn initialize(config: &mut WindowsConfig) -> Result<Self> {
         let mut found = scan_powermode_schemes()?;
 
@@ -67,8 +70,12 @@ impl WindowsPowerBackend {
             max: take_scheme(&mut found, Mode::Max)?,
         };
 
-        configure_eco(&schemes.eco)?;
-        configure_max(&schemes.max)?;
+        if !stored_scheme_matches(config.eco_scheme.as_deref(), &schemes.eco) {
+            configure_eco(&schemes.eco)?;
+        }
+        if !stored_scheme_matches(config.max_scheme.as_deref(), &schemes.max) {
+            configure_max(&schemes.max)?;
+        }
 
         config.eco_scheme = Some(schemes.eco.clone());
         config.normal_scheme = Some(schemes.normal.clone());
@@ -80,10 +87,41 @@ impl WindowsPowerBackend {
 
 impl PowerBackend for WindowsPowerBackend {
     fn get_mode(&self) -> Mode {
-        let Ok((guid, display_line)) = active_scheme() else {
-            return Mode::Normal;
+        let (guid_lower, display_line) = match powrprof::get_active_scheme() {
+            Ok(guid) => {
+                let guid_lower = guid.to_string();
+                let known = guid_lower == self.schemes.eco
+                    || guid_lower == self.schemes.normal
+                    || guid_lower == self.schemes.max
+                    || matches!(
+                        guid_lower.as_str(),
+                        BALANCED_SCHEME
+                            | POWER_SAVER_SCHEME
+                            | HIGH_PERFORMANCE_SCHEME
+                            | ULTIMATE_PERFORMANCE_SCHEME
+                    );
+                if known {
+                    (guid_lower, String::new())
+                } else {
+                    // The direct API deliberately returns only the GUID. Preserve
+                    // the old friendly-name heuristic for unknown custom schemes,
+                    // but pay the subprocess cost only on that rare path.
+                    match active_scheme() {
+                        Ok((powercfg_guid, line)) => (powercfg_guid.to_ascii_lowercase(), line),
+                        Err(_) => (guid_lower, String::new()),
+                    }
+                }
+            }
+            Err(_) => {
+                // `PowerGetActiveScheme` exists since Windows Vista, so this is
+                // only a defensive fallback for a damaged or very unusual OS.
+                let Ok((guid, line)) = active_scheme() else {
+                    return Mode::Normal;
+                };
+                (guid.to_ascii_lowercase(), line)
+            }
         };
-        let guid_lower = guid.to_ascii_lowercase();
+
         if guid_lower == self.schemes.eco {
             return Mode::Eco;
         }
@@ -124,15 +162,45 @@ impl PowerBackend for WindowsPowerBackend {
 
     fn set_mode(&self, mode: Mode) -> Result<()> {
         let wanted = self.schemes.for_mode(mode).to_owned();
-        run_powercfg(&["/setactive", &wanted])?;
-        let (actual, _) = active_scheme()?;
-        if !actual.eq_ignore_ascii_case(&wanted) {
-            return Err(BackendError::from(format!(
-                "powercfg accepted /setactive but active scheme is {actual}, expected {wanted}"
-            )));
+        let scheme_guid = powrprof::Guid::parse(&wanted).map_err(BackendError::from)?;
+
+        // The latency-critical activation uses the documented in-process Win32
+        // API. Retain `powercfg /setactive` as a defensive fallback: on a normal
+        // Windows 11 machine it never runs, but it preserves the round-1 behavior
+        // if the FFI call itself is unavailable or rejected.
+        let scheme_result = match powrprof::set_active_scheme(scheme_guid) {
+            Ok(()) => Ok(()),
+            Err(direct_err) => run_powercfg(&["/setactive", &wanted])
+                .map(|_| ())
+                .map_err(|process_err| {
+                    format!(
+                        "PowerSetActiveScheme failed: {direct_err}; powercfg fallback failed: {process_err}"
+                    )
+                }),
+        };
+
+        // The modern Windows 11 slider is independent state. It complements the
+        // legacy scheme rather than replacing it, and both AC/DC branches are
+        // written for consistent behavior when the charger state changes.
+        let overlay_result = powrprof::set_user_configured_power_mode(mode);
+
+        let mut errors = Vec::new();
+        if let Err(err) = scheme_result {
+            errors.push(format!("legacy scheme activation: {err}"));
         }
-        Ok(())
+        if let Err(err) = overlay_result {
+            errors.push(format!("power mode overlay: {err}"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(BackendError::from(errors.join("; ")))
+        }
     }
+}
+
+fn stored_scheme_matches(stored: Option<&str>, actual: &str) -> bool {
+    stored.is_some_and(|stored| stored.eq_ignore_ascii_case(actual))
 }
 
 fn take_scheme(
@@ -233,8 +301,10 @@ fn set_ac_dc(scheme: &str, subgroup: &str, setting: &str, ac: u32, dc: u32) -> R
 }
 
 fn run_powercfg(args: &[&str]) -> Result<String> {
-    let output = Command::new("powercfg.exe")
-        .args(args)
+    let mut command = Command::new("powercfg.exe");
+    command.args(args);
+    crate::process::hide_console_window(&mut command);
+    let output = command
         .output()
         .map_err(|err| BackendError::from(format!("failed to start powercfg.exe: {err}")))?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -301,5 +371,18 @@ mod tests {
     #[test]
     fn rejects_guid_like_text_with_bad_hex() {
         assert!(extract_guid("zzzzzzzz-f694-41f0-9685-ff5bb260df2e").is_none());
+    }
+
+    #[test]
+    fn stored_scheme_match_is_case_insensitive_and_requires_presence() {
+        assert!(stored_scheme_matches(
+            Some("AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"),
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        ));
+        assert!(!stored_scheme_matches(None, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"));
+        assert!(!stored_scheme_matches(
+            Some("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        ));
     }
 }
