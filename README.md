@@ -91,6 +91,20 @@ Facts and boundaries:
 - Detection scans the per-user winget package layout (`%LOCALAPPDATA%\Microsoft\WinGet\Packages\TechPowerUp.ThrottleStop_*`); other install locations can be set explicitly with `windows.throttlestop_path` in the config.
 - Do not redistribute `ThrottleStop.exe` or its driver files inside this repository or its release artifacts.
 
+### Energy saver synchronization (Windows)
+
+Windows 11 has a system **energy saver** (the Quick Settings tile, successor of battery saver) that is independent from both the legacy scheme and the Power mode overlay. power-mode synchronizes it with the three modes: switching into **Eco turns energy saver on**, switching into **Max turns it off**, and **Normal does not manage it at all**. The preference is configurable per mode (`[modes.eco]`/`[modes.normal]`/`[modes.max]`, `es_preference = "on" | "off" | "none"`).
+
+Semantics and boundaries, honestly:
+
+- The preference is applied **exactly once per successful mode switch**. There is no continuous enforcement loop: a manual energy-saver flip by the user afterwards is never overwritten until the next mode switch. power-mode does not fight the user.
+- When Microsoft's documented group policy "Enable Energy Saver to Always Be On" (`HKLM\Software\Policies\Microsoft\Power\EnergySaver`, `EnableEnergySaver`) is in force, the write is skipped deliberately and the fact is logged, because user-level writes are meaningless under that policy.
+- Every application is logged with its before-state read back through three independent channels, so the log shows what the system actually did rather than what the write hoped for.
+
+The write path uses an **undocumented** Windows Notification Facility state publication (`ntdll!RtlPublishWnfStateData` on state name `0x41C6013DA3BC3075`, payload u32 LE 1 = on / 2 = off) — the same mechanism the Windows Quick Settings tile performs and the same interoperability fact the production G-Helper application relies on in the field. No third-party code was copied; the state name and payload encoding are system interoperability facts. Because the API is undocumented it may change in a future Windows build; the failure mode is benign (a logged non-zero NTSTATUS, every other feature unaffected). The read channels and full risk analysis are documented in `src/energysaver.rs` and `AGENT_LOG.md`.
+
+Linux has no system energy-saver surface; the preference is parsed but inert there.
+
 ### Linux
 
 The backend calls `powerprofilesctl`:
@@ -219,6 +233,17 @@ agent_mode = false
 keep_screen_on = false
 power_button_action = "system_default"
 
+# Per-mode energy-saver synchronization. Defaults shown; "none" means the
+# mode never touches the system energy saver.
+[modes.eco]
+es_preference = "on"
+
+[modes.normal]
+es_preference = "none"
+
+[modes.max]
+es_preference = "off"
+
 [windows]
 eco_scheme = "..."
 normal_scheme = "..."
@@ -277,7 +302,9 @@ Notes:
 - The ThrottleStop companion's ini bit mapping is validated against ThrottleStop 9.7 only and must be revalidated before use with other versions. It requires one interactive UAC consent per run and cannot operate unattended. Auto-detection covers the per-user winget package layout; other install locations need `windows.throttlestop_path`.
 - Linux has compile coverage but no runtime hardware validation in this workspace.
 - The autostart-after-relogin path is created and inspectable, but a full reboot/relogin validation was not part of the development-machine test unless explicitly noted in `AGENT_LOG.md`.
-- The floating widget uses an OpenGL (`glow`) window. Very old or broken OpenGL drivers may prevent it from opening; the tray remains the primary interface.
+- The floating widget uses an OpenGL (`glow`) window. Very old or broken OpenGL drivers may prevent it from opening; the tray remains the primary interface. On this Windows/winit combination the initial window size and position requested through the viewport builder are dropped at creation; power-mode re-asserts both after startup, which is verified empirically but may interact with unusual multi-monitor DPI setups.
+- Energy-saver synchronization writes through an undocumented WNF state publication. It is the same mechanism the Quick Settings tile performs and is field-proven by G-Helper, but Microsoft may change it without notice; a failure is logged and never breaks mode switching itself. The documented `GetSystemPowerStatus` `SystemStatusFlag` does not reflect modern energy-saver engagement on AC power (measured on the validation machine), so the product reads the registry override and the kernel effective-state channel instead.
+- The energy-saver effect of Eco depends on the machine's own energy-saver configuration (brightness weight, etc.); power-mode only flips the system state, it does not define what energy saver does.
 - Measured idle memory on the Windows validation machine was marginal: 50.09 MiB private memory (82.8 MiB working set), slightly above the strict 50 MiB product target even though idle CPU measured zero. This is documented transparently in `AGENT_LOG.md`.
 
 ## Roadmap
@@ -289,7 +316,7 @@ Notes:
 
 ## Русский раздел
 
-`power-mode` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. На Windows она переключает и классическую схему питания, и современный ползунок Windows 11 через `powrprof`, без драйверов и прав администратора; оставшиеся `powercfg`/hook-процессы скрыты флагом `CREATE_NO_WINDOW`. На Linux используется `powerprofilesctl`. Два независимых переключателя: **Agent mode** — система не спит ни по простою, ни при закрытии крышки (`SetThreadExecutionState` + persistent `LIDACTION=0` с восстановлением исходных значений при выключении), **Keep screen on** — экран никогда не гаснет; оба сохраняются в конфиге и восстанавливаются при старте. Пункт **Turn off display now** гасит монитор немедленно, не прерывая работу. Подменю **Settings → Power button action** управляет действием кнопки питания Windows (ничего не делать / выключить экран / сон / завершение работы / системное значение) с тем же протоколом capture-backup-restore, что и у крышки; перехват самого нажатия и мультикликов невозможен в userspace — управляется только документированное действие power manager. Пункт **Settings → Configure ThrottleStop for invisible start** настраивает уже установленный пользователем ThrottleStop на невидимый запуск (биты `0x80`/`0x800` масок `Options1..4`, проверено на ThrottleStop 9.7); сам ThrottleStop никогда не скачивается и не распространяется, а операция выполняется короткоживущим elevated-хелпером через ShellExecute `runas` — одно интерактивное согласие UAC на запуск, без обходов UAC. Виджет не занимает место в таскбаре и по умолчанию не находится поверх окон (`widget_always_on_top` включается вручную). Сборка: `cargo build --release`, запуск: `target\release\power-mode.exe`. Подробности измерений и ограничений — в `AGENT_LOG.md`.
+`power-mode` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. На Windows она переключает и классическую схему питания, и современный ползунок Windows 11 через `powrprof`, без драйверов и прав администратора; оставшиеся `powercfg`/hook-процессы скрыты флагом `CREATE_NO_WINDOW`. На Linux используется `powerprofilesctl`. Два независимых переключателя: **Agent mode** — система не спит ни по простою, ни при закрытии крышки (`SetThreadExecutionState` + persistent `LIDACTION=0` с восстановлением исходных значений при выключении), **Keep screen on** — экран никогда не гаснет; оба сохраняются в конфиге и восстанавливаются при старте. Пункт **Turn off display now** гасит монитор немедленно, не прерывая работу. Подменю **Settings → Power button action** управляет действием кнопки питания Windows (ничего не делать / выключить экран / сон / завершение работы / системное значение) с тем же протоколом capture-backup-restore, что и у крышки; перехват самого нажатия и мультикликов невозможен в userspace — управляется только документированное действие power manager. Пункт **Settings → Configure ThrottleStop for invisible start** настраивает уже установленный пользователем ThrottleStop на невидимый запуск (биты `0x80`/`0x800` масок `Options1..4`, проверено на ThrottleStop 9.7); сам ThrottleStop никогда не скачивается и не распространяется, а операция выполняется короткоживущим elevated-хелпером через ShellExecute `runas` — одно интерактивное согласие UAC на запуск, без обходов UAC. Виджет не занимает место в таскбаре и по умолчанию не находится поверх окон (`widget_always_on_top` включается вручную). Переключение режимов также синхронизирует системное энергосбережение Windows 11: **Eco** включает его, **Max** выключает, **Normal** не трогает вовсе; применение происходит один раз при успешном переключении режима и никогда не перезаписывает ручной выбор пользователя до следующего переключения (настройка — `es_preference` в `[modes.*]`). Запись использует недокументированный WNF-механизм — тот же, что и плитка быстрых настроек Windows; риски и каналы чтения документированы в `AGENT_LOG.md`. Сборка: `cargo build --release`, запуск: `target\release\power-mode.exe`. Подробности измерений и ограничений — в `AGENT_LOG.md`.
 
 ## License
 

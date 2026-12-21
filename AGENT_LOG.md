@@ -402,3 +402,97 @@ Machine toolchain notes first: the machine default cargo toolchain is MSVC, whil
 3. The ThrottleStop companion requires interactive UAC consent every time it runs; it cannot and does not attempt unattended elevation.
 4. Only the winget per-user package layout is auto-detected; other install locations need the `windows.throttlestop_path` config override.
 5. `Process.MainWindowHandle=0x0` is not by itself proof of "no window exists"; the validated claim is the stronger user-visible one (no visible window, no taskbar button) established by enumeration.
+
+## Round 5: energy saver synchronization
+
+### Tasking
+
+Synchronize the Windows 11 system energy saver with the three power modes: Eco turns it on, Max turns it off, Normal does not manage it. Apply once per mode switch; never overwrite a manual user flip until the next switch; detect and handle the always-on group policy honestly; everything empirically validated on the real machine.
+
+### Mechanism ground truth established before implementation
+
+All channel facts below were measured on the validation machine (Windows 11 26H2, AC power) with throwaway probes (`target/tools/r5/esprobe.ps1`, `eslatency.ps1`, `eskernel.ps1`) before any product code was written:
+
+- **Write channel**: `ntdll!RtlPublishWnfStateData(0x41C6013DA3BC3075, NULL, u32-LE payload, 4, NULL)` with payload 1 = on / 2 = off returns NTSTATUS 0 and flips the system state. This is the same state publication the Quick Settings tile performs and the same interoperability fact G-Helper uses (`PowerNative.cs` `SetEnergySaver`). No code was copied. The publication call itself measures **~0.04-0.06 ms**; the registry override value flips **~22-34 ms** later (the UMPO service processes asynchronously).
+- **Registry read channel**: `HKLM\System\CurrentControlSet\Control\Power` DWORD `EnergySaverState` — 1 = on, 2 = off. Written by the system itself; reliable on this machine.
+- **Kernel read channel** (the decisive one): `NtPowerInformation(GetPowerSettingValue=59, GUID_ENERGY_SAVER_STATUS=550e8400-e29b-41d4-a716-446655440000)` returns NTSTATUS 0 with the packed layout `u32 total_length` + entries of `u32 change_stamp, u32 value_length, value bytes`; entry 0 value flips 0 ↔ 1 with real engagement. Layout provenance: phnt headers / OpenGlass `Common/SystemSettings.hpp`. This is the only channel that reflects effective engagement on AC power.
+- **Documented `GetSystemPowerStatus` `SystemStatusFlag` does NOT work on this machine**: it stayed 0 for 20+ seconds while energy saver was verifiably engaged. It reflects legacy battery-saver semantics. The product reads it and logs it (Microsoft documents it) but never relies on it. This measurement exactly matches why G-Helper reads the registry first.
+- **Engagement is real, not a registry fiction**: with energy saver turned on through the WNF channel, the panel brightness visibly dimmed from 100% and restored on off. During product validation `WmiMonitorBrightness` readbacks dropped 100% → 49%/34% on engagement and returned to 100% on disengagement — the machine's energy-saver brightness weight acting exactly as Windows documents.
+- **Policy detection**: documented group policy "Enable Energy Saver to Always Be On" lives at `HKLM\Software\Policies\Microsoft\Power\EnergySaver` DWORD `EnableEnergySaver`. On the validation machine the value is absent (policy not in force), so the policy-owned path is implemented and unit-tested but its live branch was not exercisable here — documented as a non-claim below.
+
+### Implementation decisions
+
+- New module `src/energysaver.rs` with the full mechanism provenance and risk statement in its header. ntdll entry points are resolved once with `LoadLibraryA`/`GetProcAddress` (no `windows-sys` dependency added), the same pattern as the powrprof backend.
+- Config: `[modes.eco]/[modes.normal]/[modes.max]` tables with optional `es_preference = "on"|"off"|"none"`. Defaults are the documented product defaults (eco=on, normal=none, max=off). The field is optional per table so a present-but-empty table cannot erase the defaults; freshly written configs show the effective values explicitly.
+- Application: exactly once per **successful** mode switch, on the same worker thread immediately after the backend switch, before hooks. A failed switch never touches energy saver. No enforcement loop anywhere in the design.
+- Every application writes one honest log line, e.g. `energy saver preference for Eco: written; publish 0.06 ms; pre [registry=2 statusflag=0 kernel=0 policy_always_on=false]`. Under the always-on policy the write is skipped and logged as `owned by system always-on policy; write skipped`.
+- Linux: the platform has no energy-saver surface; the module compiles to an inert stub returning `Unsupported`, preference parsing still validates cross-platform.
+
+### Pre-existing widget geometry bug found and fixed in this round
+
+While building the validation harness a serious pre-existing product defect was uncovered and root-caused. Round-5 changes had not touched window creation (`git diff` of `src/main.rs`/`src/widget.rs` was empty), so this bug exists in the round-4 production build as well; it went unnoticed because production runs with `show_widget = false`.
+
+**Symptom**: the moment the widget is visible, the window covers most of the screen (measured `-2,-2` `1541x941` physical on a 1920x1200 display) and the translucent plate painted over `ui.max_rect()` dims the entire desktop; the mode buttons are only painted in a small strip at the top-left.
+
+**Isolation experiment** (temporary diagnostic `examples/winprobe.rs`, since removed; harness `target/tools/r5/probe-winprobe.ps1`): a plain default eframe 0.38.1/winit 0.30.13 window on this machine is created at `1541x941` at position `-2,-2` regardless of the `with_inner_size`/`with_position` builder flags — Windows picks a default placement because the requested geometry is dropped at creation. Flag matrix outcome:
+
+| flags | measured rect |
+|---|---|
+| (plain default window) | `-2,-2 1541x941` |
+| `transparent` / `nodecor` / `minmax` combinations | `-2,-2 1541x941` |
+| continuous `ViewportCommand::InnerSize` | correct small size |
+| one-shot `InnerSize`+`OuterPosition` on first frame | correct size **and** position, including when the window starts hidden and is shown later |
+
+This is the same class of builder unreliability the round-1 code already worked around for visibility (`ViewportCommand::Visible` reassertion in `PowerModeApp::new`); geometry was simply never reasserted.
+
+**Product fix** (`src/app.rs`): after startup the app reasserts `InnerSize(WIDGET_SIZE)` and — once, because the user can drag afterwards — `OuterPosition` from the configured `widget_x`/`widget_y`; additionally the target size is reasserted on every logic pass while the widget is visible (cheap, and can never fight the user because the window is fixed-size by design; also self-heals DPI/monitor changes). Verified on the real binary: window measured at exactly the configured position with the correct widget size, and full-screen screenshots confirm the desktop dimming is gone.
+
+**Contamination note**: on machines where the bug struck while the widget was visible, `track_widget_position` may have persisted the bogus `-2,-2` placement into `widget_x`/`widget_y`; the fix cannot distinguish that artifact from a deliberate user position, so affected users may need to drag the widget once. Documented transparently rather than silently heuristic-filtered.
+
+### Empirical validation of the energy-saver coupling
+
+Harness `target/tools/r5/validate-r5-energysaver.ps1` (final run `r5-energysaver.log`, PASS) drives the development binary through **real physical mouse clicks on the floating widget** — the widget window is located by the dev process PID, making the input path immune to shell tray enumeration state. The dev instance uses the debug-only isolated config/tray identity; the production instance is never touched; all user state (scheme, overlays, energy-saver state) is captured and restored. Full sequence:
+
+| phase | action | measured result |
+|---|---|---|
+| A | click Eco | scheme active in 397.7 ms, overlays in 1077.9 ms; **registry channel = on in 34.4 ms, kernel channel = on in 8.8 ms**; brightness 100% → 49%; app log line `written; publish 0.06 ms; pre [registry=2 statusflag=0 kernel=0 policy_always_on=false]` present |
+| B | click Max | scheme active in ~1 s; **registry = off in 3.5 ms, kernel = off immediately**; brightness back to 100% |
+| C | harness simulates the user's manual flip to off while Eco active | power-mode **never overwrote it** (state still off after 5+ s, zero reapplication log lines) |
+| D | click Normal | energy-saver state **unchanged** (still off as the user left it); log shows `not managed by this mode` |
+| E | click Eco again | preference re-applied on the mode switch: registry/kernel on, brightness dimmed again |
+| — | console-window monitor for the whole run | `monitor-start` only — **zero console-window events** |
+
+The tray-menu input path was validated separately in the regression harness below (both paths funnel into the same `apply_mode`).
+
+### Round-5 regression validation of rounds 1-4 features
+
+Harness `target/tools/r5/validate-r5-regression.ps1` adapted from round 4, driving the tray menu through real UIAutomation clicks (`r5-regression.log`, PASS):
+
+- tray-menu mode clicks with readbacks: Eco activeMs=192.9 / overlayMs=434.3, Normal activeMs=932.4 (in-environment timing noise, correct end state), Max activeMs=351.1/overlayMs=351.1 — same performance class as round 2/4 measurements;
+- **energy-saver coupling confirmed through the tray input path too**: Eco → registry on, Normal → untouched, Max → registry off;
+- startup convergence with `agent_mode=true`+`keep_screen_on=true`: execution-state flags `0x80000043` logged, lid apply chain finished;
+- restore convergence with toggles flipped off: `agent mode lid restore finished … backup cleared`; post-restore LIDACTION readbacks 0/0 on all schemes;
+- console-window monitor content: `monitor-start` only — **zero console-window events** across three process starts, three hook-firing (`ping.exe`) mode clicks and the lid powercfg chains;
+- cleanup restored scheme, overlays, LIDACTION and the pre-test energy-saver state (`publish rc=0x00000000 registry now=2`).
+
+Round-4 feature harnesses re-run against the round-5 binary:
+
+- **PBUTTONACTION** (`validate-pbutton.ps1`, PASS): startup-apply convergence for every action across all three schemes — display_off 4/4, do_nothing 0/0, sleep 1/1, shut_down 3/3 — and system_default restore returning the owner's exact asymmetric pre-test state `Eco=4/1 Max=1/1 Normal=1/1`.
+- **ThrottleStop companion** (`test-ts-helper-fake.ps1`, PASS): full helper protocol against the fake install — masks `0x00300120`→`0x003009A0` ×4, `changed=1`, `stopped_count=1`, backup preserved, process restarted with a new pid, helper exit code 0.
+
+One environmental note: mid-round the shell overflow chevron temporarily disappeared from UIAutomation enumeration while the machine owner was reconfiguring the system; it recovered afterwards. The regression harness is robust to this through its retry loop, and the widget-driven harness does not depend on shell enumeration at all.
+
+### Build and test matrix for round 5
+
+- Windows `cargo test` under `stable-x86_64-pc-windows-gnu`: **50 passed, 0 failed** (36 round-4 tests + 14 new: WNF payload encoding, packed kernel-output parsing incl. malformed buffers, registry/policy read logic, preference resolution/defaults/serde round-trips, apply-report description honesty).
+- Windows `cargo build --release`: success, full optimized build **2 min 35 s** incremental. Executable = **4,986,368 bytes**; PE subsystem byte verified **2 (GUI)** — no console window on launch.
+- Linux `cargo check --target x86_64-unknown-linux-gnu`: **success** (3 min 11 s full check), the energy-saver module compiling to its documented inert stub.
+- The `dlltool.exe`/`as.exe` GNU toolchain requirement from round 4 applied again: the MSYS2 binutils tree was copied into gitignored `target/tools/` and its `bin` directory prepended to PATH for the release build (documented machine setup fact, automated by `scripts/setup-windows-build.ps1`).
+
+### Residual round-5 limitations / non-claims
+
+1. The WNF write channel is undocumented. It is field-proven by G-Helper and identical to what the Quick Settings tile performs, but Microsoft may change it in a future build; the failure mode is a logged non-zero NTSTATUS and no other feature is affected.
+2. The always-on group-policy branch (`EnableEnergySaver` policy present) is implemented and unit-tested but was **not** exercisable on the validation machine because the policy is absent here; the skip-and-log behavior under a live policy is therefore unproven empirically.
+3. What energy saver actually does when engaged (brightness weight, throttling) is owned by the machine's own energy-saver configuration; power-mode flips the system state only. Engagement reality was nevertheless proven through brightness readbacks dropping and restoring on this machine.
+4. The kernel read channel layout is undocumented-but-stable (phnt/OpenGlass); it is read-only diagnostics — the product never depends on it for the write path.
+5. `SystemStatusFlag` is read and logged because Microsoft documents it, but it does not reflect modern energy-saver engagement on AC power (measured); no conclusion is ever drawn from it alone.
