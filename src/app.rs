@@ -57,6 +57,13 @@ enum BackendEvent {
         vanished: Vec<String>,
         elapsed: Duration,
     },
+    /// Elevated ThrottleStop helper completed (or failed before/during
+    /// elevation). The operation is asynchronous because UAC consent and the
+    /// stop/patch/restart protocol must never block UI input.
+    ThrottleStopConfigureFinished {
+        result: Result<crate::throttlestop::ConfigureReport, String>,
+        elapsed: Duration,
+    },
 }
 
 pub struct PowerModeApp {
@@ -80,6 +87,9 @@ pub struct PowerModeApp {
     /// One PBUTTONACTION worker chain at a time. As with lid operations, the
     /// latest user intent lives in config and completion handlers converge to it.
     power_button_op_in_progress: bool,
+    /// ThrottleStop companion configuration is idempotent but potentially
+    /// waits on UAC and process restart, so concurrent invocations are refused.
+    throttlestop_op_in_progress: bool,
     widget: WidgetState,
     status_message: Option<String>,
     exit_requested: bool,
@@ -146,6 +156,7 @@ impl PowerModeApp {
             current_mode,
             lid_op_in_progress: false,
             power_button_op_in_progress: false,
+            throttlestop_op_in_progress: false,
             status_message,
             exit_requested: false,
         };
@@ -186,6 +197,7 @@ impl PowerModeApp {
             }
             TrayCommand::DisplayOffNow => self.display_off_now(),
             TrayCommand::SetPowerButtonAction(action) => self.set_power_button_action(action),
+            TrayCommand::ConfigureThrottleStop => self.configure_throttlestop(),
             TrayCommand::OpenConfig => self.open_config(),
             TrayCommand::About => {
                 self.widget.about_open = true;
@@ -502,6 +514,36 @@ impl PowerModeApp {
                 self.save_config();
                 self.continue_power_button_ops_if_needed(PowerButtonAction::SystemDefault);
             }
+            BackendEvent::ThrottleStopConfigureFinished { result, elapsed } => {
+                self.throttlestop_op_in_progress = false;
+                match result {
+                    Ok(report) => {
+                        crate::logging::log_line(&format!(
+                            "throttlestop companion finished in {:.1} ms; exe={} ini={} Options1..4 before={:?} after={:?} changed={} stopped={} restarted={}",
+                            elapsed.as_secs_f64() * 1000.0,
+                            report.exe_path.display(),
+                            report.ini_path.display(),
+                            report.before,
+                            report.after,
+                            report.changed,
+                            report.stopped_count,
+                            report.restarted
+                        ));
+                        self.status_message = Some(if report.changed {
+                            "ThrottleStop configured for invisible start".to_owned()
+                        } else {
+                            "ThrottleStop already configured for invisible start".to_owned()
+                        });
+                    }
+                    Err(err) => {
+                        crate::logging::log_line(&format!(
+                            "throttlestop companion failed after {:.1} ms: {err}",
+                            elapsed.as_secs_f64() * 1000.0
+                        ));
+                        self.status_message = Some(format!("ThrottleStop configuration failed: {err}"));
+                    }
+                }
+            }
         }
     }
 
@@ -628,6 +670,42 @@ impl PowerModeApp {
             action.menu_label()
         ));
         self.start_power_button_op();
+    }
+
+    /// Start the one-shot ThrottleStop companion operation. The worker owns
+    /// the whole synchronous sequence because ShellExecute `runas` can itself
+    /// wait for UAC consent; the egui thread must remain responsive regardless.
+    fn configure_throttlestop(&mut self) {
+        if self.throttlestop_op_in_progress {
+            self.status_message =
+                Some("ThrottleStop configuration is already in progress".to_owned());
+            return;
+        }
+        self.throttlestop_op_in_progress = true;
+        self.status_message = Some(
+            "ThrottleStop: approve the elevation prompt to configure invisible start…".to_owned(),
+        );
+        crate::logging::log_line("throttlestop companion requested");
+
+        let override_path = self.store.config.windows.throttlestop_path.clone();
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-throttlestop".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let result = crate::throttlestop::configure_with_elevation(
+                    override_path.as_deref(),
+                );
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::ThrottleStopConfigureFinished { result, elapsed });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.throttlestop_op_in_progress = false;
+            crate::logging::log_line(&format!("throttlestop worker spawn failed: {err}"));
+            self.status_message = Some(format!("ThrottleStop configuration could not start: {err}"));
+        }
     }
 
     /// Start the PBUTTONACTION worker chain matching the current config intent.

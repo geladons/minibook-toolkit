@@ -10,5 +10,6 @@ pub mod logging;
 pub mod mode;
 pub mod power_button;
 pub(crate) mod process;
+pub mod throttlestop;
 pub mod tray;
 pub mod widget;

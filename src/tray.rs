@@ -43,6 +43,7 @@ pub enum TrayCommand {
     ToggleKeepScreenOn,
     DisplayOffNow,
     SetPowerButtonAction(PowerButtonAction),
+    ConfigureThrottleStop,
     OpenConfig,
     About,
     Exit,
@@ -63,6 +64,7 @@ struct PreparedTray {
     autostart_item: CheckMenuItem,
     power_button_items: [CheckMenuItem; 5],
     power_button_menu: Submenu,
+    throttlestop_item: MenuItem,
     settings_menu: Submenu,
     icon: Icon,
 }
@@ -87,6 +89,8 @@ struct TrayParts {
     power_button_items: [CheckMenuItem; 5],
     #[allow(dead_code)]
     power_button_menu: Submenu,
+    #[allow(dead_code)]
+    throttlestop_item: MenuItem,
     #[allow(dead_code)]
     settings_menu: Submenu,
 }
@@ -165,12 +169,21 @@ impl PreparedTray {
                 .append(item)
                 .map_err(|err| format!("build power button menu: {err}"))?;
         }
+        let throttlestop_item = MenuItem::with_id(
+            "settings.configure_throttlestop",
+            "Configure ThrottleStop for invisible start",
+            cfg!(windows),
+            None,
+        );
         let settings_menu = Submenu::new("Settings", true);
         settings_menu
             .append(&autostart_item)
             .map_err(|err| format!("build settings menu: {err}"))?;
         settings_menu
             .append(&power_button_menu)
+            .map_err(|err| format!("build settings menu: {err}"))?;
+        settings_menu
+            .append(&throttlestop_item)
             .map_err(|err| format!("build settings menu: {err}"))?;
         settings_menu
             .append(&open_config_item)
@@ -213,6 +226,7 @@ impl PreparedTray {
             autostart_item,
             power_button_items,
             power_button_menu,
+            throttlestop_item,
             settings_menu,
             icon,
         })
@@ -241,6 +255,7 @@ impl PreparedTray {
             autostart_item: self.autostart_item,
             power_button_items: self.power_button_items,
             power_button_menu: self.power_button_menu,
+            throttlestop_item: self.throttlestop_item,
             settings_menu: self.settings_menu,
         })
     }
@@ -439,6 +454,7 @@ fn install_event_handlers(
                 "power.keep_screen_on" => Some(TrayCommand::ToggleKeepScreenOn),
                 "power.display_off" => Some(TrayCommand::DisplayOffNow),
                 "settings.autostart" => Some(TrayCommand::ToggleAutostart),
+                "settings.configure_throttlestop" => Some(TrayCommand::ConfigureThrottleStop),
                 "settings.open_config" => Some(TrayCommand::OpenConfig),
                 "app.about" => Some(TrayCommand::About),
                 "app.exit" => Some(TrayCommand::Exit),

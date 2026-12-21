@@ -81,6 +81,11 @@ pub struct WindowsConfig {
     /// completed successfully.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub power_button_backup: std::collections::BTreeMap<String, [u32; 2]>,
+    /// Optional explicit path to ThrottleStop.exe. When absent the companion
+    /// scans the per-user winget package directory. This is only a detection
+    /// override; power-mode never downloads or bundles ThrottleStop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throttlestop_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -7,6 +7,17 @@ use power_mode::mode::Mode;
 use power_mode::widget::WIDGET_SIZE;
 
 fn main() -> eframe::Result<()> {
+    // Elevated ThrottleStop companion helper. This branch intentionally runs
+    // before config loading, logging setup, backend creation, tray registration
+    // and eframe startup: the helper is a short-lived worker process, never a
+    // second power-mode application instance.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == power_mode::throttlestop::helper_cli_arg() {
+        std::process::exit(power_mode::throttlestop::run_helper_cli(std::path::Path::new(
+            &args[2],
+        )));
+    }
+
     power_mode::logging::log_line("power-mode starting");
 
     let mut store = ConfigStore::load();
