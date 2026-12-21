@@ -1,6 +1,7 @@
 use crate::backend::PowerBackend;
 use crate::config::ConfigStore;
 use crate::mode::Mode;
+use crate::power_button::PowerButtonAction;
 use crate::tray::{create_tray, TrayCommand, TrayController};
 use crate::widget::{show_widget, WidgetAction, WidgetState, ABOUT_SIZE, WIDGET_SIZE};
 use eframe::egui;
@@ -38,6 +39,24 @@ enum BackendEvent {
         vanished: Vec<String>,
         elapsed: Duration,
     },
+    /// First phase of a power-button apply chain. `action` is the operation's
+    /// target, not necessarily the latest config value if the user clicked
+    /// again while powercfg was running.
+    PowerButtonCaptureFinished {
+        action: PowerButtonAction,
+        captured: BTreeMap<String, [u32; 2]>,
+        errors: Vec<String>,
+    },
+    PowerButtonApplyFinished {
+        action: PowerButtonAction,
+        result: Result<(), String>,
+        elapsed: Duration,
+    },
+    PowerButtonRestoreFinished {
+        result: Result<(), String>,
+        vanished: Vec<String>,
+        elapsed: Duration,
+    },
 }
 
 pub struct PowerModeApp {
@@ -58,6 +77,9 @@ pub struct PowerModeApp {
     /// their own: `config.agent_mode` always holds the latest user intent and
     /// the completion handler simply compares it with the finished operation.
     lid_op_in_progress: bool,
+    /// One PBUTTONACTION worker chain at a time. As with lid operations, the
+    /// latest user intent lives in config and completion handlers converge to it.
+    power_button_op_in_progress: bool,
     widget: WidgetState,
     status_message: Option<String>,
     exit_requested: bool,
@@ -88,6 +110,7 @@ impl PowerModeApp {
             store.config.autostart,
             store.config.agent_mode,
             store.config.keep_screen_on,
+            store.config.power_button_action,
             tx,
         )?;
         // winit/Windows can physically show a newly created window even when the
@@ -122,6 +145,7 @@ impl PowerModeApp {
             mode_revision: 0,
             current_mode,
             lid_op_in_progress: false,
+            power_button_op_in_progress: false,
             status_message,
             exit_requested: false,
         };
@@ -138,13 +162,15 @@ impl PowerModeApp {
     /// interrupted restore that is completed now.
     fn reassert_power_toggles_at_startup(&mut self) {
         if self.store.config.agent_mode || self.store.config.keep_screen_on {
-            if let Err(err) =
-                crate::execstate::apply(self.store.config.agent_mode, self.store.config.keep_screen_on)
-            {
+            if let Err(err) = crate::execstate::apply(
+                self.store.config.agent_mode,
+                self.store.config.keep_screen_on,
+            ) {
                 self.status_message = Some(format!("Power assertions unavailable: {err}"));
             }
         }
         self.start_lid_op();
+        self.start_power_button_op();
     }
 
     fn process_command(&mut self, ctx: &egui::Context, command: TrayCommand) {
@@ -155,8 +181,11 @@ impl PowerModeApp {
             TrayCommand::ShowWidget => self.set_widget_visible(ctx, true),
             TrayCommand::ToggleAutostart => self.toggle_autostart(),
             TrayCommand::ToggleAgentMode => self.set_agent_mode(!self.store.config.agent_mode),
-            TrayCommand::ToggleKeepScreenOn => self.set_keep_screen_on(!self.store.config.keep_screen_on),
+            TrayCommand::ToggleKeepScreenOn => {
+                self.set_keep_screen_on(!self.store.config.keep_screen_on)
+            }
             TrayCommand::DisplayOffNow => self.display_off_now(),
+            TrayCommand::SetPowerButtonAction(action) => self.set_power_button_action(action),
             TrayCommand::OpenConfig => self.open_config(),
             TrayCommand::About => {
                 self.widget.about_open = true;
@@ -251,7 +280,8 @@ impl PowerModeApp {
                 match result {
                     Ok(()) => {
                         self.current_mode = mode;
-                        let hook_result = crate::hooks::run_for_mode(&self.store.config.hooks, mode);
+                        let hook_result =
+                            crate::hooks::run_for_mode(&self.store.config.hooks, mode);
                         let mut message = format!("{} mode active", self.current_mode);
                         if let Err(err) = hook_result {
                             message.push_str(&format!("; hook failed: {err}"));
@@ -294,8 +324,10 @@ impl PowerModeApp {
                 for err in &errors {
                     crate::logging::log_line(&format!("lid capture: {err}"));
                 }
-                let inserted =
-                    crate::agent::merge_backup(&mut self.store.config.windows.agent_lid_backup, &captured);
+                let inserted = crate::agent::merge_backup(
+                    &mut self.store.config.windows.agent_lid_backup,
+                    &captured,
+                );
                 crate::logging::log_line(&format!(
                     "lid capture: {} schemes read, {inserted} new backup entries",
                     captured.len()
@@ -313,7 +345,8 @@ impl PowerModeApp {
                     .collect();
                 if schemes.is_empty() {
                     self.lid_op_in_progress = false;
-                    let message = "Agent mode: no lid values could be captured; schemes untouched".to_owned();
+                    let message =
+                        "Agent mode: no lid values could be captured; schemes untouched".to_owned();
                     crate::logging::log_line(&message);
                     self.status_message = Some(message);
                     self.continue_lid_ops_if_needed(true);
@@ -358,7 +391,8 @@ impl PowerModeApp {
                             "agent mode lid restore finished in {:.1} ms; backup cleared",
                             elapsed.as_secs_f64() * 1000.0
                         ));
-                        self.status_message = Some("Agent mode off — lid action restored".to_owned());
+                        self.status_message =
+                            Some("Agent mode off — lid action restored".to_owned());
                     }
                     Err(err) => {
                         // The backup is deliberately kept: the next startup's
@@ -369,6 +403,104 @@ impl PowerModeApp {
                 }
                 self.save_config();
                 self.continue_lid_ops_if_needed(false);
+            }
+            BackendEvent::PowerButtonCaptureFinished {
+                action,
+                captured,
+                errors,
+            } => {
+                for err in &errors {
+                    crate::logging::log_line(&format!("power-button capture: {err}"));
+                }
+                let inserted = crate::power_button::merge_backup(
+                    &mut self.store.config.windows.power_button_backup,
+                    &captured,
+                );
+                crate::logging::log_line(&format!(
+                    "power-button capture for {}: {} schemes read, {inserted} new backup entries",
+                    action.menu_label(),
+                    captured.len()
+                ));
+                self.save_config();
+                // Apply only to backup-covered schemes. A setting whose original
+                // value could not be captured is never written, because it could
+                // not be restored by System default later.
+                let schemes: Vec<String> = self
+                    .store
+                    .config
+                    .windows
+                    .power_button_backup
+                    .keys()
+                    .cloned()
+                    .collect();
+                if schemes.is_empty() {
+                    self.power_button_op_in_progress = false;
+                    let message =
+                        "Power button action: no values could be captured; schemes untouched"
+                            .to_owned();
+                    crate::logging::log_line(&message);
+                    self.status_message = Some(message);
+                    self.continue_power_button_ops_if_needed(action);
+                } else {
+                    self.spawn_power_button_apply(schemes, action);
+                }
+            }
+            BackendEvent::PowerButtonApplyFinished {
+                action,
+                result,
+                elapsed,
+            } => {
+                self.power_button_op_in_progress = false;
+                match &result {
+                    Ok(()) => {
+                        crate::logging::log_line(&format!(
+                            "power-button action '{}' apply finished in {:.1} ms",
+                            action.menu_label(),
+                            elapsed.as_secs_f64() * 1000.0
+                        ));
+                        self.status_message =
+                            Some(format!("Power button action: {}", action.menu_label()));
+                    }
+                    Err(err) => {
+                        crate::logging::log_line(&format!("power-button apply failed: {err}"));
+                        self.status_message = Some(format!("Power button writes failed: {err}"));
+                    }
+                }
+                self.continue_power_button_ops_if_needed(action);
+            }
+            BackendEvent::PowerButtonRestoreFinished {
+                result,
+                vanished,
+                elapsed,
+            } => {
+                self.power_button_op_in_progress = false;
+                for scheme in &vanished {
+                    crate::logging::log_line(&format!(
+                        "power-button restore: scheme {scheme} no longer exists; dropping backup entry"
+                    ));
+                    self.store.config.windows.power_button_backup.remove(scheme);
+                }
+                match &result {
+                    Ok(()) => {
+                        self.store.config.windows.power_button_backup.clear();
+                        crate::logging::log_line(&format!(
+                            "power-button restore finished in {:.1} ms; backup cleared",
+                            elapsed.as_secs_f64() * 1000.0
+                        ));
+                        self.status_message =
+                            Some("Power button action: system default restored".to_owned());
+                    }
+                    Err(err) => {
+                        // Keep the backup for the next startup convergence retry.
+                        crate::logging::log_line(&format!(
+                            "power-button restore incomplete: {err}"
+                        ));
+                        self.status_message =
+                            Some(format!("Power button restore incomplete: {err}"));
+                    }
+                }
+                self.save_config();
+                self.continue_power_button_ops_if_needed(PowerButtonAction::SystemDefault);
             }
         }
     }
@@ -409,7 +541,9 @@ impl PowerModeApp {
         } else {
             WIDGET_SIZE
         };
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(size[0], size[1])));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            size[0], size[1],
+        )));
     }
 
     fn toggle_autostart(&mut self) {
@@ -478,6 +612,121 @@ impl PowerModeApp {
         }
     }
 
+    fn set_power_button_action(&mut self, action: PowerButtonAction) {
+        self.store.config.power_button_action = action;
+        self.save_config();
+        if let Some(tray) = &mut self.tray {
+            tray.update_power_button_action(action);
+        }
+        self.status_message = Some(if action == PowerButtonAction::SystemDefault {
+            "Power button action: restoring system default…".to_owned()
+        } else {
+            format!("Power button action: applying {}…", action.menu_label())
+        });
+        crate::logging::log_line(&format!(
+            "power-button action selection changed to '{}'",
+            action.menu_label()
+        ));
+        self.start_power_button_op();
+    }
+
+    /// Start the PBUTTONACTION worker chain matching the current config intent.
+    /// Non-default actions capture originals before writing; System default is
+    /// a restore operation. There is no separate click queue: completion
+    /// handlers compare the finished operation's target with the latest config
+    /// and immediately start the next operation when they differ.
+    fn start_power_button_op(&mut self) {
+        if self.power_button_op_in_progress {
+            return;
+        }
+        let action = self.store.config.power_button_action;
+        if action == PowerButtonAction::SystemDefault
+            && self.store.config.windows.power_button_backup.is_empty()
+        {
+            return;
+        }
+        self.power_button_op_in_progress = true;
+        if action == PowerButtonAction::SystemDefault {
+            self.spawn_power_button_restore();
+        } else {
+            let configured = configured_scheme_guids(&self.store.config.windows);
+            let targets = crate::power_button::target_schemes(&configured);
+            let tx = self.backend_tx.clone();
+            let egui_ctx = self.egui_ctx.clone();
+            let spawn_result = thread::Builder::new()
+                .name("power-mode-button-capture".to_owned())
+                .spawn(move || {
+                    let (captured, errors) = crate::power_button::capture_values(&targets);
+                    let _ = tx.send(BackendEvent::PowerButtonCaptureFinished {
+                        action,
+                        captured,
+                        errors,
+                    });
+                    egui_ctx.request_repaint();
+                });
+            if let Err(err) = spawn_result {
+                self.power_button_op_in_progress = false;
+                crate::logging::log_line(&format!(
+                    "power-button capture worker spawn failed: {err}"
+                ));
+                self.status_message = Some(format!("Power button capture could not start: {err}"));
+            }
+        }
+    }
+
+    fn spawn_power_button_apply(&mut self, schemes: Vec<String>, action: PowerButtonAction) {
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-button-apply".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let result = crate::power_button::apply_action(&schemes, action);
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::PowerButtonApplyFinished {
+                    action,
+                    result,
+                    elapsed,
+                });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.power_button_op_in_progress = false;
+            crate::logging::log_line(&format!("power-button apply worker spawn failed: {err}"));
+            self.status_message = Some(format!("Power button apply could not start: {err}"));
+        }
+    }
+
+    fn spawn_power_button_restore(&mut self) {
+        let backup = self.store.config.windows.power_button_backup.clone();
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-button-restore".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let (result, vanished) = crate::power_button::restore_values(&backup);
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::PowerButtonRestoreFinished {
+                    result,
+                    vanished,
+                    elapsed,
+                });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.power_button_op_in_progress = false;
+            crate::logging::log_line(&format!("power-button restore worker spawn failed: {err}"));
+            self.status_message = Some(format!("Power button restore could not start: {err}"));
+        }
+    }
+
+    fn continue_power_button_ops_if_needed(&mut self, finished_action: PowerButtonAction) {
+        if self.store.config.power_button_action != finished_action {
+            self.start_power_button_op();
+        }
+    }
+
     /// Start the persistent LIDACTION worker chain matching the current
     /// `config.agent_mode` intent, unless one is already running. There is no
     /// separate toggle queue: the completion handler re-reads the config,
@@ -506,7 +755,8 @@ impl PowerModeApp {
             if let Err(err) = spawn_result {
                 self.lid_op_in_progress = false;
                 crate::logging::log_line(&format!("lid capture worker spawn failed: {err}"));
-                self.status_message = Some(format!("Agent mode lid capture could not start: {err}"));
+                self.status_message =
+                    Some(format!("Agent mode lid capture could not start: {err}"));
             }
         } else {
             self.spawn_lid_restore();
@@ -580,7 +830,10 @@ impl PowerModeApp {
             Ok(_) => self.status_message = Some("Configuration opened".to_owned()),
             Err(err) => {
                 self.status_message = Some(format!("Could not open config: {err}"));
-                crate::logging::log_line(&format!("open config failed for {}: {err}", path.display()));
+                crate::logging::log_line(&format!(
+                    "open config failed for {}: {err}",
+                    path.display()
+                ));
             }
         }
     }
@@ -709,9 +962,13 @@ impl Drop for PowerModeApp {
 /// entries (backend initialization never completed) are simply absent; the
 /// lid orchestration still covers a foreign active scheme in that case.
 fn configured_scheme_guids(windows: &crate::config::WindowsConfig) -> Vec<String> {
-    [&windows.eco_scheme, &windows.normal_scheme, &windows.max_scheme]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect()
+    [
+        &windows.eco_scheme,
+        &windows.normal_scheme,
+        &windows.max_scheme,
+    ]
+    .into_iter()
+    .flatten()
+    .cloned()
+    .collect()
 }

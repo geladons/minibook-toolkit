@@ -31,6 +31,15 @@ pub const SUB_BUTTONS: &str = "4f971e89-eebd-4455-a8de-9e59040e7347";
 /// empirically on the round-3 validation machine).
 pub const LIDACTION: &str = "5ca83367-6e45-459f-a27b-476b1d01c936";
 
+/// Power button action. The documented powercfg aliases are used for writes
+/// because they remain accepted even though this setting is hidden from the
+/// control panel; hidden-state readback requires `/qh` rather than plain `/q`.
+/// Windows values: 0 = do nothing, 1 = sleep, 2 = hibernate, 3 = shut down,
+/// 4 = turn off the display (Windows 11).
+const SUB_BUTTONS_ALIAS: &str = "SUB_BUTTONS";
+const PBUTTONACTION_ALIAS: &str = "PBUTTONACTION";
+pub const PBUTTONACTION: &str = "7648efa3-dd9c-4e3e-b566-50f929386280";
+
 #[derive(Debug, Clone)]
 struct SchemeGuids {
     eco: String,
@@ -151,9 +160,7 @@ impl PowerBackend for WindowsPowerBackend {
         }
 
         let text = display_line.to_lowercase();
-        if text.contains("power saver")
-            || text.contains("energy saver")
-            || text.contains("эконом")
+        if text.contains("power saver") || text.contains("energy saver") || text.contains("эконом")
         {
             Mode::Eco
         } else if text.contains("ultimate")
@@ -217,7 +224,12 @@ fn take_scheme(
     found
         .remove(mode.scheme_name())
         .map(|guid| guid.to_ascii_lowercase())
-        .ok_or_else(|| BackendError::from(format!("{} disappeared from powercfg /list", mode.scheme_name())))
+        .ok_or_else(|| {
+            BackendError::from(format!(
+                "{} disappeared from powercfg /list",
+                mode.scheme_name()
+            ))
+        })
 }
 
 fn scan_powermode_schemes() -> Result<std::collections::HashMap<String, String>> {
@@ -321,7 +333,7 @@ pub fn active_scheme_guid_string() -> Result<String> {
 /// from power worker threads without ever flashing a console.
 pub fn read_lid_action(scheme: &str) -> Result<(u32, u32)> {
     let output = run_powercfg(&["/qh", scheme, SUB_BUTTONS, LIDACTION])?;
-    parse_lid_indices(&output).ok_or_else(|| {
+    parse_power_setting_indices(&output).ok_or_else(|| {
         BackendError::from(format!(
             "could not parse LIDACTION indices for scheme {scheme} from powercfg /qh output: {output:?}"
         ))
@@ -335,12 +347,33 @@ pub fn write_lid_action(scheme: &str, ac: u32, dc: u32) -> Result<()> {
     set_ac_dc(scheme, SUB_BUTTONS, LIDACTION, ac, dc)
 }
 
+/// Read the power-button action AC/DC indices of one scheme. Plain `/query`
+/// prints only the scheme header for this hidden setting on Windows 11; `/qh`
+/// is the documented hidden-settings query and is what power-mode validates.
+pub fn read_power_button_action(scheme: &str) -> Result<(u32, u32)> {
+    let output = run_powercfg(&["/qh", scheme, SUB_BUTTONS_ALIAS, PBUTTONACTION_ALIAS])?;
+    parse_power_setting_indices(&output).ok_or_else(|| {
+        BackendError::from(format!(
+            "could not parse PBUTTONACTION indices for scheme {scheme} from powercfg /qh output: {output:?}"
+        ))
+    })
+}
+
+/// Write both supply branches of the power-button action for one scheme using
+/// the documented powercfg aliases. The caller reactivates the active scheme
+/// after the batch so the new value applies immediately.
+pub fn write_power_button_action(scheme: &str, ac: u32, dc: u32) -> Result<()> {
+    set_ac_dc(scheme, SUB_BUTTONS_ALIAS, PBUTTONACTION_ALIAS, ac, dc)
+}
+
 /// True when the scheme GUID is still present in `powercfg /list`. Restore
 /// paths use this to treat a user-deleted scheme as trivially restored
 /// instead of retrying impossible writes forever.
 pub fn scheme_exists(scheme: &str) -> Result<bool> {
     let output = run_powercfg(&["/list"])?;
-    Ok(output.to_ascii_lowercase().contains(&scheme.to_ascii_lowercase()))
+    Ok(output
+        .to_ascii_lowercase()
+        .contains(&scheme.to_ascii_lowercase()))
 }
 
 /// Re-assert the currently active scheme so power setting writes performed
@@ -361,10 +394,10 @@ pub fn reactivate_active_scheme() -> Result<()> {
     }
 }
 
-/// Parse the `Current AC/DC Power Setting Index` hex lines of a
-/// `powercfg /qh <scheme> <SUB_BUTTONS> <LIDACTION>` query. The possible-value
-/// lines are ignored by keying on the exact `Current` prefixes.
-fn parse_lid_indices(text: &str) -> Option<(u32, u32)> {
+/// Parse the `Current AC/DC Power Setting Index` hex lines of a targeted
+/// `powercfg /qh` power-setting query. Possible-value lines are ignored by
+/// keying on the exact `Current` prefixes.
+fn parse_power_setting_indices(text: &str) -> Option<(u32, u32)> {
     let mut ac = None;
     let mut dc = None;
     for line in text.lines() {
@@ -382,7 +415,9 @@ fn parse_lid_indices(text: &str) -> Option<(u32, u32)> {
 }
 
 fn parse_hex_index(text: &str) -> Option<u32> {
-    let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))?;
     u32::from_str_radix(hex, 16).ok()
 }
 
@@ -447,7 +482,8 @@ mod tests {
 
     #[test]
     fn extracts_lowercase_guid() {
-        let text = "Power Scheme GUID: DC9C4BA4-DDAE-4F9C-B6E4-FD78293D3B15  (Ultimate Performance)";
+        let text =
+            "Power Scheme GUID: DC9C4BA4-DDAE-4F9C-B6E4-FD78293D3B15  (Ultimate Performance)";
         assert_eq!(
             extract_guid(text).as_deref(),
             Some("dc9c4ba4-ddae-4f9c-b6e4-fd78293d3b15")
@@ -470,14 +506,14 @@ mod tests {
                     Possible Setting Friendly Name: Sleep\r\n    \
                     Current AC Power Setting Index: 0x00000001\r\n    \
                     Current DC Power Setting Index: 0x00000000\r\n";
-        assert_eq!(parse_lid_indices(text), Some((1, 0)));
+        assert_eq!(parse_power_setting_indices(text), Some((1, 0)));
     }
 
     #[test]
     fn lid_indices_parser_rejects_missing_lines() {
-        assert_eq!(parse_lid_indices("nothing relevant"), None);
+        assert_eq!(parse_power_setting_indices("nothing relevant"), None);
         assert_eq!(
-            parse_lid_indices("Current AC Power Setting Index: 0x00000001"),
+            parse_power_setting_indices("Current AC Power Setting Index: 0x00000001"),
             None
         );
     }
@@ -488,7 +524,10 @@ mod tests {
             Some("AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"),
             "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
         ));
-        assert!(!stored_scheme_matches(None, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"));
+        assert!(!stored_scheme_matches(
+            None,
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        ));
         assert!(!stored_scheme_matches(
             Some("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
             "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"

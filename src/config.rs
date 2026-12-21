@@ -1,3 +1,4 @@
+use crate::power_button::PowerButtonAction;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,10 @@ pub struct Config {
     /// Keep screen on: the display never powers down on idle. Independent of
     /// agent mode; combined on top of it when both are enabled.
     pub keep_screen_on: bool,
+    /// Selected Windows power-button action. `SystemDefault` means the product
+    /// does not manage the setting; after it has been managed once, selecting
+    /// this state restores the values captured before the first write.
+    pub power_button_action: PowerButtonAction,
     pub windows: WindowsConfig,
     pub hooks: Hooks,
 }
@@ -41,6 +46,7 @@ impl Default for Config {
             widget_y: None,
             agent_mode: false,
             keep_screen_on: false,
+            power_button_action: PowerButtonAction::SystemDefault,
             windows: WindowsConfig::default(),
             hooks: Hooks::default(),
         }
@@ -68,6 +74,13 @@ pub struct WindowsConfig {
     /// convergence re-completes.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub agent_lid_backup: std::collections::BTreeMap<String, [u32; 2]>,
+    /// Original PBUTTONACTION (power button action) AC/DC values captured per
+    /// PowerMode scheme before the product first managed that setting. The same
+    /// never-overwrite and startup-convergence invariants as `agent_lid_backup`
+    /// apply. Empty means either the feature has never run or a restore has
+    /// completed successfully.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub power_button_backup: std::collections::BTreeMap<String, [u32; 2]>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -146,8 +159,7 @@ impl ConfigStore {
             .path
             .parent()
             .ok_or_else(|| format!("config path {} has no parent", self.path.display()))?;
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("create {}: {err}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
 
         let mut text = toml::to_string_pretty(&self.config)
             .map_err(|err| format!("serialize config: {err}"))?;
@@ -207,7 +219,9 @@ mod tests {
         let cfg = Config::default();
         assert!(!cfg.agent_mode);
         assert!(!cfg.keep_screen_on);
+        assert_eq!(cfg.power_button_action, PowerButtonAction::SystemDefault);
         assert!(cfg.windows.agent_lid_backup.is_empty());
+        assert!(cfg.windows.power_button_backup.is_empty());
     }
 
     #[test]
@@ -220,10 +234,19 @@ mod tests {
         cfg.windows
             .agent_lid_backup
             .insert("dc9c4ba4-ddae-4f9c-b6e4-fd78293d3b15".to_owned(), [2, 0]);
+        cfg.power_button_action = PowerButtonAction::DisplayOff;
+        cfg.windows
+            .power_button_backup
+            .insert("05923c5a-bfc7-4f71-baf5-387e5a00c534".to_owned(), [4, 1]);
         let text = toml::to_string_pretty(&cfg).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert!(parsed.agent_mode);
         assert!(!parsed.keep_screen_on);
+        assert_eq!(parsed.power_button_action, PowerButtonAction::DisplayOff);
+        assert_eq!(
+            parsed.windows.power_button_backup["05923c5a-bfc7-4f71-baf5-387e5a00c534"],
+            [4, 1]
+        );
         assert_eq!(
             parsed.windows.agent_lid_backup["05923c5a-bfc7-4f71-baf5-387e5a00c534"],
             [1, 1]
@@ -239,7 +262,9 @@ mod tests {
         let cfg = Config::default();
         let text = toml::to_string_pretty(&cfg).unwrap();
         assert!(!text.contains("agent_lid_backup"));
+        assert!(!text.contains("power_button_backup"));
         assert!(text.contains("agent_mode = false"));
         assert!(text.contains("keep_screen_on = false"));
+        assert!(text.contains("power_button_action = \"system_default\""));
     }
 }
