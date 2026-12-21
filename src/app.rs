@@ -15,6 +15,11 @@ enum BackendEvent {
         mode: Mode,
         result: Result<(), String>,
         elapsed: Duration,
+        /// Energy-saver preference application for this switch. Ran on the
+        /// same worker thread immediately after a successful backend switch;
+        /// None when the switch itself failed (a mode that never engaged must
+        /// not touch energy saver) or when the preference is `none`.
+        energy_saver: Option<crate::energysaver::ApplyReport>,
     },
     RefreshFinished {
         mode: Mode,
@@ -130,6 +135,27 @@ impl PowerModeApp {
         // builder already honored it.
         cc.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(store.config.show_widget));
+        // The initial window geometry suffers the same builder unreliability:
+        // on this Windows/winit combination the requested inner size and
+        // position are dropped during creation, so the window appears at a
+        // Windows-chosen default placement covering most of the screen (the
+        // translucent plate then dims the whole desktop). Reassert both after
+        // startup. The size is additionally re-asserted on every logic pass
+        // while the widget is visible — the window is fixed-size by design,
+        // so reassertion can never fight the user — while the position is
+        // asserted only once here because the user can drag the widget
+        // afterwards and the drag persistence owns it from then on.
+        cc.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                WIDGET_SIZE[0],
+                WIDGET_SIZE[1],
+            )));
+        if let (Some(x), Some(y)) = (store.config.widget_x, store.config.widget_y) {
+            if x.is_finite() && y.is_finite() && x.abs() < 100_000.0 && y.abs() < 100_000.0 {
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+            }
+        }
 
         let mut status_message = backend_error
             .as_ref()
@@ -238,15 +264,27 @@ impl PowerModeApp {
 
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
+        // Captured now, on the UI thread that owns the config: the worker only
+        // receives the immutable decision. Applying the preference is part of
+        // this one switch — never a continuous enforcement.
+        let es_preference = self.store.config.modes.preference_for(mode);
         let thread_name = format!("power-mode-switch-{mode}");
         let spawn_result = thread::Builder::new().name(thread_name).spawn(move || {
             let started = Instant::now();
             let result = backend.set_mode(mode).map_err(|err| err.to_string());
             let elapsed = started.elapsed();
+            // The mode must actually have engaged before its energy-saver
+            // preference is meaningful. A failed switch touches nothing.
+            let energy_saver = if result.is_ok() {
+                Some(crate::energysaver::apply_preference(es_preference))
+            } else {
+                None
+            };
             let _ = tx.send(BackendEvent::SwitchFinished {
                 mode,
                 result,
                 elapsed,
+                energy_saver,
             });
             egui_ctx.request_repaint();
         });
@@ -287,11 +325,25 @@ impl PowerModeApp {
                 mode,
                 result,
                 elapsed,
+                energy_saver,
             } => {
                 self.switch_in_progress = false;
                 match result {
                     Ok(()) => {
                         self.current_mode = mode;
+                        if let Some(report) = &energy_saver {
+                            // `Unsupported` is the documented Linux inert path
+                            // and needs no per-switch noise; every other
+                            // outcome — including the deliberate NotManaged of
+                            // a `none` preference — is positive evidence in
+                            // the log.
+                            if report.outcome != crate::energysaver::ApplyOutcome::Unsupported {
+                                crate::logging::log_line(&format!(
+                                    "energy saver preference for {mode}: {}",
+                                    report.describe()
+                                ));
+                            }
+                        }
                         let hook_result =
                             crate::hooks::run_for_mode(&self.store.config.hooks, mode);
                         let mut message = format!("{} mode active", self.current_mode);
@@ -974,6 +1026,20 @@ impl eframe::App for PowerModeApp {
         }
         self.track_widget_position(ctx);
         if self.widget.visible {
+            // The widget window is fixed-size by design (the about panel swaps
+            // between the two known sizes). Re-asserting the target size on
+            // every logic pass is a cheap self-healing guard: the initial
+            // creation size is unreliable on Windows/winit and display or DPI
+            // changes can resize the window behind egui's back. This can never
+            // fight the user because the window is not user-resizable.
+            let size = if self.widget.about_open {
+                ABOUT_SIZE
+            } else {
+                WIDGET_SIZE
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                size[0], size[1],
+            )));
             // The spec permits cheap monitoring every 5-10 seconds. This is the
             // only periodic wake-up and solely covers shell-modal drag completion,
             // which does not reliably generate a final repaint event on Windows.
