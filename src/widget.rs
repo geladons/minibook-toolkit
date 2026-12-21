@@ -149,9 +149,11 @@ pub fn show_widget(
                         .color(Color32::from_gray(170)),
                 );
                 ui.label(
-                    egui::RichText::new("MIT-licensed clean-room implementation; icons generated procedurally.")
-                        .size(10.5)
-                        .color(Color32::from_gray(170)),
+                    egui::RichText::new(
+                        "MIT-licensed clean-room implementation; icons generated procedurally.",
+                    )
+                    .size(10.5)
+                    .color(Color32::from_gray(170)),
                 );
                 ui.add_space(5.0);
                 if ui.button("Close about").clicked() {
@@ -240,11 +242,17 @@ fn close_button(ui: &mut egui::Ui) -> bool {
     let c = rect.center();
     let stroke = Stroke::new(1.8, Color32::WHITE);
     ui.painter().line_segment(
-        [egui::pos2(c.x - 4.0, c.y - 4.0), egui::pos2(c.x + 4.0, c.y + 4.0)],
+        [
+            egui::pos2(c.x - 4.0, c.y - 4.0),
+            egui::pos2(c.x + 4.0, c.y + 4.0),
+        ],
         stroke,
     );
     ui.painter().line_segment(
-        [egui::pos2(c.x + 4.0, c.y - 4.0), egui::pos2(c.x - 4.0, c.y + 4.0)],
+        [
+            egui::pos2(c.x + 4.0, c.y - 4.0),
+            egui::pos2(c.x - 4.0, c.y + 4.0),
+        ],
         stroke,
     );
     response.clicked()
@@ -295,7 +303,10 @@ fn draw_mode_glyph(painter: &egui::Painter, mode: Mode, c: Pos2, active: bool) {
         Mode::Eco => {
             painter.circle_stroke(c, 6.0, Stroke::new(1.7, color));
             painter.line_segment(
-                [egui::pos2(c.x - 3.0, c.y + 4.0), egui::pos2(c.x + 4.0, c.y - 4.0)],
+                [
+                    egui::pos2(c.x - 3.0, c.y + 4.0),
+                    egui::pos2(c.x + 4.0, c.y - 4.0),
+                ],
                 Stroke::new(1.7, color),
             );
         }

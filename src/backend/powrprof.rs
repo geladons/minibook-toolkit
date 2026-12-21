@@ -67,7 +67,9 @@ impl Guid {
             || bytes[18] != b'-'
             || bytes[23] != b'-'
         {
-            return Err(format!("GUID {text:?} is not in canonical xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx form"));
+            return Err(format!(
+                "GUID {text:?} is not in canonical xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx form"
+            ));
         }
         if !bytes
             .iter()
@@ -85,7 +87,11 @@ impl Guid {
             .map_err(|err| format!("parse GUID data3 from {text:?}: {err}"))?;
         let mut data4 = [0_u8; 8];
         for (index, byte) in data4.iter_mut().enumerate() {
-            let start = if index < 2 { 19 + index * 2 } else { 24 + (index - 2) * 2 };
+            let start = if index < 2 {
+                19 + index * 2
+            } else {
+                24 + (index - 2) * 2
+            };
             *byte = u8::from_str_radix(&text[start..start + 2], 16)
                 .map_err(|err| format!("parse GUID data4 byte {index} from {text:?}: {err}"))?;
         }
@@ -311,8 +317,17 @@ mod tests {
 
     #[test]
     fn maps_modes_to_documented_overlay_guids() {
-        assert_eq!(Guid::overlay_for_mode(Mode::Eco).to_string(), "961cc777-2547-4f9d-8174-7d86181b8a7a");
-        assert_eq!(Guid::overlay_for_mode(Mode::Normal).to_string(), "00000000-0000-0000-0000-000000000000");
-        assert_eq!(Guid::overlay_for_mode(Mode::Max).to_string(), "ded574b5-45a0-4f42-8737-46345c09c238");
+        assert_eq!(
+            Guid::overlay_for_mode(Mode::Eco).to_string(),
+            "961cc777-2547-4f9d-8174-7d86181b8a7a"
+        );
+        assert_eq!(
+            Guid::overlay_for_mode(Mode::Normal).to_string(),
+            "00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(
+            Guid::overlay_for_mode(Mode::Max).to_string(),
+            "ded574b5-45a0-4f42-8737-46345c09c238"
+        );
     }
 }

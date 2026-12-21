@@ -120,9 +120,7 @@ fn point_in_polygon(x: f32, y: f32, points: &[(f32, f32)]) -> bool {
     for current in 0..points.len() {
         let (xi, yi) = points[current];
         let (xj, yj) = points[previous];
-        if ((yi > y) != (yj > y))
-            && x < (xj - xi) * (y - yi) / (yj - yi) + xi
-        {
+        if ((yi > y) != (yj > y)) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
             inside = !inside;
         }
         previous = current;

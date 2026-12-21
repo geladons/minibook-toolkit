@@ -13,9 +13,9 @@ fn main() -> eframe::Result<()> {
     // second power-mode application instance.
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 3 && args[1] == power_mode::throttlestop::helper_cli_arg() {
-        std::process::exit(power_mode::throttlestop::run_helper_cli(std::path::Path::new(
-            &args[2],
-        )));
+        std::process::exit(power_mode::throttlestop::run_helper_cli(
+            std::path::Path::new(&args[2]),
+        ));
     }
 
     power_mode::logging::log_line("power-mode starting");
@@ -30,7 +30,9 @@ fn main() -> eframe::Result<()> {
     let backend_result = create_backend(&mut store.config).map_err(|err| err.to_string());
     if backend_result.is_ok() {
         if let Err(err) = store.save() {
-            power_mode::logging::log_line(&format!("config save after backend setup failed: {err}"));
+            power_mode::logging::log_line(&format!(
+                "config save after backend setup failed: {err}"
+            ));
         }
     }
     let icon_rgba = render_mode_icon(Mode::Normal, 64);
@@ -74,9 +76,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "power-mode",
         options,
-        Box::new(move |cc| match PowerModeApp::new(cc, store, backend_result) {
-            Ok(app) => Ok(Box::new(app)),
-            Err(err) => Err(Box::new(std::io::Error::new(std::io::ErrorKind::Other, err))),
-        }),
+        Box::new(
+            move |cc| match PowerModeApp::new(cc, store, backend_result) {
+                Ok(app) => Ok(Box::new(app)),
+                Err(err) => Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    err,
+                ))),
+            },
+        ),
     )
 }

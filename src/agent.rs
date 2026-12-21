@@ -55,7 +55,10 @@ pub fn target_schemes(configured: &[String], active_scheme: &str) -> Vec<String>
 /// entries. Returns how many entries were newly inserted. Existing entries are
 /// the pre-agent originals; re-captured values could already be our own zeros
 /// after a crash, so overwriting is never correct.
-pub fn merge_backup(backup: &mut BTreeMap<String, [u32; 2]>, captured: &BTreeMap<String, [u32; 2]>) -> usize {
+pub fn merge_backup(
+    backup: &mut BTreeMap<String, [u32; 2]>,
+    captured: &BTreeMap<String, [u32; 2]>,
+) -> usize {
     let mut inserted = 0;
     for (scheme, values) in captured {
         if !backup.contains_key(scheme) {
@@ -130,7 +133,9 @@ pub fn apply_lid_nothing(schemes: &[String]) -> Result<(), String> {
 /// left to restore into — and are reported separately so the caller can drop
 /// their backup entries as well.
 #[cfg(windows)]
-pub fn restore_lid_values(backup: &BTreeMap<String, [u32; 2]>) -> (Result<(), String>, Vec<String>) {
+pub fn restore_lid_values(
+    backup: &BTreeMap<String, [u32; 2]>,
+) -> (Result<(), String>, Vec<String>) {
     use crate::backend::windows as win;
 
     let mut errors = Vec::new();
@@ -185,7 +190,9 @@ pub fn apply_lid_nothing(schemes: &[String]) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn restore_lid_values(backup: &BTreeMap<String, [u32; 2]>) -> (Result<(), String>, Vec<String>) {
+pub fn restore_lid_values(
+    backup: &BTreeMap<String, [u32; 2]>,
+) -> (Result<(), String>, Vec<String>) {
     let _ = backup;
     (Err(unsupported()), Vec::new())
 }

@@ -1,12 +1,12 @@
 use crate::mode::Mode;
 use core::fmt;
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(windows)]
 mod powrprof;
 #[cfg(windows)]
 pub mod windows;
-#[cfg(target_os = "linux")]
-pub mod linux;
 
 pub type Result<T> = std::result::Result<T, BackendError>;
 

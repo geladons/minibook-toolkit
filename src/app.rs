@@ -540,7 +540,8 @@ impl PowerModeApp {
                             "throttlestop companion failed after {:.1} ms: {err}",
                             elapsed.as_secs_f64() * 1000.0
                         ));
-                        self.status_message = Some(format!("ThrottleStop configuration failed: {err}"));
+                        self.status_message =
+                            Some(format!("ThrottleStop configuration failed: {err}"));
                     }
                 }
             }
@@ -694,9 +695,8 @@ impl PowerModeApp {
             .name("power-mode-throttlestop".to_owned())
             .spawn(move || {
                 let started = Instant::now();
-                let result = crate::throttlestop::configure_with_elevation(
-                    override_path.as_deref(),
-                );
+                let result =
+                    crate::throttlestop::configure_with_elevation(override_path.as_deref());
                 let elapsed = started.elapsed();
                 let _ = tx.send(BackendEvent::ThrottleStopConfigureFinished { result, elapsed });
                 egui_ctx.request_repaint();
@@ -704,7 +704,8 @@ impl PowerModeApp {
         if let Err(err) = spawn_result {
             self.throttlestop_op_in_progress = false;
             crate::logging::log_line(&format!("throttlestop worker spawn failed: {err}"));
-            self.status_message = Some(format!("ThrottleStop configuration could not start: {err}"));
+            self.status_message =
+                Some(format!("ThrottleStop configuration could not start: {err}"));
         }
     }
 

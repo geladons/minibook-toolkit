@@ -94,7 +94,10 @@ fn linux_autostart_path() -> PathBuf {
 fn desktop_exec_quote(path: &std::path::Path) -> String {
     // The desktop-entry Exec key uses its own quoting. Paths produced by normal
     // installations rarely need it, but handle quotes/backslashes conservatively.
-    let raw = path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let raw = path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     format!("\"{raw}\"")
 }
 
