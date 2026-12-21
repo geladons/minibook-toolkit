@@ -23,6 +23,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// ThrottleStop 9.7 Options mask bit backing the "Start minimized" checkbox.
@@ -667,6 +668,7 @@ pub fn parse_terminal_result(
     Ok(Some(Ok(report)))
 }
 
+#[cfg(windows)]
 fn write_job_file(job_path: &Path, result_path: &Path, install: &Install) -> Result<(), String> {
     write_key_value_file(
         job_path,
