@@ -1,4 +1,4 @@
-﻿# AGENT_LOG.md
+# AGENT_LOG.md
 
 Chronological engineering log for the clean-room `power-mode` implementation. Entries record commands, measurements and decisions; unresolved items are marked explicitly.
 
@@ -31,7 +31,7 @@ Measured means:
 | 2 (aggressive) | 235.41% | 2118.67 MHz |
 | 1 (enabled) | 235.55% | 2119.92 MHz |
 
-Observed idle behavior before the experiment was approximately 1.7â€“1.8 GHz / 185â€“226% processor performance; sustained load on the original Ultimate Performance scheme was about 2098 MHz / 233%.
+Observed idle behavior before the experiment was approximately 1.7–1.8 GHz / 185–226% processor performance; sustained load on the original Ultimate Performance scheme was about 2098 MHz / 233%.
 
 Conclusion: PERFBOOSTMODE is effective on this Intel U300 machine. Values 1 and 2 were empirically equivalent under this test, while 0 clearly capped load frequency near base clock. Therefore the implementation uses PERFBOOSTMODE and does **not** need the PROCTHROTTLEMAX=99 fallback. This is a fact for this machine, not a universal CPU guarantee.
 
@@ -328,3 +328,77 @@ Sandbox worker timings/log facts: first display-off capture read 3 schemes and i
 Physical button pressing cannot be validated remotely. The validated fact is the externally read back Windows power-manager setting for every supported value in every PowerMode scheme; actual press behavior follows Windows' documented per-scheme semantics but is not claimed as a direct observation.
 
 After validation only the production `power-mode.exe` process remained; the dev process was killed. The production autostart registry value was explicitly checked/restored to `"C:\Users\MiniBook\AppData\Local\Programs\power-mode\power-mode.exe"` after sandboxing experiments.
+### ThrottleStop companion implementation decisions
+
+1. **Scope and license truth:** ThrottleStop is a third-party product by TechPowerUp. power-mode never downloads, bundles, copies or impersonates it; the companion only reconfigures an installation the user already has. Interaction happens exclusively through the user's own installed files (the ini beside the executable), so the MIT clean-room posture is preserved.
+2. **Detection order:** `windows.throttlestop_path` config override wins when present; otherwise the per-user winget package directory `%LOCALAPPDATA%\Microsoft\WinGet\Packages\TechPowerUp.ThrottleStop_*` is scanned for `ThrottleStop.exe` + `ThrottleStop.ini` side by side.
+3. **Elevated helper architecture:** on this machine class ThrottleStop runs elevated (here: scheduled task `\ThrottleStop-Autostart`, RunLevel HighestAvailable). A normal power-mode process can neither stop it nor restart it with the expected rights. Configuration is therefore delegated to a short-lived copy of the same power-mode binary launched with ShellExecute `runas` and the `--throttlestop-helper <result-file>` CLI contract. The user's UAC consent is required every time; there is no UAC bypass, token manipulation or service. The helper branch in `main()` runs before config/backend/tray/eframe initialization so it can never become a second application instance. The GUI stays responsive because the whole operation is awaited on a worker thread.
+4. **Stop/patch/restart protocol:** ThrottleStop rewrites its ini when it exits, so editing the file while it runs is unreliable. The helper therefore: terminate running ThrottleStop processes → patch `Options1..Options4` in the ini → write a sibling backup copy of the pre-patch ini → restart the executable → serialize a machine-readable result line for the parent. Idempotency is deliberate: when the bits are already correct the file is not rewritten (`changed=false`), but the restart still happens so the end state is uniform.
+5. **Parametrized bits:** `START_MINIMIZED_BIT`/`MINIMIZE_ON_CLOSE_BIT` are named constants in exactly one place (`src/throttlestop.rs`) so a future ThrottleStop version can be revalidated and adjusted without magic-number scattering.
+
+### ThrottleStop Options bit provenance (honest history)
+
+The first bit identification was the teamlead's parallel behavioral binary search (spec UPDATE; `%TEMP%\ts-decode-log.txt`). It emitted `START-MINIMIZED BIT = 0x10` and `DECODE-COMPLETE` without ever emitting a minimize-on-close bit. **That decode was wrong**, and the contamination mechanism is now understood precisely and verifiable in that log: on this machine ThrottleStop runs elevated, while the decode stopped it with non-elevated `Stop-Process`/taskkill calls that silently failed with access denied. The "patched" instances were never actually restarted with the patched ini, so the observations reflected stale processes. The log shows the symptoms directly: bits `0x40`/`0x80` were never isolated individually before the `0x10` conclusion, and every close-test line reads "window not visible, skip" — the minimize-on-close measurement never ran at all. The initial implementation shipped those wrong constants (`0x10`/`0x80`) before validation caught the discrepancy.
+
+The corrected constants are derived from static analysis of the installed ThrottleStop 9.7 binary (inspection only — no code copied) and then proven behaviorally end to end:
+
+- the Options dialog resource in `.rsrc` binds "Start Minimized" to control id `0x453` and "Minimize on Close" to control id `0x458`;
+- the dialog DDX binding maps control `0x453` to member `[edi+0xbc]` and control `0x458` to member `[edi+0xc0]`;
+- the ini read path (`0x43c3ab`–`0x43c3d8` in `target/tools/r4/ts-43a-disasm.txt`) loads the per-profile mask, executes `shr eax,0x7`/`and eax,1` into `[edi+0xbc]` (start-minimized ← bit 7 = `0x80`) and `shr eax,0xb`/`and eax,1` into `[edi+0xc0]` (minimize-on-close ← bit 11 = `0x800`);
+- the symmetric write-back path (`or ecx,0x800` at `0x43d203`, `and eax,0x80` nearby) confirms the same mapping in reverse.
+
+One more decode trap is documented for future maintainers: `ThrottleStop.ini` on this machine contained plaintext keys `StartMinimized=1`/`MinimizeOnClose=1` even while bit `0x80` was clear and ThrottleStop verifiably started visible. Those plaintext keys are decorative/legacy in 9.7 — the hexadecimal `Options1..4` masks are authoritative.
+
+### ThrottleStop empirical validation facts
+
+**Fake-install integration test** (`target/tools/r4/test-ts-helper-fake.ps1`, `ts-helper-fake.log`): full helper protocol against a fake `ThrottleStop.exe`/`ThrottleStop.ini` tree — before masks `0x00300120` ×4, after `0x003009A0` ×4, `changed=1`, `stopped_count=1`, backup ini preserved the pre-patch masks, fake process restarted (new pid). PASS.
+
+**Real-machine A/B experiment** (`target/tools/r4/test-ts-helper-real.ps1`, `ts-helper-real.log`) — the decisive behavioral proof, because it contains both the control and the treatment on the same real installation:
+
+| phase | ini Options1..4 | TS window state | taskbar button | tray icon |
+|---|---|---|---|---|
+| baseline bits restored (`0x00300120`, control) | bits clear | `visible=True iconic=False`, title "ThrottleStop 9.7 - Monitoring" | **yes** | found |
+| after elevated helper (`0x003009A0`, treatment) | `0x80`+`0x800` set | `visible=False iconic=True`; `Process.MainWindowHandle=0x0` | **no** | found |
+
+Helper result line: `status=ok detail=configured before=0x00300120 ×4 after=0x003009A0 ×4 changed=1 stopped_count=1 restarted=1`, exit code 0, post-helper ini readback `0x003009A0` ×4, companion backup ini holds the pre-patch `0x00300120` ×4. The delta `0x300120 → 0x3009A0` is exactly `0x880` = `0x80|0x800`. PASS.
+
+**UAC facts:** the scripted elevated launch was accepted after a consent delay (~107 s between launch and acceptance in the unattended scripted run — consent waiting is user-dependent). The later tray-driven run completed end to end in **6266.5 ms** including consent. No credential or consent automation was used anywhere.
+
+**Tray-driven idempotency run** (real product path: dev tray icon → Settings → Configure ThrottleStop; sandbox log `tray-config-sandbox/power-mode.log`): `throttlestop companion finished in 6266.5 ms; Options1..4 before=[3148192 ×4] after=[3148192 ×4] changed=false stopped=1 restarted=true` — 3148192 = `0x003009A0`, i.e. the ini already carried the correct bits, the file was not rewritten, and the stop/restart cycle still ran against the real elevated install. This proves both the menu wiring and the idempotent no-op write path.
+
+**Minimize-on-close behavioral probe** (`target/tools/r4/ts-close-probe.ps1`, `ts-close-probe-result.txt`): with the patched instance running, the hidden/iconic main window was restored with `SW_RESTORE` (became `visible=True iconic=False`), then `WM_CLOSE` was posted. Result: process still alive, window back to `visible=False iconic=True` — `CLOSE-PROBE-RESULT: SURVIVED-MINIMIZED-OR-HIDDEN`. The close button minimizes instead of exiting: bit `0x800` behaviorally proven.
+
+**Interpretation care:** `Process.MainWindowHandle` reports `0x0` for the invisibly-started instance because that property only surfaces visible windows; the stronger statement validated here is "no visible window and no taskbar button after start", verified by direct window enumeration plus taskbar inspection.
+
+### Round-4 regression validation of rounds 1–3 features
+
+Harness: gitignored `target/tools/r4/validate-r4-regression.ps1` driving the debug binary through real UIAutomation tray-menu clicks with an isolated config/tray identity, plus a WinEvent console-window monitor (`ConsoleWindowMonitor.exe`, enhanced in this round with process attribution). Final run `target/tools/r4/r4-regression.log` — PASS:
+
+- tray-menu mode clicks: Eco active in **24.0 ms** (already-active scheme), Normal **265.7 ms** / overlays correct in **307.8 ms**, Max **130.4 ms** / overlays **172.4 ms** — same performance class as the round-2 measurements;
+- startup convergence with `agent_mode=true`+`keep_screen_on=true`: execution-state flags `0x80000043` applied and lid apply chain logged;
+- restart with toggles flipped off but a captured backup present: `agent mode lid restore finished … backup cleared` — startup convergence completes the interrupted-restore scenario; post-restore LIDACTION readbacks `0/0` on all three schemes (the machine baseline genuinely is 0/0; round 3 validated nonzero data fidelity);
+- console-window monitor content for the entire run: only `monitor-start` — **zero console-window events**, the strict round-2 form, covering three process starts, three hook-firing mode clicks and the lid capture/apply/restore powercfg chains;
+- cleanup restored the owner's exact pre-test state (active scheme Eco, asymmetric overlays AC=`ded574b5`/DC=`961cc777`).
+
+Three harness defects were found and fixed during this validation; they are documented because they affect how future results are read:
+
+1. Windows 11 26H2 overflow enumeration only surfaces the dev tray icon after the chevron ("Show Hidden Icons") has been invoked at least once; the harness now invokes it before every enumeration.
+2. An intermediate draft rewrote the whole sandbox config for the restore phase, erasing the `agent_lid_backup` table the previous process had captured — the restore then correctly converged to "nothing to do" and the test failed for a harness reason, not a product reason. The harness now flips only the toggle keys in place, preserving the backup table, which is exactly the real convergence scenario.
+3. The first console-event "failures" were invisible `conhost.exe` windows whose count exactly matched the number of dev-process starts. Root cause: debug builds are intentionally console-subsystem (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`, see the post-release fix section), so each debug binary start allocates one console. This is a test-environment artifact, not a product defect — release binaries are GUI-subsystem. The harness now launches the dev binary with `CreateNoWindow`, and the strict zero-event criterion holds.
+
+### Build and test matrix for round 4
+
+Machine toolchain notes first: the machine default cargo toolchain is MSVC, while the project targets GNU; a machine-local `rustup override set stable-x86_64-pc-windows-gnu` was applied in the working tree so commands match the README form. The linux target standard library had to be installed for that GNU toolchain (`rustup target add x86_64-unknown-linux-gnu --toolchain stable-x86_64-pc-windows-gnu`); round 3 had installed it for a different toolchain.
+
+- Windows `cargo test` under `stable-x86_64-pc-windows-gnu`: **36 passed, 0 failed** — powercfg `/qh` parsing for LIDACTION/PBUTTONACTION, backup merge/never-overwrite semantics, power-button action mapping and scheme targeting, ThrottleStop ini patch logic (bit masks, idempotent no-op detection, malformed-input rejection, per-profile coverage), helper job/result file round-trips, install detection validation, plus all pre-existing tests. Revalidated after the formatting/cfg-gate cleanup in 164.7 s incremental.
+- Windows `cargo build --release`: success. Full optimized build **11 min 38 s**; final incremental rebuild after `cargo fmt` normalization and the linux-warning cfg gates **2 min 27 s**. Executable `target\release\power-mode.exe` = **4,961,792 bytes**; PE header subsystem byte verified **2 (GUI)** — no console window on launch.
+- Linux `cargo check --target x86_64-unknown-linux-gnu`: **success**, zero warnings in the final tree. The first full check took 16 min 14 s and surfaced two round-4 cross-platform hygiene warnings (Windows-only `std::time` imports and the Windows-only `write_job_file` compiling as dead code on linux); both were fixed with precise `#[cfg(windows)]` gates in commit `aa72a32` rather than broad allows, final incremental re-check 11 s clean.
+- `cargo fmt --check`: clean in the final tree (commit `fb19d66` normalized 8 pre-existing files whose formatting had drifted).
+
+### Residual round-4 limitations / non-claims
+
+1. The physical power button cannot be pressed remotely; validation covers the externally read back Windows power-manager setting, not the firmware/EC path. Long press remains firmware force-off by design.
+2. ThrottleStop bit constants are validated against ThrottleStop **9.7** only; a future version must be revalidated before use (the constants are parametrized for exactly that reason).
+3. The ThrottleStop companion requires interactive UAC consent every time it runs; it cannot and does not attempt unattended elevation.
+4. Only the winget per-user package layout is auto-detected; other install locations need the `windows.throttlestop_path` config override.
+5. `Process.MainWindowHandle=0x0` is not by itself proof of "no window exists"; the validated claim is the stronger user-visible one (no visible window, no taskbar button) established by enumeration.
