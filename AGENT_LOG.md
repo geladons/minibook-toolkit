@@ -290,3 +290,41 @@ Validation used the gitignored `target/tools/r3/` harness: a power-setting-notif
 - `ES_AWAYMODE_REQUIRED` is latched without error, but its real-world effect (converting externally initiated sleep into display-off operation) cannot be validated without deliberately putting the machine to sleep, which is unrecoverable in a remote session. It is best-effort hardening, not a verified feature.
 - Idle-sleep prevention by `ES_SYSTEM_REQUIRED` was validated by API-latch evidence (previous-state chain) rather than by waiting out real sleep timeouts; the display experiment validates the same execution-state mechanism end-to-end for the display dimension.
 - Agent mode, keep screen on and immediate display-off are Windows implementations; on Linux the toggles persist in config but currently have no effect (logind inhibitor locks are the natural future implementation).
+
+## Round 4: power button action and ThrottleStop companion (2026-12-20)
+
+### Power-button implementation decisions
+
+1. **Scope truth:** userspace cannot intercept the physical power button on Windows. The product therefore manages only the Windows power-manager action that follows the press (`PBUTTONACTION`); multi-click/pattern behavior is impossible and long press remains firmware/EC force-off.
+2. **Write scope:** the supported non-default actions map to documented Windows indices Do nothing=0, Sleep=1, Shut down=3, Display off=4. Both AC and DC branches of all three configured PowerMode schemes are written, then the active scheme is re-asserted. `System default` is not index 1; it is a restore/unmanaged state using the saved originals.
+3. **Crash-safety pattern:** `src/power_button.rs` mirrors the round-3 LIDACTION choreography: capture originals first, merge them into `windows.power_button_backup` without overwriting existing entries, only then write. Schemes whose originals cannot be read are never written. Restore writes backup AC/DC pairs back and clears the backup only after success; vanished schemes are treated as trivially restored.
+4. **Validation isolation:** an initial harness attempt showed that setting `%APPDATA%` is not a valid config sandbox on Windows because the `dirs` crate uses the roaming known-folder API rather than that environment variable. The repository now has a debug-only `POWER_MODE_CONFIG_DIR` escape hatch for validation; release binaries always use the platform config directory and do not contain the hook.
+
+### Power-button empirical validation facts
+
+Validation harness: gitignored `target/tools/r4/validate-pbutton.ps1`; hidden-setting readback through `powercfg /qh <scheme> SUB_BUTTONS PBUTTONACTION` because plain `/query` does not print this hidden setting on the machine. Scheme order in the compact logs is Eco / Max / Normal (the harness dictionary order). Machine baseline before feature writes was:
+
+- Eco `05923c5a-bfc7-4f71-baf5-387e5a00c534`: AC=4, DC=1 (the owner had previously chosen display-off on AC manually);
+- Max `82689121-6cfa-49e2-8f49-1ae85c87817d`: AC=1, DC=1;
+- Normal `a8e7da3f-017c-45d9-b7a8-a89e8268d365`: AC=1, DC=1.
+
+The `/qh` enumeration also exposed index 4 (`Turn off the display`) on this hardware before the feature wrote it, so Display off is supported here. Measured externally observed readbacks (`target/tools/r4/pbutton-validation.log`):
+
+| phase | Eco AC/DC | Max AC/DC | Normal AC/DC |
+|---|---:|---:|---:|
+| initial baseline | 4/1 | 1/1 | 1/1 |
+| startup with `system_default`, no backup | 4/1 | 1/1 | 1/1 |
+| startup with `display_off` | 4/4 | 4/4 | 4/4 |
+| startup with `do_nothing` | 0/0 | 0/0 | 0/0 |
+| startup with `sleep` | 1/1 | 1/1 | 1/1 |
+| startup with `shut_down` | 3/3 | 3/3 | 3/3 |
+| startup restore to `system_default` | 4/1 | 1/1 | 1/1 |
+| final direct cleanup readback | 4/1 | 1/1 | 1/1 |
+
+The `system_default` no-backup startup was asserted not to alter any branch and not to create `power_button_backup`. Each managed variant was restarted from the sandbox config (config persistence across process restart), the harness asserted `power_button_action = "<variant>"` in the file and asserted that `[windows.power_button_backup]` existed while managed. After the restore phase it asserted that `power_button_action = "system_default"` persisted and that the backup table was absent. Final sandbox config confirms this end state.
+
+Sandbox worker timings/log facts: first display-off capture read 3 schemes and inserted 3 backup entries; apply finished in **2846.7 ms**. Subsequent variants reused the never-overwritten backup: Do nothing capture 3 schemes / 0 new entries, apply **1551.1 ms**; Sleep apply **1315.9 ms**; Shut down apply **1691.6 ms**; restore **2533.7 ms** and backup cleared. These are six sequential `powercfg` writes plus reactivation on a slow power service, so they are intentionally off the UI thread.
+
+Physical button pressing cannot be validated remotely. The validated fact is the externally read back Windows power-manager setting for every supported value in every PowerMode scheme; actual press behavior follows Windows' documented per-scheme semantics but is not claimed as a direct observation.
+
+After validation only the production `power-mode.exe` process remained; the dev process was killed. The production autostart registry value was explicitly checked/restored to `"C:\Users\MiniBook\AppData\Local\Programs\power-mode\power-mode.exe"` after sandboxing experiments.
