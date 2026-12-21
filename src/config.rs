@@ -183,6 +183,18 @@ impl ConfigStore {
 }
 
 pub fn default_config_dir() -> PathBuf {
+    // Debug-only validation escape hatch. Release binaries always use the
+    // platform config directory; this hook lets a development instance run
+    // beside an installed production instance without sharing its live config.
+    #[cfg(debug_assertions)]
+    {
+        if let Some(value) = std::env::var_os("POWER_MODE_CONFIG_DIR") {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                return path;
+            }
+        }
+    }
     dirs::config_dir()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
         .join(APP_DIR)
