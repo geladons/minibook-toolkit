@@ -1,3 +1,4 @@
+use crate::mode::Mode;
 use crate::power_button::PowerButtonAction;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -5,6 +6,87 @@ use std::path::{Path, PathBuf};
 
 const APP_DIR: &str = "power-mode";
 const CONFIG_FILE: &str = "config.toml";
+
+/// Per-mode energy-saver preference. The product applies it exactly once when
+/// the user switches into the mode and then deliberately leaves the system
+/// state alone: a manual energy-saver flip afterwards is the user's right and
+/// is never overwritten until the next mode switch.
+///
+/// Windows-only in effect. The values parse on every platform so the same
+/// config file can be shared, but Linux has no system energy-saver surface
+/// and the preference is documented as inert there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnergySaverPreference {
+    /// Switching into the mode turns the system energy saver on.
+    On,
+    /// Switching into the mode turns the system energy saver off.
+    Off,
+    /// The mode does not touch the system energy saver at all.
+    None,
+}
+
+/// Energy-saver preferences of one power mode. The field is optional in TOML
+/// so a present-but-empty `[modes.eco]` table cannot accidentally erase the
+/// documented per-mode default; resolution happens in
+/// [`ModePreferences::preference_for`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModeEnergySaver {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub es_preference: Option<EnergySaverPreference>,
+}
+
+/// The three per-mode energy-saver preference slots. `Default` populates the
+/// documented product defaults explicitly (eco = on, normal = none, max = off)
+/// so freshly written config files show the effective values instead of
+/// leaving the user to guess them.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModePreferences {
+    pub eco: ModeEnergySaver,
+    pub normal: ModeEnergySaver,
+    pub max: ModeEnergySaver,
+}
+
+impl Default for ModePreferences {
+    fn default() -> Self {
+        Self {
+            eco: ModeEnergySaver {
+                es_preference: Some(EnergySaverPreference::On),
+            },
+            normal: ModeEnergySaver {
+                es_preference: Some(EnergySaverPreference::None),
+            },
+            max: ModeEnergySaver {
+                es_preference: Some(EnergySaverPreference::Off),
+            },
+        }
+    }
+}
+
+impl ModePreferences {
+    /// Documented per-mode default when the user has not written a preference.
+    pub fn default_preference(mode: Mode) -> EnergySaverPreference {
+        match mode {
+            Mode::Eco => EnergySaverPreference::On,
+            Mode::Normal => EnergySaverPreference::None,
+            Mode::Max => EnergySaverPreference::Off,
+        }
+    }
+
+    /// Effective preference for a mode: the user's configured value when
+    /// present, otherwise the documented per-mode default.
+    pub fn preference_for(&self, mode: Mode) -> EnergySaverPreference {
+        let slot = match mode {
+            Mode::Eco => &self.eco,
+            Mode::Normal => &self.normal,
+            Mode::Max => &self.max,
+        };
+        slot.es_preference
+            .unwrap_or_else(|| Self::default_preference(mode))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,6 +113,7 @@ pub struct Config {
     /// does not manage the setting; after it has been managed once, selecting
     /// this state restores the values captured before the first write.
     pub power_button_action: PowerButtonAction,
+    pub modes: ModePreferences,
     pub windows: WindowsConfig,
     pub hooks: Hooks,
 }
@@ -47,6 +130,7 @@ impl Default for Config {
             agent_mode: false,
             keep_screen_on: false,
             power_button_action: PowerButtonAction::SystemDefault,
+            modes: ModePreferences::default(),
             windows: WindowsConfig::default(),
             hooks: Hooks::default(),
         }
@@ -283,5 +367,99 @@ mod tests {
         assert!(text.contains("agent_mode = false"));
         assert!(text.contains("keep_screen_on = false"));
         assert!(text.contains("power_button_action = \"system_default\""));
+    }
+
+    #[test]
+    fn energy_saver_defaults_match_product_design() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.modes.preference_for(crate::mode::Mode::Eco),
+            EnergySaverPreference::On
+        );
+        assert_eq!(
+            cfg.modes.preference_for(crate::mode::Mode::Normal),
+            EnergySaverPreference::None
+        );
+        assert_eq!(
+            cfg.modes.preference_for(crate::mode::Mode::Max),
+            EnergySaverPreference::Off
+        );
+    }
+
+    #[test]
+    fn energy_saver_defaults_serialize_visibly() {
+        let text = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(text.contains("[modes.eco]"), "{text}");
+        assert!(text.contains("[modes.normal]"), "{text}");
+        assert!(text.contains("[modes.max]"), "{text}");
+        assert!(text.contains("es_preference = \"on\""), "{text}");
+        assert!(text.contains("es_preference = \"none\""), "{text}");
+        assert!(text.contains("es_preference = \"off\""), "{text}");
+    }
+
+    #[test]
+    fn missing_modes_table_uses_documented_defaults() {
+        let cfg: Config = toml::from_str("show_widget = true\n").unwrap();
+        assert_eq!(
+            cfg.modes.preference_for(crate::mode::Mode::Eco),
+            EnergySaverPreference::On
+        );
+        assert_eq!(
+            cfg.modes.preference_for(crate::mode::Mode::Max),
+            EnergySaverPreference::Off
+        );
+    }
+
+    #[test]
+    fn empty_mode_table_falls_back_to_per_mode_default() {
+        // A present-but-empty table must not silently erase the documented
+        // per-mode default: the user wrote nothing about energy saver.
+        let cfg: Config = toml::from_str("[modes.eco]\n").unwrap();
+        assert_eq!(
+            cfg.modes.preference_for(crate::mode::Mode::Eco),
+            EnergySaverPreference::On
+        );
+    }
+
+    #[test]
+    fn explicit_energy_saver_overrides_are_respected() {
+        let text = "[modes.eco]\nes_preference = \"none\"\n\
+                    [modes.normal]\nes_preference = \"on\"\n\
+                    [modes.max]\nes_preference = \"on\"\n";
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert_eq!(
+            cfg.modes.preference_for(crate::mode::Mode::Eco),
+            EnergySaverPreference::None
+        );
+        assert_eq!(
+            cfg.modes.preference_for(crate::mode::Mode::Normal),
+            EnergySaverPreference::On
+        );
+        assert_eq!(
+            cfg.modes.preference_for(crate::mode::Mode::Max),
+            EnergySaverPreference::On
+        );
+    }
+
+    #[test]
+    fn unknown_energy_saver_value_is_rejected() {
+        let result = toml::from_str::<Config>("[modes.eco]\nes_preference = \"sometimes\"\n");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn energy_saver_preferences_survive_toml_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.modes.normal.es_preference = Some(EnergySaverPreference::Off);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(
+            parsed.modes.preference_for(crate::mode::Mode::Normal),
+            EnergySaverPreference::Off
+        );
+        assert_eq!(
+            parsed.modes.preference_for(crate::mode::Mode::Eco),
+            EnergySaverPreference::On
+        );
     }
 }
