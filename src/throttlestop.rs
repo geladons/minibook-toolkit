@@ -14,25 +14,27 @@
 //!    of this same executable launched with ShellExecute `runas` after the
 //!    user's UAC consent. No UAC bypass or token manipulation is used.
 //!
-//! Bit facts: the Start minimized bit was empirically proven by the round-4
-//! teamlead decode (`0x10`). The Minimize on close bit is parameterized here;
-//! `0x80` is the current hypothesis and remains explicitly marked until the
-//! independent decode log confirms it.
+//! Bit facts: ThrottleStop 9.7 serializes the Options dialog's "Start
+//! minimized" checkbox into bit `0x80` and "Minimize on close" into bit
+//! `0x800` of each per-profile Options mask. Both bits are kept as named
+//! constants in this one place so future ThrottleStop versions can be
+//! revalidated and adjusted without scattering magic numbers.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Empirically proven on the validation machine: XOR mask difference when
-/// ThrottleStop's "Start minimized" option is enabled.
-pub const START_MINIMIZED_BIT: u32 = 0x10;
+/// ThrottleStop 9.7 Options mask bit backing the "Start minimized" checkbox.
+/// The installed binary reads bit 7 into that checkbox and writes the checkbox
+/// back as bit 7. This supersedes an earlier timing-sensitive behavioral
+/// decode that misidentified the bit as `0x10`.
+pub const START_MINIMIZED_BIT: u32 = 0x80;
 
-/// Current behavioral-decode hypothesis for ThrottleStop's "Minimize on
-/// close" option. Keep this as one named constant rather than scattering a
-/// guessed bit through the implementation. Validate and update this constant
-/// when the teamlead's decode-v2 evidence is complete.
-pub const MINIMIZE_ON_CLOSE_BIT: u32 = 0x80;
+/// ThrottleStop 9.7 Options mask bit backing the "Minimize on close"
+/// checkbox. The installed binary reads bit 11 into that checkbox and writes
+/// the checkbox back as bit 11.
+pub const MINIMIZE_ON_CLOSE_BIT: u32 = 0x800;
 
 pub const INVISIBLE_START_BITS: u32 = START_MINIMIZED_BIT | MINIMIZE_ON_CLOSE_BIT;
 
@@ -862,10 +864,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn constants_keep_proven_and_hypothesis_bits_distinct() {
-        assert_eq!(START_MINIMIZED_BIT, 0x10);
-        assert_eq!(MINIMIZE_ON_CLOSE_BIT, 0x80);
-        assert_eq!(INVISIBLE_START_BITS, 0x90);
+    fn constants_keep_throttlestop_97_dialog_bits_distinct() {
+        assert_eq!(START_MINIMIZED_BIT, 0x80);
+        assert_eq!(MINIMIZE_ON_CLOSE_BIT, 0x800);
+        assert_eq!(INVISIBLE_START_BITS, 0x880);
     }
 
     #[test]
@@ -873,26 +875,27 @@ mod tests {
         let input = "[ThrottleStop]\r\nStartMinimized=1\r\nOptions1=0x00300120\r\nOptions2=0x00300130\r\nOptions3=16\r\nOptions4=0x00000000\r\nDutyCycle1=16\r\n";
         let (output, patch) = patch_ini_text(input, INVISIBLE_START_BITS).unwrap();
         assert_eq!(patch.before, [0x00300120, 0x00300130, 16, 0]);
-        assert_eq!(patch.after, [0x003001B0, 0x003001B0, 0x90, 0x90]);
+        assert_eq!(patch.after, [0x003009A0, 0x003009B0, 0x890, 0x880]);
         assert!(patch.changed);
         assert!(output.contains("StartMinimized=1\r\n"));
         assert!(output.contains("DutyCycle1=16\r\n"));
-        assert!(output.contains("Options1=0x003001B0\r\n"));
-        assert!(output.contains("Options4=0x00000090\r\n"));
+        assert!(output.contains("Options1=0x003009A0\r\n"));
+        assert!(output.contains("Options4=0x00000880\r\n"));
     }
 
     #[test]
     fn patch_is_idempotent_when_bits_already_present() {
-        let input = "[ThrottleStop]\nOptions1=0x90\nOptions2=0x90\nOptions3=0x90\nOptions4=0x90\n";
+        let input =
+            "[ThrottleStop]\nOptions1=0x880\nOptions2=0x880\nOptions3=0x880\nOptions4=0x880\n";
         let (output, patch) = patch_ini_text(input, INVISIBLE_START_BITS).unwrap();
         assert!(!patch.changed);
         assert_eq!(patch.before, patch.after);
-        assert!(output.contains("Options1=0x00000090\n"));
+        assert!(output.contains("Options1=0x00000880\n"));
     }
 
     #[test]
     fn patch_refuses_missing_profile_masks() {
-        let input = "[ThrottleStop]\nOptions1=0x90\nOptions2=0x90\nOptions3=0x90\n";
+        let input = "[ThrottleStop]\nOptions1=0x880\nOptions2=0x880\nOptions3=0x880\n";
         let err = patch_ini_text(input, INVISIBLE_START_BITS).unwrap_err();
         assert!(err.contains("Options4"));
         assert!(err.contains("refusing to invent defaults"));
@@ -920,7 +923,7 @@ mod tests {
             exe_path: PathBuf::from(r"C:\TS\ThrottleStop.exe"),
             ini_path: PathBuf::from(r"C:\TS\ThrottleStop.ini"),
             before: [0x120, 0x120, 0x120, 0x120],
-            after: [0x1b0, 0x1b0, 0x1b0, 0x1b0],
+            after: [0x9a0, 0x9a0, 0x9a0, 0x9a0],
             changed: true,
             stopped_count: 1,
             restarted: true,
