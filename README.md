@@ -18,6 +18,8 @@ Early clean-room implementation (`0.1.0`). Windows is the primary tested platfor
   - **Agent mode** — the system never sleeps: neither on idle nor when the laptop lid is closed. GUI applications and agents keep working; the display is still allowed to power off, which is a power-saving feature, not a bug.
   - **Keep screen on** — the display never powers down on idle. No persistent system settings are written for this toggle at all.
 - **Turn off display now** menu item and widget chip: blanks the monitor immediately while everything keeps running.
+- Manages the Windows **power button action** (Settings → Power button action): Do nothing, Display off, Sleep, Shut down, or System default — with the same capture-originals-first crash-safety choreography as agent mode.
+- Optionally configures an existing **ThrottleStop** installation for invisible start (Settings → Configure ThrottleStop for invisible start). ThrottleStop is never downloaded or bundled; the configuration of the user's own install requires one consented UAC elevation per run.
 - Provides an optional frameless floating widget with three mode buttons. It can be dragged, hidden with its close button or a double-click, and remembers its position in the TOML config. The widget does not consume a taskbar slot and uses normal window z-order by default; `widget_always_on_top` is available for users who explicitly want it above other windows.
 - Can start with the operating system at user level:
   - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
@@ -68,6 +70,26 @@ The two toggles are orthogonal to the three power modes and to each other. Both 
 **Turn off display now** broadcasts `WM_SYSCOMMAND`/`SC_MONITORPOWER` with lparam 2 — the documented immediate display power-off — without sleeping the system.
 
 The validation machine is a classic S3 (`Standby (S3)`) system; `Standby (S0 Low Power Idle)` is not supported by its firmware, so no Modern Standby semantics apply. The behavioral validation chain (display idle-timeout experiments with power-setting notification monitoring) is recorded in `AGENT_LOG.md`.
+
+### Power button action (Windows)
+
+The tray Settings submenu manages what Windows does when the physical power button is pressed (`PBUTTONACTION` in the hidden `SUB_BUTTONS` power subgroup): **System default**, **Do nothing** (0), **Display off** (4), **Sleep** (1) or **Shut down** (3). The chosen action is written to the AC and DC branches of all three `PowerMode *` schemes, so the behavior survives mode switches, and the active scheme is re-asserted so the change applies immediately.
+
+Userspace cannot intercept the button press itself; the product manages only the documented power-manager action that follows it. Multi-click or press-pattern behavior is impossible on Windows, and a long press remains firmware/EC force-off no matter what is configured.
+
+`System default` is not a hard-coded index: it is a restore/unmanaged state. Before the first managed write the original per-scheme AC/DC values are captured into `windows.power_button_backup` in the config (never overwritten once captured), and selecting System default writes them back. The backup is cleared only after a successful restore, and startup convergence completes an interrupted restore — the same crash-safety choreography as agent mode's lid handling. Schemes whose originals cannot be read are never written.
+
+### ThrottleStop companion (Windows)
+
+ThrottleStop is a separate freeware utility by TechPowerUp. It is not open-source, so this clean-room MIT repository never downloads, bundles, copies or reimplements it. What power-mode offers is configuration of an installation the user already has: tray → Settings → **Configure ThrottleStop for invisible start** sets the "Start minimized" and "Minimize on close" options in the user's own `ThrottleStop.ini`, so subsequent starts show no window and no taskbar button — only the tray icon — and closing the window minimizes instead of exiting.
+
+Facts and boundaries:
+
+- The options live in bit `0x80` ("Start minimized") and bit `0x800` ("Minimize on close") of the hexadecimal `Options1..Options4` masks in `ThrottleStop.ini`. This mapping was validated against **ThrottleStop 9.7** only, both statically and behaviorally (the validation evidence is in `AGENT_LOG.md`); the constants are parametrized in `src/throttlestop.rs` so a future ThrottleStop version can be revalidated and adjusted.
+- ThrottleStop rewrites its ini when it exits, so editing the file while it runs is unreliable. The companion therefore performs a stop → patch → restart cycle and keeps a sibling backup copy of the pre-patch ini. When the bits are already correct the file is not rewritten (`changed=false`), but the restart still happens so the end state is uniform.
+- ThrottleStop normally runs **elevated**. An ordinary power-mode process cannot stop or restart it reliably, so the operation is delegated to a short-lived copy of the same power-mode binary launched with ShellExecute `runas` — one interactive UAC consent per run, no UAC bypass, no service, no token manipulation. power-mode itself still needs no elevation for anything else.
+- Detection scans the per-user winget package layout (`%LOCALAPPDATA%\Microsoft\WinGet\Packages\TechPowerUp.ThrottleStop_*`); other install locations can be set explicitly with `windows.throttlestop_path` in the config.
+- Do not redistribute `ThrottleStop.exe` or its driver files inside this repository or its release artifacts.
 
 ### Linux
 
@@ -195,15 +217,22 @@ widget_x = 120.0
 widget_y = 80.0
 agent_mode = false
 keep_screen_on = false
+power_button_action = "system_default"
 
 [windows]
 eco_scheme = "..."
 normal_scheme = "..."
 max_scheme = "..."
+# Optional explicit path to ThrottleStop.exe when it is not installed in the
+# per-user winget package layout. Detection override only; never bundled.
+# throttlestop_path = "C:\\Tools\\ThrottleStop\\ThrottleStop.exe"
 # Populated automatically while agent mode is active; original lid close
 # actions awaiting restore. Normally absent/empty.
 # [windows.agent_lid_backup]
 # 05923c5a-.... = [1, 1]
+# Same idea for the managed power button action.
+# [windows.power_button_backup]
+# 05923c5a-.... = [4, 1]
 
 [hooks]
 on_eco = "C:\\Tools\\quiet-profile.cmd"
@@ -217,7 +246,7 @@ Invalid TOML is not silently ignored: it is moved aside as `config.toml.bad` and
 
 ### Using hooks with ThrottleStop
 
-ThrottleStop is a separate freeware utility, not open-source software. It is therefore not bundled, copied, decompiled or reimplemented in this clean-room MIT repository. The supported integration boundary is simple: install ThrottleStop yourself, keep its configuration in its own `ThrottleStop.ini`, and let power-mode start or stop that separate installation through hooks if you want mode-dependent behavior.
+The companion described above covers the common case — making an existing ThrottleStop install start invisibly. Mode-dependent process orchestration remains available through hooks if you want it: install ThrottleStop yourself, keep its configuration in its own `ThrottleStop.ini`, and let power-mode start or stop that separate installation when modes change.
 
 Example (adapt the path and choose the modes yourself):
 
@@ -235,9 +264,7 @@ on_max = "taskkill /IM ThrottleStop.exe /F >nul 2>&1 & exit /b 0"
 Notes:
 
 - This is only an example of process orchestration, not a recommended thermal or voltage profile.
-- Enable ThrottleStop's own **Start Minimized** option if you do not want its window to appear.
-- power-mode does not elevate or bypass UAC. If a particular ThrottleStop setup requires administrative rights, configure that outside power-mode (for example with the official Task Scheduler instructions) and use hooks only where Windows permissions allow them.
-- Do not redistribute `ThrottleStop.exe` or its driver files inside this repository or its release artifacts.
+- Hooks run unelevated like power-mode itself. Starting or killing an elevated ThrottleStop from a hook is limited by Windows permissions; the companion's consented elevated helper exists precisely because of that boundary. For unattended elevation, use the official Task Scheduler instructions outside power-mode.
 
 ## Limitations and known issues
 
@@ -245,6 +272,9 @@ Notes:
 - Agent mode, keep screen on and immediate display power-off are implemented for Windows. On Linux the toggles are persisted but currently have no effect; logind inhibitor locks are the natural future implementation.
 - The physical lid-close path cannot be proven remotely: closing the lid requires someone at the machine. What is proven is that `LIDACTION` becomes 0 in all schemes and that Windows reports no error applying it; the end-to-end lid behavior follows documented `powercfg` semantics. See `AGENT_LOG.md`.
 - `ES_AWAYMODE_REQUIRED` is latched without error, but its real-world effect (converting externally initiated sleep into display-off operation) cannot be validated without deliberately sleeping the machine, which is unrecoverable in a remote session.
+- The physical power button cannot be pressed in a remote validation session. What is proven is the externally read back `PBUTTONACTION` setting for every supported value in every PowerMode scheme; actual press behavior follows documented Windows semantics, and long press remains firmware/EC force-off regardless of configuration.
+- The power button action and the ThrottleStop companion are Windows features; their menu items are disabled on Linux. On Linux the power button is owned by systemd-logind (`HandlePowerKey` in `/etc/systemd/logind.conf`), which requires editing a system configuration file as root — outside this utility's user-level scope by design.
+- The ThrottleStop companion's ini bit mapping is validated against ThrottleStop 9.7 only and must be revalidated before use with other versions. It requires one interactive UAC consent per run and cannot operate unattended. Auto-detection covers the per-user winget package layout; other install locations need `windows.throttlestop_path`.
 - Linux has compile coverage but no runtime hardware validation in this workspace.
 - The autostart-after-relogin path is created and inspectable, but a full reboot/relogin validation was not part of the development-machine test unless explicitly noted in `AGENT_LOG.md`.
 - The floating widget uses an OpenGL (`glow`) window. Very old or broken OpenGL drivers may prevent it from opening; the tray remains the primary interface.
@@ -259,7 +289,7 @@ Notes:
 
 ## Русский раздел
 
-`power-mode` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. На Windows она переключает и классическую схему питания, и современный ползунок Windows 11 через `powrprof`, без драйверов и прав администратора; оставшиеся `powercfg`/hook-процессы скрыты флагом `CREATE_NO_WINDOW`. На Linux используется `powerprofilesctl`. Два независимых переключателя: **Agent mode** — система не спит ни по простою, ни при закрытии крышки (`SetThreadExecutionState` + persistent `LIDACTION=0` с восстановлением исходных значений при выключении), **Keep screen on** — экран никогда не гаснет; оба сохраняются в конфиге и восстанавливаются при старте. Пункт **Turn off display now** гасит монитор немедленно, не прерывая работу. Виджет не занимает место в таскбаре и по умолчанию не находится поверх окон (`widget_always_on_top` включается вручную). Сборка: `cargo build --release`, запуск: `target\release\power-mode.exe`. Подробности измерений и ограничений — в `AGENT_LOG.md`.
+`power-mode` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. На Windows она переключает и классическую схему питания, и современный ползунок Windows 11 через `powrprof`, без драйверов и прав администратора; оставшиеся `powercfg`/hook-процессы скрыты флагом `CREATE_NO_WINDOW`. На Linux используется `powerprofilesctl`. Два независимых переключателя: **Agent mode** — система не спит ни по простою, ни при закрытии крышки (`SetThreadExecutionState` + persistent `LIDACTION=0` с восстановлением исходных значений при выключении), **Keep screen on** — экран никогда не гаснет; оба сохраняются в конфиге и восстанавливаются при старте. Пункт **Turn off display now** гасит монитор немедленно, не прерывая работу. Подменю **Settings → Power button action** управляет действием кнопки питания Windows (ничего не делать / выключить экран / сон / завершение работы / системное значение) с тем же протоколом capture-backup-restore, что и у крышки; перехват самого нажатия и мультикликов невозможен в userspace — управляется только документированное действие power manager. Пункт **Settings → Configure ThrottleStop for invisible start** настраивает уже установленный пользователем ThrottleStop на невидимый запуск (биты `0x80`/`0x800` масок `Options1..4`, проверено на ThrottleStop 9.7); сам ThrottleStop никогда не скачивается и не распространяется, а операция выполняется короткоживущим elevated-хелпером через ShellExecute `runas` — одно интерактивное согласие UAC на запуск, без обходов UAC. Виджет не занимает место в таскбаре и по умолчанию не находится поверх окон (`widget_always_on_top` включается вручную). Сборка: `cargo build --release`, запуск: `target\release\power-mode.exe`. Подробности измерений и ограничений — в `AGENT_LOG.md`.
 
 ## License
 
