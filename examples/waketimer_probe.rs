@@ -125,11 +125,33 @@ extern "system" {
     fn CloseHandle(handle: Handle) -> i32;
     fn GetLastError() -> u32;
     fn GetCurrentProcess() -> Handle;
+    fn LoadLibraryA(name: *const core::ffi::c_char) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const core::ffi::c_char) -> *mut core::ffi::c_void;
 }
 
-#[link(name = "powrprof")]
-extern "system" {
-    fn SetSuspendState(hibernate: i32, force: i32, wake_events_disabled: i32) -> i32;
+type SetSuspendStateFn = unsafe extern "system" fn(i32, i32, i32) -> i32;
+
+/// powrprof has no import library in the GNU toolchain's self-contained
+/// linker set (measured while building this probe: `ld: cannot find
+/// -lpowrprof`). Resolve the documented export at runtime exactly like the
+/// product's backend does.
+fn set_suspend_state(hibernate: i32, force: i32, wake_events_disabled: i32) -> Result<i32, String> {
+    static API: std::sync::OnceLock<Result<SetSuspendStateFn, String>> = std::sync::OnceLock::new();
+    let resolved = API.get_or_init(|| unsafe {
+        let module = LoadLibraryA(b"powrprof.dll\0".as_ptr().cast());
+        if module.is_null() {
+            return Err(format!("LoadLibraryA(powrprof.dll) win32={}", GetLastError()));
+        }
+        let raw = GetProcAddress(module, b"SetSuspendState\0".as_ptr().cast());
+        if raw.is_null() {
+            return Err(format!("GetProcAddress(SetSuspendState) win32={}", GetLastError()));
+        }
+        Ok(std::mem::transmute::<*mut core::ffi::c_void, SetSuspendStateFn>(raw))
+    });
+    match resolved {
+        Ok(api) => Ok(unsafe { api(hibernate, force, wake_events_disabled) }),
+        Err(err) => Err(err.clone()),
+    }
 }
 
 #[link(name = "advapi32")]
@@ -446,16 +468,18 @@ fn main() {
 
     std::thread::sleep(Duration::from_secs(2));
     append_log(&log_path, "calling SetSuspendState(sleep)");
-    let sleep_result = unsafe { SetSuspendState(0, 0, 0) };
-    append_log(
-        &log_path,
-        &format!(
-            "SetSuspendState returned={} win32={} {}",
-            sleep_result,
-            unsafe { GetLastError() },
-            battery_line()
+    match set_suspend_state(0, 0, 0) {
+        Ok(sleep_result) => append_log(
+            &log_path,
+            &format!(
+                "SetSuspendState returned={} win32={} {}",
+                sleep_result,
+                unsafe { GetLastError() },
+                battery_line()
+            ),
         ),
-    );
+        Err(err) => append_log(&log_path, &format!("SetSuspendState resolution failed: {err}")),
+    }
 
     let wait = unsafe { WaitForSingleObject(timer, INFINITE) };
     append_log(
