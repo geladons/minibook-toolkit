@@ -688,3 +688,38 @@ The honest-user-documentation outcome is in README.md ("Why there are no custom 
 - Current PowerMode Eco and stock Balanced both have RTCWAKE (Allow wake timers) AC=1, DC=0. A user-level `powercfg /setdcvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1` write succeeded without elevation and was restored exactly (`0 -> 1 -> 0` verified through `/qh`). Consequence: auto-hibernate on battery cannot rely on the stock power configuration; the guardian needs an explicit backup/restore-managed RTCWAKE write or it silently never wakes.
 - System event source chosen for forensic pairing: System channel, provider `Microsoft-Windows-Power-Troubleshooter`, event 1. It is present and readable unelevated. XML contains machine-stable fields `SleepTime`, `WakeTime`, `SleepDuration`, `TargetState`, `EffectiveState`, `WakeSourceType`, `WakeSourceText`, `WakeTimerOwner`, and `WakeTimerContext`; the separate `Microsoft-Windows-Power-Troubleshooter/Operational` channel does not exist here. Kernel-Power 42/107 exist too, but Power-Troubleshooter carries both endpoints in one event and is the better primary source. Community documentation values: TargetState 4 sleep, 5 hibernate, 6 fast-startup shutdown; WakeSourceType 6 timer, 3 sleep-to-hibernate transition.
 - Microsoft documentation fact that shapes the timer implementation: on Windows 8+ **relative** waitable timers do not count time spent asleep; an absolute UTC due time is mandatory. `fResume=TRUE` is the documented wake mechanism for S3/S4.
+
+## Round 8 — key-risk validation: wake timer experiment (positive)
+
+Experiment: tracked probe `examples/waketimer_probe.rs`, harness `target/tools/r8/run-waketimer-test.ps1`, machine on battery, production instance resident with agent mode enabled. RTCWAKE was temporarily written DC=1 on the active scheme and restored exactly afterwards.
+
+### Raw timeline (Unix seconds / GetTickCount milliseconds)
+
+- Probe start `1797980114`; battery `22526/28880 mWh`, AC=0, discharging.
+- Hidden **top-level** broadcast window ready at tick `87574375`; fallback waitable timer armed absolute UTC +135 s.
+- `SetSuspendState(sleep)` called at tick `87576390`.
+- `PBT_APMSUSPEND` arrived in that hidden window at tick `87576625`; the handler synchronously re-armed the same waitable timer to absolute UTC +75 s in the same tick millisecond. This is the central architectural fact: arming inside the broadcast handler is feasible, no egui/UI-thread round trip is needed.
+- `PBT_APMRESUMEAUTOMATIC` arrived at tick `87653421`; Unix time `1797980193`, one second after the armed deadline `1797980192`. There was no `PBT_APMRESUMESUSPEND` because the wake was automatic and no user input occurred — exactly matching Microsoft's documented broadcast ordering.
+- `SetSuspendState` returned 1 and `WaitForSingleObject` reported the timer object signaled. Probe exited cleanly.
+- Active scheme RTCWAKE was verified `ac=1 dc=1` during the experiment and restored/verified `ac=1 dc=0` afterwards. Production instance pid 9592 was not touched.
+- Production agent mode's `ES_SYSTEM_REQUIRED` did **not** prevent explicit API-initiated sleep. This means the wake experiment is representative even on agent-mode machines, but it also means agent mode is not a reliable guard against deliberate sleep requests (not needed for this feature).
+
+### Event-log corroboration
+
+The paired System/Power-Troubleshooter event 1 reads:
+
+- `SleepTime=2026-12-22T22:55:16.7920122Z`, `WakeTime=2026-12-22T22:56:33.8164430Z` — 77.0 s endpoint delta.
+- `TargetState=4`, `EffectiveState=4` — ordinary S3 sleep, no hibernate portion.
+- `WakeSourceType=6` (timer), `WakeSourceText=waketimer_probe.exe`, `WakeTimerOwner=\Device\HarddiskVolume4\...\target\debug\examples\waketimer_probe.exe`.
+- Kernel-Power 42 `Sleep Reason: Application API` and Kernel-Power 107 bracket the same transition.
+
+Important parser trap: the event's `SleepDuration` field read `2271` for a 77 s sleep and read `5967` for a prior approximately 7 h sleep. It is therefore not usable as the total session duration; duration must be computed from `WakeTime - SleepTime`.
+
+### Consequences for the product design
+
+- **Key risk 1 is retired on this machine**: a process-local waitable timer with absolute UTC due time + `fResume=TRUE` wakes the machine from S3. No scheduled task or elevated service is required. This is superior for crash safety: if power-mode dies, its timer dies with the process and cannot hibernate a machine in an uncontrolled way.
+- The timer must be armed synchronously by the power-broadcast monitor thread inside `PBT_APMSUSPEND`; sending a channel message to egui first is architecturally unsafe because the process can freeze before the UI loop consumes it.
+- Hidden broadcast windows must be top-level, not `HWND_MESSAGE`. The probe deliberately used a hidden top-level window and received the broadcast; this validates the window model the production monitor will use.
+- Wake-source forensics are strong: the event log identifies both timer wake and the exact owning executable path without administrator rights.
+- Battery capacity quantization measured: remaining capacity moves in approximately 289 mWh steps on this 28,880 mWh battery (exactly 1%). The 77 s S3 session showed no capacity change (`22526/28880` before and after), while ordinary awake compile/load minutes later moved the register to `22237/28880`. Short-session drain must therefore be displayed as low-confidence/no measurable change rather than a fake precise number.
+- The scheduled-task rescue arm in the ad-hoc harness failed to register (harness diagnostic message itself was malformed, so there is no root-cause evidence). This is immaterial to the product verdict because the waitable-timer path succeeded and is architecturally preferable; no claim is made about Task Scheduler wake behavior.
