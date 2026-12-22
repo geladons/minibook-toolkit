@@ -69,6 +69,14 @@ The script compiles cleanly in a few seconds; any `[Code]`-section Pascal
 error aborts before file compression, so a slow first phase with no error
 text is normal.
 
+Sanity-check the artifact before trusting it: the installer must be larger
+than the compressed payload alone (power-mode 0.7.0: ~3.9 MB for a 5.4 MB
+exe at lzma2/ultra64). During 0.7.0 preparation an ISCC invocation that
+raced the linker finishing the exe produced a silent exit-0 installer of
+under 1 MB that contained no payload at all — always confirm the
+`Compressing: …power-mode.exe` line in the compiler output and the final
+size, and run the empirical install cycle on the exact artifact you ship.
+
 ## 5. Empirical install/uninstall validation
 
 Do this on the development machine at least once per release. There is a
