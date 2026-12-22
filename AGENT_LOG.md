@@ -562,3 +562,10 @@ The round-6 linux `cargo check` caught two real defects the Windows build cannot
 - TOML hooks with Windows paths need literal strings (single quotes); backslashes in basic strings are invalid TOML and the whole config reload is then rejected with `external config edit ignored: invalid TOML`.
 - Hand-edited test configs lacking the `[windows]` scheme GUIDs silently disable scheme targeting — validate test fixtures before trusting a negative result.
 - The settings window remembers its last section in memory; click-position math must be redone per section rather than assumed.
+
+### Build and test matrix for round 6
+
+- Windows `cargo test` under `stable-x86_64-pc-windows-gnu`: **52 passed, 0 failed**.
+- Windows `cargo build --release`: success, incremental rebuild 41.5–56 s. Executable **5,400,064 bytes** — inside the < 15 MB budget — with the VERSIONINFO resource verifiably embedded (`FileVersionInfo` reads FileDescription `power-mode — Eco/Normal/Max power switching`, FileVersion `0.6.0`, ProductName `power-mode`); GUI subsystem, no console window.
+- Linux `cargo check --target x86_64-unknown-linux-gnu`: **clean** — zero errors, zero warnings — after the tray/watcher cross-platform repairs; Windows `cargo check` likewise warning-free.
+- The D11 toolchain chain on this machine: MSYS2 binutils windres + the `rcpp-shim` passthrough preprocessor (`target/tools/rcpp-shim/gcc.exe`, compiled once by `scripts/setup-windows-build.ps1`); measured windres preprocessor invocation `gcc -E -xc -DRC_INVOKED <input>`, shim strips comments because comments are a preprocessor-level — not parser-level — feature of rc files (both `//` and `/* */` are syntax errors at the GNU windres parser, measured).
