@@ -313,17 +313,44 @@ pub enum LidEvent {
     Closed,
 }
 
+// GUID_LIDSWITCH_STATE_CHANGE {BA3E0F4D-B817-4094-A2D1-D56379E6A0F3} as a
+// little-endian byte sequence — the in-memory layout of a Win32 GUID.
+const LID_GUID_BYTES: [u8; 16] = [
+    0x4d, 0x0f, 0x3e, 0xba, 0x17, 0xb8, 0x94, 0x40, 0xa2, 0xd1, 0xd5, 0x63, 0x79, 0xe6, 0xa0, 0xf3,
+];
+
+/// Pure parsing core of the WM_POWERBROADCAST handler, extracted so the
+/// wire format is unit-testable without a window — remote validation cannot
+/// physically close the lid, so the parsing logic carries the verification
+/// weight (spec: validation through logic/code review plus honest note).
+///
+/// `bytes` is the POWERBROADCAST_SETTING body starting at the GUID:
+/// 16 bytes PowerSetting GUID, 4 bytes little-endian DataLength, then Data.
+/// The lid state data is a DWORD whose first byte is 0 = closed, 1 = open.
+pub fn parse_powerbroadcast_lid(bytes: &[u8]) -> Option<LidEvent> {
+    if bytes.len() < 21 {
+        return None;
+    }
+    if bytes[..16] != LID_GUID_BYTES[..] {
+        return None;
+    }
+    let data_len = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    if data_len < 1 {
+        return None;
+    }
+    if bytes[20] == 0 {
+        Some(LidEvent::Closed)
+    } else {
+        Some(LidEvent::Opened)
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::LidEvent;
     use std::sync::mpsc;
     use std::thread;
 
-    // GUID_LIDSWITCH_STATE_CHANGE {BA3E0F4D-B817-4094-A2D1-D56379E6A0F3}
-    const LID_GUID: [u8; 16] = [
-        0x4d, 0x0f, 0x3e, 0xba, 0x17, 0xb8, 0x94, 0x40, 0xa2, 0xd1, 0xd5, 0x63, 0x79, 0xe6, 0xa0,
-        0xf3,
-    ];
     const WM_POWERBROADCAST: u32 = 0x0218;
     const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 
@@ -410,29 +437,19 @@ mod imp {
         l: isize,
     ) -> isize {
         if msg == WM_POWERBROADCAST && w == PBT_POWERSETTINGCHANGE && l != 0 {
-            // POWERBROADCAST_SETTING: PowerSetting GUID (16), DataLength (4),
-            // Data (1+). The lid state data is a DWORD: 0 = closed, 1 = open.
-            let guid_ptr = l as *const u8;
-            let mut matches = true;
-            for index in 0..16 {
-                if *guid_ptr.add(index) != LID_GUID[index] {
-                    matches = false;
-                    break;
-                }
+            // POWERBROADCAST_SETTING as delivered by the power manager always
+            // carries the full DWORD lid state, so reading the fixed 21-byte
+            // header+first-data prefix is in-bounds for every real broadcast;
+            // the pure parser re-validates lengths regardless.
+            let mut bytes = [0u8; 24];
+            let src = l as *const u8;
+            for (index, slot) in bytes.iter_mut().enumerate() {
+                *slot = *src.add(index);
             }
-            if matches {
-                let data_len_ptr = guid_ptr.add(16) as *const u32;
-                if *data_len_ptr >= 1 {
-                    let data = *guid_ptr.add(20);
-                    if let Some(sender) = SENDER.with(|cell| cell.get()) {
-                        let event = if data == 0 {
-                            LidEvent::Closed
-                        } else {
-                            LidEvent::Opened
-                        };
-                        let _ = (*sender).tx.send(event);
-                        (*sender).egui_ctx.request_repaint();
-                    }
+            if let Some(event) = super::parse_powerbroadcast_lid(&bytes) {
+                if let Some(sender) = SENDER.with(|cell| cell.get()) {
+                    let _ = (*sender).tx.send(event);
+                    (*sender).egui_ctx.request_repaint();
                 }
             }
         }
@@ -500,7 +517,8 @@ mod imp {
                 crate::logging::log_line("lid monitor: message-only window creation failed");
                 return;
             }
-            let registration = RegisterPowerSettingNotification(hwnd, &LID_GUID, 0);
+            let registration =
+                RegisterPowerSettingNotification(hwnd, &super::LID_GUID_BYTES, 0);
             if registration.is_null() {
                 crate::logging::log_line(
                     "lid monitor: RegisterPowerSettingNotification(LIDSWITCH_STATE_CHANGE) failed",
@@ -601,6 +619,44 @@ mod tests {
             NativeLidAction::SystemDefault,
             NativeLidAction::SystemDefault
         )));
+    }
+
+    /// Build a POWERBROADCAST_SETTING body the way the power manager lays it
+    /// out: GUID bytes, little-endian data length, then the data bytes.
+    fn broadcast_body(data: &[u8]) -> Vec<u8> {
+        let mut body = LID_GUID_BYTES.to_vec();
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(data);
+        body
+    }
+
+    #[test]
+    fn parser_reads_closed_and_open_states() {
+        // The real broadcast carries a DWORD state; only the first byte
+        // discriminates. Both directions are covered because the round-7
+        // actions trigger on close while open must not fire them.
+        let closed = broadcast_body(&[0, 0, 0, 0]);
+        assert_eq!(parse_powerbroadcast_lid(&closed), Some(LidEvent::Closed));
+        let open = broadcast_body(&[1, 0, 0, 0]);
+        assert_eq!(parse_powerbroadcast_lid(&open), Some(LidEvent::Opened));
+    }
+
+    #[test]
+    fn parser_rejects_foreign_guids() {
+        let mut body = broadcast_body(&[0, 0, 0, 0]);
+        // GUID_CONSOLE_DISPLAY_STATE and every other power setting share the
+        // message type — the byte-exact GUID check is the only discriminator.
+        body[0] ^= 0xff;
+        assert_eq!(parse_powerbroadcast_lid(&body), None);
+    }
+
+    #[test]
+    fn parser_rejects_truncated_or_empty_payloads() {
+        assert_eq!(parse_powerbroadcast_lid(&[]), None);
+        assert_eq!(parse_powerbroadcast_lid(&broadcast_body(&[])), None);
+        // A header claiming data but cut short of the first data byte.
+        let truncated = &broadcast_body(&[1, 0, 0, 0])[..20];
+        assert_eq!(parse_powerbroadcast_lid(truncated), None);
     }
 
     #[test]
