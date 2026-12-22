@@ -1,0 +1,121 @@
+# Releasing power-mode
+
+Checklist used for the 0.7.0 release preparation. Everything is user-level; no
+step requires administrator rights. Commands are PowerShell 5.1.
+
+## 1. Prerequisites
+
+- `stable-x86_64-pc-windows-gnu` rustup toolchain (the MSVC default does not
+  link on a machine without Visual Studio).
+- Full MinGW binutils on `PATH` (`as.exe` + `dlltool.exe`) — see
+  `scripts\setup-windows-build.ps1`, which downloads the MSYS2 packages into
+  the gitignored `target\tools\` without an MSYS2 installation.
+- `target\tools\rcpp-shim` on `PATH` so GNU `windres` can preprocess the
+  version resource; without it the build still succeeds but the exe carries
+  no file-properties version metadata (deliberate degradation, documented in
+  `AGENT_LOG.md`).
+- Inno Setup 7 x64 for the installer build. The official download hosts on
+  GitHub releases (`github.com/jrsoftware/issrc/releases`); the
+  files.jrsoftware.org direct links 404. Inno itself was installed silent
+  into `%LOCALAPPDATA%\Programs\Inno Setup 7` on the development machine; its
+  installer may exit with code 2 (a harmless reboot hint) — `ISCC.exe` works
+  immediately regardless.
+
+A convenient PATH prefix for every build command:
+
+```powershell
+$env:PATH = "$PWD\target\tools\rcpp-shim;" +
+  "$env:USERPROFILE\.cargo\bin;" +
+  "$PWD\target\tools\msys2-binutils\extracted\mingw64\bin;" +
+  $env:PATH
+```
+
+## 2. Version bump — three locations
+
+1. `Cargo.toml` — `version = "x.y.z"` (`Cargo.lock` regenerates on the next
+   build; commit it too).
+2. `power-mode.rc` — `FILEVERSION x,y,z,0` and the `FileVersion` /
+   `ProductVersion` strings (three spots, they must agree).
+3. `scripts\installer.iss` — `MyAppVersion` (drives the installer filename
+   and the uninstall-registry version).
+
+Do not edit TOML/RC files with PowerShell `[IO.File]` byte APIs — a UTF-8 BOM
+at the top of `Cargo.toml` breaks the build in confusing ways. Use a text
+editor or git-aware tooling.
+
+## 3. Test and build matrix
+
+```powershell
+cargo +stable-x86_64-pc-windows-gnu test
+cargo +stable-x86_64-pc-windows-gnu build --release
+cargo +stable-x86_64-pc-windows-gnu check --target x86_64-unknown-linux-gnu
+```
+
+All three must be clean. The Linux check needs the target standard library
+(`rustup target add x86_64-unknown-linux-gnu`).
+
+PowerShell 5.1 note: piping native-command stderr into PowerShell pipelines
+can surface as a fake nonzero exit — confirm with `$LASTEXITCODE` after a
+direct run before believing a failure.
+
+## 4. Installer build
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe" scripts\installer.iss
+```
+
+Output: `target\installer\power-mode-<version>-setup.exe` (gitignored).
+The script compiles cleanly in a few seconds; any `[Code]`-section Pascal
+error aborts before file compression, so a slow first phase with no error
+text is normal.
+
+## 5. Empirical install/uninstall validation
+
+Do this on the development machine at least once per release. There is a
+non-negotiable safety rule: the production instance lives in
+`%LOCALAPPDATA%\Programs\power-mode` and must survive the test untouched, so
+install the build under test into a scratch directory and verify process
+ownership by full path at every step.
+
+```powershell
+# install to a scratch dir, silent
+.\setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=$scratchDir"
+# launch the copy, confirm it runs, then uninstall silent
+& "$scratchDir\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+```
+
+Verify after the cycle:
+
+- install directory fully removed, start-menu entry gone, per-user uninstall
+  registry key gone;
+- the production `power-mode.exe` process (check `ExecutablePath` via
+  `Get-CimInstance Win32_Process`, never the 32-bit `.Path` property — Inno's
+  uninstaller is 32-bit and its child PowerShell cannot read 64-bit process
+  paths through `Get-Process`; CIM/WMI is bitness-independent);
+- the production config `%APPDATA%\power-mode\config.toml` intact (the
+  uninstaller must be answered "No" at the config prompt, which is the
+  default);
+- the HKCU `Run` key still points at the production executable.
+
+Interactive UX should also be validated once per release: wizard pages,
+config-removal prompt wording, and the final power-settings reminder.
+
+## 6. Documented-release checklist
+
+- `README.md` synchronized with the implementation (features, limitations,
+  screenshots in `docs/screenshots/`).
+- `AGENT_LOG.md` carries the round's externally observable measurements and
+  the important engineering decisions.
+- `LICENSE` present, MIT, correct copyright line.
+- No `target/` paths or machine-private data in any committed file.
+- SHA-256 of the installer recorded for the release notes:
+
+```powershell
+(Get-FileHash target\installer\power-mode-x.y.z-setup.exe -Algorithm SHA256).Hash
+```
+
+## 7. Git
+
+Local commits only; remote creation and pushing are handled by the team
+lead. Suggested split: version bump, feature/documentation commits, then the
+installer script plus release docs as the final release-preparation commit.
