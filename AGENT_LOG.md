@@ -664,6 +664,7 @@ The honest-user-documentation outcome is in README.md ("Why there are no custom 
 
 ### Release-preparation state
 
+- **Linux compile regression caught by the final matrix**: `capture_values`/`apply_intent`/`restore_subset` in `src/lid.rs` were `cfg(windows)`-only while the resolver choreography in `app.rs` calls them unconditionally — `cargo check --target x86_64-unknown-linux-gnu` failed with E0425 ×3. Fixed with honest unsupported-marker stubs following the established `power_button.rs`/`agent.rs` pattern; linux check green, Windows tests unchanged at 80/80. Lesson recorded: the linux check must run after every round-7-style module addition, not only at release time.
 - Version bumped to 0.7.0 in `Cargo.toml` + `power-mode.rc` (all three version spots) + `scripts/installer.iss`. `LICENSE` is MIT, present and correct. `examples/displaystate_probe.rs` is tracked intentionally as the feature-3c experiment documentation.
 - Editing trap measured: writing UTF-8 with a BOM at the top of `Cargo.toml` (PowerShell `[IO.File]` byte APIs do this) corrupts the build in confusing ways; use text tooling. Documented in `docs/RELEASING.md`.
 
