@@ -301,6 +301,40 @@ pub fn restore_subset(
     (result, vanished)
 }
 
+// Non-Windows platforms have no powercfg/LIDACTION surface at all — the
+// honest unsupported markers mirror power_button.rs exactly. These paths
+// are unreachable in practice (the lid settings are disabled there), but
+// the shared resolver choreography in app.rs compiles against them.
+#[cfg(not(windows))]
+fn unsupported() -> String {
+    "lid close action control is not implemented on this platform".to_owned()
+}
+
+#[cfg(not(windows))]
+pub fn capture_values(configured: &[String]) -> (BTreeMap<String, [u32; 2]>, Vec<String>) {
+    let _ = configured;
+    (BTreeMap::new(), vec![unsupported()])
+}
+
+#[cfg(not(windows))]
+pub fn apply_intent(
+    backup: &BTreeMap<String, [u32; 2]>,
+    configured: &[String],
+    intent: LidIntent,
+) -> (Result<(), String>, Vec<String>) {
+    let _ = (backup, configured, intent);
+    (Err(unsupported()), Vec::new())
+}
+
+#[cfg(not(windows))]
+pub fn restore_subset(
+    backup: &BTreeMap<String, [u32; 2]>,
+    schemes: &[String],
+) -> (Result<(), String>, Vec<String>) {
+    let _ = (backup, schemes);
+    (Err(unsupported()), Vec::new())
+}
+
 // ---------------------------------------------------------------------------
 // Lid open/close event monitor (feature 3b trigger surface)
 // ---------------------------------------------------------------------------
