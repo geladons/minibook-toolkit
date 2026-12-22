@@ -24,11 +24,15 @@
 ;   its settings, default on). A second writer here would create two
 ;   sources of truth for one registry value; the installer leaves the
 ;   mechanism entirely to the application. See src/autostart.rs.
-; * The running application is closed gracefully through the Restart
-;   Manager (CloseApplications) on install/update. On uninstall Inno never
-;   invokes the Restart Manager at all, so a custom step force-terminates
-;   exactly this installation's processes — crash-safe by the application's
-;   own design; see the [Code] section header for the full reasoning.
+; * The running application cannot be closed gracefully at all: it
+;   redefines window close as back-to-tray, so the Restart Manager's
+;   message-based close is a no-op — measured empirically: an update
+;   install over a running copy fails with exit code 5 without the custom
+;   step. Both install (PrepareToInstall) and uninstall therefore
+;   force-terminate exactly this installation's processes through the
+;   exact-path CIM/WMI filter — crash-safe by the application's own design;
+;   see the [Code] section header for the full reasoning. CloseApplications
+;   stays enabled as a harmless second line of defense.
 ; * User configuration (%APPDATA%\power-mode) is never touched silently:
 ;   the uninstaller ASKS before removing it, because power scheme GUIDs,
 ;   backup state and hooks live there and the user may reinstall.
@@ -163,6 +167,24 @@ begin
   // No separate "app is running" prompt: the uninstaller confirmation the
   // user already accepted covers the removal, termination is crash-safe by
   // design, and a second dialog would only train click-through.
+  StopInstalledInstances;
+end;
+
+// Install/update needs the same termination, and it is NOT optional:
+// measured on this machine (round 7, AGENT_LOG.md) an update install over a
+// running power-mode FAILS with exit code 5 — Inno's CloseApplications asks
+// the Restart Manager to close the app, the Restart Manager uses window
+// messages, and power-mode redefines window close as back-to-tray, so the
+// close never happens, the exe stays locked and the copy step cannot
+// proceed. Terminating exactly this installation's processes before the
+// install step is the only working path; it is crash-safe by the
+// application's own design (backups merged before writes, never
+// overwritten, startup convergence completes interrupted sequences).
+// PrepareToInstall runs after the user confirms the install, so cancelling
+// the wizard never kills a running copy.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
   StopInstalledInstances;
 end;
 

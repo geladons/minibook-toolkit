@@ -100,6 +100,16 @@ Verify after the cycle:
 Interactive UX should also be validated once per release: wizard pages,
 config-removal prompt wording, and the final power-settings reminder.
 
+**Update-over-running must be validated too** — this is the step that caught
+a release-blocking defect in 0.7.0 preparation. Place a *different* binary
+at the install path first (otherwise content-identical files are skipped
+and the file-in-use path never executes), launch it, and re-run the silent
+install. Expected: exit 0, the running copy terminated, the payload binary
+in place. Without the `PrepareToInstall` termination step this fails with
+exit code 5, because power-mode redefines window close as back-to-tray and
+the Restart Manager's message-based close is a no-op against it — there is
+no graceful close path for this application, only crash-safe termination.
+
 ## 6. Documented-release checklist
 
 - `README.md` synchronized with the implementation (features, limitations,
