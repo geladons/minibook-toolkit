@@ -89,8 +89,40 @@ if (-not (Test-Path $Assembler)) {
     throw "as.exe missing after extraction; package layout unexpected."
 }
 
+# ----------------------------------------------------------------------------
+# Passthrough preprocessor shim for the version-resource build (defect D11).
+#
+# GNU windres — driven by the embed-resource crate to compile power-mode.rc —
+# unconditionally shells out to `gcc -E -xc -DRC_INVOKED <input>` even for
+# macro-free rc files (measured on binutils 2.45; there is no skip flag).
+# This machine has no C compiler, so a truthful no-op preprocessor shim is
+# compiled from scripts/rcpp-shim.rs into target\tools\rcpp-shim\gcc.exe.
+# power-mode.rc is written with literal constants only, so copying the file
+# verbatim IS the correct preprocessing result. Prepend the shim directory
+# to PATH *ahead* of any real gcc: if a real MinGW installation ever appears
+# the shim can simply be deleted.
+# ----------------------------------------------------------------------------
+$ShimSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\rcpp-shim.rs'
+$ShimDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'target\tools\rcpp-shim'
+$ShimExe = Join-Path $ShimDir 'gcc.exe'
+if (-not (Test-Path $ShimExe)) {
+    New-Item -ItemType Directory -Force -Path $ShimDir | Out-Null
+    Write-Output 'compiling rcpp-shim.rs (passthrough preprocessor for windres)...'
+    # The gnu rustc link step itself needs the just-extracted binutils on PATH
+    # (the rustup self-contained directory lacks as.exe — the reason this
+    # script exists), so the child process inherits an amended PATH.
+    $env:PATH = "$BinDir;$env:PATH"
+    & rustup run stable-x86_64-pc-windows-gnu rustc -O $ShimSource -o $ShimExe
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $ShimExe)) {
+        throw "rcpp-shim compilation failed; version resource embedding will degrade gracefully (documented in build.rs)."
+    }
+} else {
+    Write-Output 'rcpp-shim already present.'
+}
+
 Write-Output ''
 Write-Output "binutils ready: $BinDir"
-Write-Output 'prepend it to PATH for build shells, e.g.:'
-Write-Output ('  $env:PATH = ''{0};'' + $env:PATH' -f $BinDir)
+Write-Output "rcpp-shim ready: $ShimDir"
+Write-Output 'prepend both to PATH for build shells, e.g.:'
+Write-Output ('  $env:PATH = ''{0};{1};'' + $env:PATH' -f $ShimDir, $BinDir)
 Write-Output 'then run: cargo build --release'

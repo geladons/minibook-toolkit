@@ -392,6 +392,14 @@ mod ffi {
     }
 }
 
+/// Shared accessor to the resolved `NtPowerInformation` entry point for
+/// read-only diagnostics outside this module (panel CPU frequency readback).
+/// Returns None when ntdll resolution failed.
+#[cfg(windows)]
+pub fn ntdll_power_information() -> Option<ffi::NtPowerInformationFn> {
+    ffi::api().ok().map(|api| api.nt_power_information)
+}
+
 /// Publish the energy-saver user override through the undocumented WNF state.
 /// Returns the milliseconds the kernel call itself took, for latency logging.
 #[cfg(windows)]

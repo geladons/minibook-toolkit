@@ -1,0 +1,47 @@
+// Version resource for power-mode.exe (validation defect D11).
+// Values are kept in sync with Cargo.toml by the release process; the
+// build does not rewrite this file, so bumping the crate version means
+// bumping it here as well — documented in AGENT_LOG.md.
+//
+// This file deliberately uses NO preprocessor features (no #include, no
+// macros, no #ifdef): the validation machine has no C compiler — GNU windres,
+// which embed-resource drives, shells out to `gcc -E` unconditionally, and
+// the documented machine workaround is a passthrough preprocessor shim
+// (scripts/rcpp-shim.rs, see setup-windows-build.ps1) that copies the file
+// verbatim. All constants are therefore literals with their documented
+// winver.h values noted inline:
+//   FILEFLAGSMASK 0x0000003F  = VS_FFI_FILEFLAGSMASK
+//   FILEFLAGS     0           = no VS_FF_* bits (the debug-bit nuance is not
+//                               worth a preprocessing dependency)
+//   FILEOS        0x00040004  = VOS_NT_WINDOWS32
+//   FILETYPE      0x00000001  = VFT_APP
+//   FILESUBTYPE   0x00000000  = VFT2_UNKNOWN
+
+1 VERSIONINFO
+FILEVERSION     0,6,0,0
+PRODUCTVERSION  0,6,0,0
+FILEFLAGSMASK   0x0000003F
+FILEFLAGS       0
+FILEOS          0x00040004
+FILETYPE        0x00000001
+FILESUBTYPE     0x00000000
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904e4"
+        BEGIN
+            VALUE "CompanyName",      "power-mode open source project"
+            VALUE "FileDescription",  "power-mode — Eco/Normal/Max power switching"
+            VALUE "FileVersion",      "0.6.0"
+            VALUE "InternalName",     "power-mode"
+            VALUE "LegalCopyright",   "MIT License — clean-room implementation"
+            VALUE "OriginalFilename", "power-mode.exe"
+            VALUE "ProductName",      "power-mode"
+            VALUE "ProductVersion",   "0.6.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1252
+    END
+END

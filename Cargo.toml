@@ -1,10 +1,14 @@
 [package]
 name = "power-mode"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 description = "A lightweight tray utility for switching Eco, Normal and Max power modes"
 default-run = "power-mode"
+
+[build-dependencies]
+# Windows VERSIONINFO resource embedding (validation defect D11).
+embed-resource = "3.0"
 
 [dependencies]
 # Platform config directories without hand-rolled OS-specific path logic.
@@ -15,9 +19,18 @@ toml = { version = "1.2", default-features = false, features = ["std", "serde", 
 # Cross-platform tray menus/icons from the Tauri ecosystem.
 # The pure-Rust KSNI backend is used on Linux so the crate can compile without GTK development libraries.
 tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
-# egui/eframe with the lightweight OpenGL backend. WGPU, clipboard and accessibility
-# integrations are deliberately disabled to keep download size, build time and binary size down.
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+# egui/eframe with the lightweight OpenGL backend. WGPU and clipboard integrations
+# are deliberately disabled to keep download size, build time and binary size down.
+# `accesskit` is REQUIRED since round 6 (validation defect D5): without it the
+# widget, panel and settings window are invisible to screen readers — measured
+# UIA DescendantCount was 0. The cost is one small pure-Rust dependency tree.
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "accesskit"] }
+# Facade-only dependency: `log` is already in the tree through eframe/winit —
+# depending on it directly adds zero new crates but lets us bridge framework
+# diagnostics (window creation failures etc.) into the application log file.
+# Round-6 debugging proved this necessary: a silent immediate-viewport window
+# creation failure was invisible until the bridge existed.
+log = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 # Small, focused binding used only for the per-user Run registry key.

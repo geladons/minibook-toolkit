@@ -1,24 +1,32 @@
-//! Agent-mode lid-close orchestration.
+//! Agent-mode lid-close and idle-sleep orchestration.
 //!
 //! The execution-state half of agent mode lives in [`crate::execstate`] and
-//! is applied in-process. This module owns the persistent half: lid close is
-//! a hardware button that execution-state requests cannot intercept, so
-//! agent mode rewrites `LIDACTION` to "do nothing" in every power scheme the
+//! is applied in-process. This module owns the persistent halves: lid close
+//! is a hardware button that execution-state requests cannot intercept, and
+//! the ordinary idle sleep timer keeps running while a power request only
+//! delays it, so agent mode rewrites two settings in every power scheme the
 //! product can activate — plus a foreign active scheme, so the protection is
-//! real even when the machine is currently outside the PowerMode schemes.
+//! real even when the machine is currently outside the PowerMode schemes:
+//!
+//! * `LIDACTION` (lid close action) -> 0 = do nothing;
+//! * `STANDBYIDLE` (sleep-after idle timeout) -> 0 = never.
+//!
+//! The STANDBYIDLE half was added in round 6 after independent validation
+//! (defect D2) showed that the "never sleep" promise was contradicted by the
+//! untouched 1800/900 second idle timeouts still visible in Windows Settings.
 //!
 //! Crash safety is the central design constraint. The operations form a small
 //! state machine held in the user configuration:
 //!
 //! ```text
-//! enable:  capture originals -> merge into config backup -> write zeros -> reactivate
-//! disable: write backup values back -> reactivate -> clear backup on success
+//! enable:  capture originals -> merge into config backups -> write zeros -> reactivate
+//! disable: write backup values back -> reactivate -> clear backups on success
 //! ```
 //!
 //! Invariants that make every interruption recoverable:
 //!
 //! * Backup entries are merged before any write happens and are never
-//!   overwritten once present, so the backup always describes the state
+//!   overwritten once present, so the backups always describe the state
 //!   before agent mode first engaged — never our own zeros.
 //! * Zeros are written exactly to the schemes present in the backup, i.e. only
 //!   to schemes whose original values are known and restorable.
@@ -32,8 +40,8 @@
 
 use std::collections::BTreeMap;
 
-/// Target schemes for the lid rewrite: every configured PowerMode scheme plus
-/// the currently active scheme when it is a foreign one. Duplicates are
+/// Target schemes for the agent rewrite: every configured PowerMode scheme
+/// plus the currently active scheme when it is a foreign one. Duplicates are
 /// removed while preserving a deterministic order (configured schemes first,
 /// foreign active last) so worker behavior and logs are reproducible.
 pub fn target_schemes(configured: &[String], active_scheme: &str) -> Vec<String> {
@@ -69,53 +77,78 @@ pub fn merge_backup(
     inserted
 }
 
+/// Captured pre-agent values of both persistent settings for every readable
+/// target scheme. A scheme missing from one of the maps could not be read and
+/// is therefore never written for that setting.
+pub struct CaptureResult {
+    pub lid: BTreeMap<String, [u32; 2]>,
+    pub sleep: BTreeMap<String, [u32; 2]>,
+    pub errors: Vec<String>,
+}
+
 /// Worker entry point for the capture phase: resolve the target scheme list
 /// (configured PowerMode schemes plus a foreign active scheme) and read all
-/// of their LIDACTION values. Runs entirely off the UI thread.
+/// of their LIDACTION and STANDBYIDLE values. Runs entirely off the UI thread.
 #[cfg(windows)]
-pub fn capture_phase(configured: &[String]) -> (BTreeMap<String, [u32; 2]>, Vec<String>) {
+pub fn capture_phase(configured: &[String]) -> CaptureResult {
     use crate::backend::windows as win;
 
     let active = win::active_scheme_guid_string().unwrap_or_default();
     let targets = target_schemes(configured, &active);
-    capture_lid_values(&targets)
+    capture_agent_values(&targets)
 }
 
-/// Worker phase: read the current LIDACTION values of every target scheme.
-/// Schemes that fail to read are skipped — never written later — because a
-/// value that cannot be captured cannot be restored. Returns the captured
-/// map plus one human-readable error string per failed scheme.
+/// Worker phase: read the current LIDACTION and STANDBYIDLE values of every
+/// target scheme. Schemes that fail to read are skipped — never written
+/// later — because a value that cannot be captured cannot be restored.
 #[cfg(windows)]
-pub fn capture_lid_values(schemes: &[String]) -> (BTreeMap<String, [u32; 2]>, Vec<String>) {
+pub fn capture_agent_values(schemes: &[String]) -> CaptureResult {
     use crate::backend::windows as win;
 
-    let mut captured = BTreeMap::new();
-    let mut errors = Vec::new();
+    let mut result = CaptureResult {
+        lid: BTreeMap::new(),
+        sleep: BTreeMap::new(),
+        errors: Vec::new(),
+    };
     for scheme in schemes {
         match win::read_lid_action(scheme) {
             Ok((ac, dc)) => {
-                captured.insert(scheme.clone(), [ac, dc]);
+                result.lid.insert(scheme.clone(), [ac, dc]);
             }
             Err(err) => {
-                errors.push(format!("read LIDACTION of {scheme}: {err}"));
+                result.errors.push(format!("read LIDACTION of {scheme}: {err}"));
+            }
+        }
+        match win::read_standby_idle(scheme) {
+            Ok((ac, dc)) => {
+                result.sleep.insert(scheme.clone(), [ac, dc]);
+            }
+            Err(err) => {
+                result
+                    .errors
+                    .push(format!("read STANDBYIDLE of {scheme}: {err}"));
             }
         }
     }
-    (captured, errors)
+    result
 }
 
-/// Worker phase: write LIDACTION "do nothing" (0) to every given scheme and
-/// reactivate the active scheme so the new values apply immediately. Writing
-/// is restricted to backup-covered schemes by the caller; both AC and DC
-/// branches are written so behavior survives charger-state changes.
+/// Worker phase: write LIDACTION "do nothing" (0) and STANDBYIDLE "never" (0)
+/// to every given scheme and reactivate the active scheme so the new values
+/// apply immediately. Writing is restricted to backup-covered schemes by the
+/// caller; both AC and DC branches are written so behavior survives
+/// charger-state changes.
 #[cfg(windows)]
-pub fn apply_lid_nothing(schemes: &[String]) -> Result<(), String> {
+pub fn apply_agent_zeros(schemes: &[String]) -> Result<(), String> {
     use crate::backend::windows as win;
 
     let mut errors = Vec::new();
     for scheme in schemes {
         if let Err(err) = win::write_lid_action(scheme, 0, 0) {
             errors.push(format!("write LIDACTION=0 to {scheme}: {err}"));
+        }
+        if let Err(err) = win::write_standby_idle(scheme, 0, 0) {
+            errors.push(format!("write STANDBYIDLE=0 to {scheme}: {err}"));
         }
     }
     if let Err(err) = win::reactivate_active_scheme() {
@@ -131,16 +164,25 @@ pub fn apply_lid_nothing(schemes: &[String]) -> Result<(), String> {
 /// Worker phase: write the backed-up original values back. Schemes the user
 /// deleted in the meantime count as trivially restored — there is nothing
 /// left to restore into — and are reported separately so the caller can drop
-/// their backup entries as well.
+/// their backup entries as well. The union of both backup maps is covered so
+/// a partially captured original never strands a zero.
 #[cfg(windows)]
-pub fn restore_lid_values(
-    backup: &BTreeMap<String, [u32; 2]>,
+pub fn restore_agent_values(
+    lid_backup: &BTreeMap<String, [u32; 2]>,
+    sleep_backup: &BTreeMap<String, [u32; 2]>,
 ) -> (Result<(), String>, Vec<String>) {
     use crate::backend::windows as win;
 
+    let mut schemes: Vec<String> = lid_backup.keys().cloned().collect();
+    for scheme in sleep_backup.keys() {
+        if !schemes.contains(scheme) {
+            schemes.push(scheme.clone());
+        }
+    }
+
     let mut errors = Vec::new();
     let mut vanished = Vec::new();
-    for (scheme, values) in backup {
+    for scheme in &schemes {
         match win::scheme_exists(scheme) {
             Ok(false) => {
                 vanished.push(scheme.clone());
@@ -152,8 +194,15 @@ pub fn restore_lid_values(
             }
             Ok(true) => {}
         }
-        if let Err(err) = win::write_lid_action(scheme, values[0], values[1]) {
-            errors.push(format!("restore LIDACTION of {scheme}: {err}"));
+        if let Some(values) = lid_backup.get(scheme) {
+            if let Err(err) = win::write_lid_action(scheme, values[0], values[1]) {
+                errors.push(format!("restore LIDACTION of {scheme}: {err}"));
+            }
+        }
+        if let Some(values) = sleep_backup.get(scheme) {
+            if let Err(err) = win::write_standby_idle(scheme, values[0], values[1]) {
+                errors.push(format!("restore STANDBYIDLE of {scheme}: {err}"));
+            }
         }
     }
     if let Err(err) = win::reactivate_active_scheme() {
@@ -173,27 +222,32 @@ fn unsupported() -> String {
 }
 
 #[cfg(not(windows))]
-pub fn capture_phase(configured: &[String]) -> (BTreeMap<String, [u32; 2]>, Vec<String>) {
-    capture_lid_values(configured)
+pub fn capture_phase(configured: &[String]) -> CaptureResult {
+    capture_agent_values(configured)
 }
 
 #[cfg(not(windows))]
-pub fn capture_lid_values(schemes: &[String]) -> (BTreeMap<String, [u32; 2]>, Vec<String>) {
+pub fn capture_agent_values(schemes: &[String]) -> CaptureResult {
     let _ = schemes;
-    (BTreeMap::new(), vec![unsupported()])
+    CaptureResult {
+        lid: BTreeMap::new(),
+        sleep: BTreeMap::new(),
+        errors: vec![unsupported()],
+    }
 }
 
 #[cfg(not(windows))]
-pub fn apply_lid_nothing(schemes: &[String]) -> Result<(), String> {
+pub fn apply_agent_zeros(schemes: &[String]) -> Result<(), String> {
     let _ = schemes;
     Err(unsupported())
 }
 
 #[cfg(not(windows))]
-pub fn restore_lid_values(
-    backup: &BTreeMap<String, [u32; 2]>,
+pub fn restore_agent_values(
+    lid_backup: &BTreeMap<String, [u32; 2]>,
+    sleep_backup: &BTreeMap<String, [u32; 2]>,
 ) -> (Result<(), String>, Vec<String>) {
-    let _ = backup;
+    let _ = (lid_backup, sleep_backup);
     (Err(unsupported()), Vec::new())
 }
 

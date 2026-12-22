@@ -4,9 +4,6 @@ use crate::mode::Mode;
 use std::process::Command;
 
 const BALANCED_SCHEME: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
-const POWER_SAVER_SCHEME: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
-const HIGH_PERFORMANCE_SCHEME: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
-const ULTIMATE_PERFORMANCE_SCHEME: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
 
 const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
 const PERFBOOSTMODE: &str = "be337238-0d82-4146-a960-4f3749d470c7";
@@ -23,6 +20,25 @@ const SUB_SLEEP: &str = "238c9fa8-0aad-41ed-83f4-97be242c8f20";
 const STANDBY_IDLE_TIMEOUT: &str = "29f6c1db-86da-48c5-9fdb-f2b67b1f44da";
 const SUB_DISK: &str = "0012ee47-9041-4b5d-9b77-535fba8b1442";
 const DISK_IDLE_TIMEOUT: &str = "6738e2c4-e8a5-4a42-b16a-e040e769756e";
+
+/// PCI Express subgroup and its Link State Power Management setting.
+/// Index values documented in the powercfg hidden query: 0 = Off,
+/// 1 = Moderate power savings, 2 = Maximum power savings.
+const SUB_PCIEXPRESS: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
+const PCIE_ASPM: &str = "ee12f906-d277-404b-b6da-e5fa1a576df5";
+
+/// Display brightness power setting (`VIDEOBRIGHTNESS`/`VIDEONORMALLEVEL`
+/// alias family), percent units 0-100. power-mode never writes it unless the
+/// user explicitly configures a per-mode override: on modern Windows this is
+/// mostly legacy state the system synchronizes from manual brightness.
+pub const VIDEO_BRIGHTNESS: &str = "aded5e82-b909-4619-9949-f5d71dac0bcb";
+
+/// Current version of the Eco/Max scheme template content. Bump when the
+/// template changes so existing installations re-apply it once:
+/// v1 — round 1-5 content (Max left PCIe ASPM at Maximum power savings);
+/// v2 — round 6: Max disables ASPM on AC like Ultimate Performance does
+///      (validation defect D8), keeping maximum savings on DC.
+pub const SCHEME_CONTENT_VERSION: u32 = 2;
 
 pub const SUB_BUTTONS: &str = "4f971e89-eebd-4455-a8de-9e59040e7347";
 /// Lid close action. Index 0 = do nothing, 1 = sleep, 2 = hibernate,
@@ -86,92 +102,72 @@ impl WindowsPowerBackend {
             max: take_scheme(&mut found, Mode::Max)?,
         };
 
-        if !stored_scheme_matches(config.eco_scheme.as_deref(), &schemes.eco) {
+        // Template (re)application happens when the scheme identity is first
+        // recorded (fresh install/self-repair) or when the template version
+        // moved forward underneath an existing installation. Without the
+        // version mechanism a corrected template would never reach machines
+        // that already had the schemes (validation defect D8).
+        let template_stale = config.scheme_content_version.unwrap_or(0) < SCHEME_CONTENT_VERSION;
+        if !stored_scheme_matches(config.eco_scheme.as_deref(), &schemes.eco) || template_stale {
             configure_eco(&schemes.eco)?;
         }
-        if !stored_scheme_matches(config.max_scheme.as_deref(), &schemes.max) {
+        if !stored_scheme_matches(config.max_scheme.as_deref(), &schemes.max) || template_stale {
             configure_max(&schemes.max)?;
+        }
+        if template_stale {
+            crate::logging::log_line(&format!(
+                "scheme template updated to v{SCHEME_CONTENT_VERSION} (was v{})",
+                config.scheme_content_version.unwrap_or(0)
+            ));
         }
 
         config.eco_scheme = Some(schemes.eco.clone());
         config.normal_scheme = Some(schemes.normal.clone());
         config.max_scheme = Some(schemes.max.clone());
+        config.scheme_content_version = Some(SCHEME_CONTENT_VERSION);
 
         Ok(Self { schemes })
+    }
+
+    /// Exact mode matching: the active legacy scheme GUID must be one of the
+    /// three PowerMode schemes. Everything else — including stock Balanced,
+    /// which deliberately looks like Normal — is `None` (custom/foreign).
+    ///
+    /// Rounds 1-5 mapped well-known stock schemes onto the nearest mode as a
+    /// first-run convenience. Independent validation (defects D1/D6) proved
+    /// this dishonest: Balanced is not byte-identical to PowerMode Normal,
+    /// and after an external scheme change the tray kept claiming a mode the
+    /// machine was not in. The UI now shows foreign states as Custom.
+    fn exact_mode(&self) -> Option<Mode> {
+        let guid_lower = powrprof::get_active_scheme()
+            .map(|guid| guid.to_string())
+            .ok()?;
+        self.mode_for_guid(&guid_lower)
+    }
+
+    /// Exact GUID-to-mode lookup, also used by the app for watcher-reported
+    /// scheme GUIDs.
+    pub fn mode_for_guid(&self, guid_lower: &str) -> Option<Mode> {
+        if guid_lower == self.schemes.eco {
+            Some(Mode::Eco)
+        } else if guid_lower == self.schemes.normal {
+            Some(Mode::Normal)
+        } else if guid_lower == self.schemes.max {
+            Some(Mode::Max)
+        } else {
+            None
+        }
+    }
+
+    /// Scheme GUID of one mode, for display/effective-state logic.
+    pub fn scheme_guid(&self, mode: Mode) -> &str {
+        self.schemes.for_mode(mode)
     }
 }
 
 impl PowerBackend for WindowsPowerBackend {
-    fn get_mode(&self) -> Mode {
-        let (guid_lower, display_line) = match powrprof::get_active_scheme() {
-            Ok(guid) => {
-                let guid_lower = guid.to_string();
-                let known = guid_lower == self.schemes.eco
-                    || guid_lower == self.schemes.normal
-                    || guid_lower == self.schemes.max
-                    || matches!(
-                        guid_lower.as_str(),
-                        BALANCED_SCHEME
-                            | POWER_SAVER_SCHEME
-                            | HIGH_PERFORMANCE_SCHEME
-                            | ULTIMATE_PERFORMANCE_SCHEME
-                    );
-                if known {
-                    (guid_lower, String::new())
-                } else {
-                    // The direct API deliberately returns only the GUID. Preserve
-                    // the old friendly-name heuristic for unknown custom schemes,
-                    // but pay the subprocess cost only on that rare path.
-                    match active_scheme() {
-                        Ok((powercfg_guid, line)) => (powercfg_guid.to_ascii_lowercase(), line),
-                        Err(_) => (guid_lower, String::new()),
-                    }
-                }
-            }
-            Err(_) => {
-                // `PowerGetActiveScheme` exists since Windows Vista, so this is
-                // only a defensive fallback for a damaged or very unusual OS.
-                let Ok((guid, line)) = active_scheme() else {
-                    return Mode::Normal;
-                };
-                (guid.to_ascii_lowercase(), line)
-            }
-        };
-
-        if guid_lower == self.schemes.eco {
-            return Mode::Eco;
-        }
-        if guid_lower == self.schemes.normal {
-            return Mode::Normal;
-        }
-        if guid_lower == self.schemes.max {
-            return Mode::Max;
-        }
-
-        // A machine rarely starts life inside one of our schemes. Infer a useful
-        // visual mode for well-known stock schemes instead of leaving the menu
-        // unmarked. Every click still performs an explicit switch, so this is a
-        // presentation heuristic, not a false claim that the scheme is ours.
-        match guid_lower.as_str() {
-            BALANCED_SCHEME => return Mode::Normal,
-            POWER_SAVER_SCHEME => return Mode::Eco,
-            HIGH_PERFORMANCE_SCHEME | ULTIMATE_PERFORMANCE_SCHEME => return Mode::Max,
-            _ => {}
-        }
-
-        let text = display_line.to_lowercase();
-        if text.contains("power saver") || text.contains("energy saver") || text.contains("эконом")
-        {
-            Mode::Eco
-        } else if text.contains("ultimate")
-            || text.contains("high performance")
-            || text.contains("высокая производительность")
-            || text.contains("максимальная производительность")
-        {
-            Mode::Max
-        } else {
-            Mode::Normal
-        }
+    fn get_mode(&self) -> Option<Mode> {
+        self.exact_mode()
     }
 
     fn set_mode(&self, mode: Mode) -> Result<()> {
@@ -182,6 +178,7 @@ impl PowerBackend for WindowsPowerBackend {
         // API. Retain `powercfg /setactive` as a defensive fallback: on a normal
         // Windows 11 machine it never runs, but it preserves the round-1 behavior
         // if the FFI call itself is unavailable or rejected.
+        let scheme_started = std::time::Instant::now();
         let scheme_result = match powrprof::set_active_scheme(scheme_guid) {
             Ok(()) => Ok(()),
             Err(direct_err) => run_powercfg(&["/setactive", &wanted])
@@ -192,11 +189,17 @@ impl PowerBackend for WindowsPowerBackend {
                     )
                 }),
         };
+        let scheme_ms = scheme_started.elapsed().as_secs_f64() * 1000.0;
 
         // The modern Windows 11 slider is independent state. It complements the
         // legacy scheme rather than replacing it, and both AC/DC branches are
         // written for consistent behavior when the charger state changes.
+        let overlay_started = std::time::Instant::now();
         let overlay_result = powrprof::set_user_configured_power_mode(mode);
+        let overlay_ms = overlay_started.elapsed().as_secs_f64() * 1000.0;
+        crate::logging::log_line(&format!(
+            "set_mode({mode}) phase timing: scheme={scheme_ms:.1} ms overlay(ac+dc)={overlay_ms:.1} ms"
+        ));
 
         let mut errors = Vec::new();
         if let Err(err) = scheme_result {
@@ -257,15 +260,41 @@ fn duplicate_balanced() -> Result<String> {
     })
 }
 
-fn active_scheme() -> Result<(String, String)> {
-    let output = run_powercfg(&["/getactivescheme"])?;
-    let first_line = output.lines().next().unwrap_or_default().to_owned();
-    let guid = extract_guid(&first_line).ok_or_else(|| {
+/// Write both supply branches of the display-brightness power setting for one
+/// scheme. Only invoked when the user configures an explicit per-mode
+/// override; power-mode never manages brightness on its own (validation
+/// defect D7: the user must see and control any brightness policy).
+pub fn write_brightness(scheme: &str, percent: u32) -> Result<()> {
+    let clamped = percent.min(100);
+    set_ac_dc(scheme, SUB_VIDEO, VIDEO_BRIGHTNESS, clamped, clamped)
+}
+
+/// Read the display-brightness AC/DC indices of one scheme, for settings UI
+/// and diagnostics.
+pub fn read_brightness(scheme: &str) -> Result<(u32, u32)> {
+    let output = run_powercfg(&["/qh", scheme, SUB_VIDEO, VIDEO_BRIGHTNESS])?;
+    parse_power_setting_indices(&output).ok_or_else(|| {
         BackendError::from(format!(
-            "could not parse active power scheme GUID from powercfg output: {output:?}"
+            "could not parse brightness indices for scheme {scheme} from powercfg /qh output: {output:?}"
         ))
-    })?;
-    Ok((guid, first_line))
+    })
+}
+
+/// Write both supply branches of the standby (sleep-after) idle timeout for
+/// one scheme, in seconds. Used by agent mode's never-sleep half (validation
+/// defect D2): LIDACTION alone never covered ordinary idle sleep.
+pub fn write_standby_idle(scheme: &str, ac: u32, dc: u32) -> Result<()> {
+    set_ac_dc(scheme, SUB_SLEEP, STANDBY_IDLE_TIMEOUT, ac, dc)
+}
+
+/// Read the standby idle timeout AC/DC indices of one scheme.
+pub fn read_standby_idle(scheme: &str) -> Result<(u32, u32)> {
+    let output = run_powercfg(&["/qh", scheme, SUB_SLEEP, STANDBY_IDLE_TIMEOUT])?;
+    parse_power_setting_indices(&output).ok_or_else(|| {
+        BackendError::from(format!(
+            "could not parse STANDBYIDLE indices for scheme {scheme} from powercfg /qh output: {output:?}"
+        ))
+    })
 }
 
 fn configure_eco(scheme: &str) -> Result<()> {
@@ -294,6 +323,11 @@ fn configure_max(scheme: &str) -> Result<()> {
     set_both(scheme, SUB_PROCESSOR, PROCTHROTTLEMAX, 100, 100)?;
     set_both(scheme, SUB_WIFI, WIFI_POWER_MODE, 0, 0)?;
     set_both(scheme, SUB_PROCESSOR, SYSTEM_COOLING_POLICY, 1, 1)?;
+    // Round-6 template correction (validation defect D8): a mode labeled
+    // "full performance" must not leave PCIe link state power management at
+    // Maximum power savings on AC. Ultimate Performance uses Off/Maximum for
+    // AC/DC; Max now mirrors exactly that.
+    set_ac_dc(scheme, SUB_PCIEXPRESS, PCIE_ASPM, 0, 2)?;
     Ok(())
 }
 

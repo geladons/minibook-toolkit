@@ -1,9 +1,10 @@
+use crate::i18n::{strings, Lang};
 use crate::icon_render::render_mode_icon;
 use crate::mode::Mode;
 use crate::power_button::PowerButtonAction;
 use std::sync::{mpsc, Arc, Mutex};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// Fixed per-application tray identity. It is not a secret or machine-specific
 /// value. The Windows shell keys the user's notification-area promotion setting
@@ -16,7 +17,7 @@ pub(crate) const TRAY_ICON_GUID: u128 = 0x6a6e39f4a3a947f2b74a8d7680bb51d1;
 /// hook so a dev instance can coexist with an installed production instance
 /// without fighting over the same shell registration; the override is ignored
 /// entirely in release binaries.
-fn effective_tray_icon_guid() -> u128 {
+pub(crate) fn effective_tray_icon_guid() -> u128 {
     #[cfg(debug_assertions)]
     {
         if let Ok(text) = std::env::var("POWER_MODE_TRAY_GUID") {
@@ -32,12 +33,17 @@ fn effective_tray_icon_guid() -> u128 {
     TRAY_ICON_GUID
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrayCommand {
     SetMode(Mode),
     RefreshMode,
+    /// Left click on the tray icon toggles the flyout panel (round-6 primary
+    /// UX surface, replacing the click-to-refresh pattern).
+    TogglePanel,
+    ClosePanel,
     ToggleWidget,
     ShowWidget,
+    OpenSettings,
     ToggleAutostart,
     ToggleAgentMode,
     ToggleKeepScreenOn,
@@ -45,6 +51,12 @@ pub enum TrayCommand {
     SetPowerButtonAction(PowerButtonAction),
     ConfigureThrottleStop,
     OpenConfig,
+    /// Right button pressed on the tray icon: the native menu is about to
+    /// open. Triggers the focus-restoration watcher.
+    TrayRightClick,
+    /// Physical pixel rect of the tray icon as delivered with the click
+    /// event — fallback anchor for the panel.
+    TrayLeftClickRect { x: f64, y: f64, w: f64, h: f64 },
     About,
     Exit,
 }
@@ -97,73 +109,94 @@ struct TrayParts {
 
 impl PreparedTray {
     fn build(
-        mode: Mode,
+        mode: Option<Mode>,
         widget_visible: bool,
         autostart_enabled: bool,
         agent_mode: bool,
         keep_screen_on: bool,
         power_button_action: PowerButtonAction,
+        lang: Lang,
     ) -> Result<Self, String> {
+        let strings = strings(lang);
         let menu = Menu::new();
         let eco_item = CheckMenuItem::with_id(
             "mode.eco",
-            Mode::Eco.menu_hint(),
+            strings.mode_eco,
             true,
-            mode == Mode::Eco,
+            mode == Some(Mode::Eco),
             None,
         );
         let normal_item = CheckMenuItem::with_id(
             "mode.normal",
-            Mode::Normal.menu_hint(),
+            strings.mode_normal,
             true,
-            mode == Mode::Normal,
+            mode == Some(Mode::Normal),
             None,
         );
         let max_item = CheckMenuItem::with_id(
             "mode.max",
-            Mode::Max.menu_hint(),
+            strings.mode_max,
             true,
-            mode == Mode::Max,
+            mode == Some(Mode::Max),
             None,
         );
         let agent_item = CheckMenuItem::with_id(
             "power.agent_mode",
-            "Agent mode — never sleep, ignore lid close",
+            strings.menu_agent_mode,
             true,
             agent_mode,
             None,
         );
         let screen_item = CheckMenuItem::with_id(
             "power.keep_screen_on",
-            "Keep screen on",
+            strings.menu_keep_screen_on,
             true,
             keep_screen_on,
             None,
         );
         let display_off_item =
-            MenuItem::with_id("power.display_off", "Turn off display now", true, None);
-        let widget_item =
-            CheckMenuItem::with_id("widget.toggle", "Show widget", true, widget_visible, None);
+            MenuItem::with_id("power.display_off", strings.menu_display_off, true, None);
+        let widget_item = CheckMenuItem::with_id(
+            "widget.toggle",
+            strings.menu_show_widget,
+            true,
+            widget_visible,
+            None,
+        );
 
         let autostart_item = CheckMenuItem::with_id(
             "settings.autostart",
-            "Start with operating system",
+            strings.settings_autostart,
             true,
             autostart_enabled,
             None,
         );
+        let open_settings_item =
+            MenuItem::with_id("settings.open_window", strings.menu_open_settings, true, None);
         let open_config_item =
-            MenuItem::with_id("settings.open_config", "Open configuration…", true, None);
+            MenuItem::with_id("settings.open_config", strings.menu_open_config, true, None);
+        let pb_labels: [(&str, PowerButtonAction); 5] = [
+            (strings.pb_system_default, PowerButtonAction::SystemDefault),
+            (strings.pb_do_nothing, PowerButtonAction::DoNothing),
+            (strings.pb_display_off, PowerButtonAction::DisplayOff),
+            (strings.pb_sleep, PowerButtonAction::Sleep),
+            (strings.pb_shut_down, PowerButtonAction::ShutDown),
+        ];
         let power_button_items = PowerButtonAction::ALL.map(|action| {
+            let label = pb_labels
+                .iter()
+                .find(|(_, a)| *a == action)
+                .map(|(label, _)| *label)
+                .unwrap_or(action.menu_label());
             CheckMenuItem::with_id(
                 action.menu_id(),
-                action.menu_label(),
+                label,
                 cfg!(windows),
                 action == power_button_action,
                 None,
             )
         });
-        let power_button_menu = Submenu::new("Power button action", cfg!(windows));
+        let power_button_menu = Submenu::new(strings.menu_power_button, cfg!(windows));
         for item in &power_button_items {
             power_button_menu
                 .append(item)
@@ -171,11 +204,14 @@ impl PreparedTray {
         }
         let throttlestop_item = MenuItem::with_id(
             "settings.configure_throttlestop",
-            "Configure ThrottleStop for invisible start",
+            strings.settings_ts_configure,
             cfg!(windows),
             None,
         );
-        let settings_menu = Submenu::new("Settings", true);
+        let settings_menu = Submenu::new(strings.settings_title, true);
+        settings_menu
+            .append(&open_settings_item)
+            .map_err(|err| format!("build settings menu: {err}"))?;
         settings_menu
             .append(&autostart_item)
             .map_err(|err| format!("build settings menu: {err}"))?;
@@ -189,8 +225,8 @@ impl PreparedTray {
             .append(&open_config_item)
             .map_err(|err| format!("build settings menu: {err}"))?;
 
-        let about_item = MenuItem::with_id("app.about", "About power-mode", true, None);
-        let exit_item = MenuItem::with_id("app.exit", "Exit", true, None);
+        let about_item = MenuItem::with_id("app.about", strings.menu_about, true, None);
+        let exit_item = MenuItem::with_id("app.exit", strings.menu_exit, true, None);
 
         for item in [
             &eco_item as &dyn tray_icon::menu::IsMenuItem,
@@ -211,7 +247,9 @@ impl PreparedTray {
                 .map_err(|err| format!("build tray menu: {err}"))?;
         }
 
-        let rgba = render_mode_icon(mode, 32);
+        // The neutral state iconizes honesty: no mode invented, a question
+        // mark instead of a wrong colored glyph (validation defect D1).
+        let rgba = render_mode_icon_opt(mode, 32);
         let icon =
             Icon::from_rgba(rgba, 32, 32).map_err(|err| format!("build tray icon: {err}"))?;
 
@@ -235,11 +273,25 @@ impl PreparedTray {
     /// Register the tray icon in the shell notification area. The caller must
     /// ensure any previous registration with the same GUID is already gone:
     /// re-adding a duplicate GUID is not a defined operation.
-    fn register(self, mode: Mode) -> Result<TrayParts, String> {
+    fn register(self, mode: Option<Mode>, lang: Lang) -> Result<TrayParts, String> {
+        let strings = strings(lang);
+        let tooltip = match mode {
+            Some(mode) => format!("power-mode — {mode}"),
+            None => format!("power-mode — {}", strings.mode_custom),
+        };
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(self.menu))
-            .with_tooltip(format!("power-mode — {mode}"))
+            .with_tooltip(tooltip)
             .with_icon(self.icon)
+            // Round-6 interaction model: LEFT click owns the flyout panel, so
+            // the native menu must NOT open on left clicks. tray-icon defaults
+            // `menu_on_left_click` to true — with it, every left click entered
+            // the modal TrackPopupMenu nested loop and the panel never stood
+            // a chance (measured in round-6 validation: popup window #32768
+            // appeared instead of the panel, focus stranding on the invisible
+            // tray window). The right-click menu is unaffected and remains the
+            // power-user fallback.
+            .with_menu_on_left_click(false)
             // Fixed per-application identity, see TRAY_ICON_GUID.
             .with_guid(effective_tray_icon_guid())
             .build()
@@ -265,7 +317,8 @@ pub struct TrayController {
     // None only transiently inside `recreate` while the old registration is
     // being replaced.
     parts: Option<TrayParts>,
-    mode: Mode,
+    mode: Option<Mode>,
+    lang: Lang,
     widget_visible: bool,
     autostart_enabled: bool,
     agent_mode: bool,
@@ -275,7 +328,7 @@ pub struct TrayController {
 
 impl TrayController {
     /// Reflect `mode` in the tray: checked menu items, icon image and tooltip
-    /// text.
+    /// text. `None` is the honest custom/foreign-scheme state.
     ///
     /// On Windows this deliberately re-creates the tray icon instead of
     /// modifying it in place, for two independently verified reasons:
@@ -298,7 +351,7 @@ impl TrayController {
     /// fixed GUID preserves the shell's per-icon settings across the swap.
     /// Non-Windows platforms are unaffected by both defects and keep the
     /// lighter in-place update.
-    pub fn update_mode(&mut self, mode: Mode) -> Result<(), String> {
+    pub fn update_mode(&mut self, mode: Option<Mode>) -> Result<(), String> {
         if mode == self.mode {
             return Ok(());
         }
@@ -312,8 +365,25 @@ impl TrayController {
         }
     }
 
-    #[cfg(windows)]
-    fn recreate(&mut self, mode: Mode) -> Result<(), String> {
+    /// Rebuild the entire tray registration in a new UI language, preserving
+    /// every checked state. Same mechanism as a mode refresh: the shell has
+    /// no string-update path for menu items.
+    pub fn rebuild_language(&mut self, lang: Lang, mode: Option<Mode>) {
+        if lang == self.lang {
+            return;
+        }
+        self.lang = lang;
+        let _ = self.recreate(mode);
+    }
+
+    /// Delete+add cycle of the tray registration. On Windows this is required
+    /// even for mode refreshes (see `update_mode`); on every platform it is
+    /// the only correct way to rebuild menu item strings after a language
+    /// change, because the shell/tray protocol has no string-update path.
+    /// Uses only platform-neutral machinery, so it is compiled everywhere —
+    /// the round-6 linux check caught the stale `#[cfg(windows)]` gate when
+    /// `rebuild_language` started calling it unconditionally.
+    fn recreate(&mut self, mode: Option<Mode>) -> Result<(), String> {
         // Build everything fallible first; the current registration is still
         // fully intact at this point.
         let prepared = PreparedTray::build(
@@ -323,32 +393,38 @@ impl TrayController {
             self.agent_mode,
             self.keep_screen_on,
             self.power_button_action,
+            self.lang,
         )?;
         // Remove the old registration before re-adding the same GUID. Taking
         // the parts out drops the tray icon, which issues NIM_DELETE.
         drop(self.parts.take());
-        let parts = prepared.register(mode)?;
+        let parts = prepared.register(mode, self.lang)?;
         self.parts = Some(parts);
         self.mode = mode;
         Ok(())
     }
 
     #[cfg(not(windows))]
-    fn update_mode_in_place(&mut self, mode: Mode) -> Result<(), String> {
+    fn update_mode_in_place(&mut self, mode: Option<Mode>) -> Result<(), String> {
         let parts = self.parts.as_mut().expect("tray parts present");
-        parts.eco_item.set_checked(mode == Mode::Eco);
-        parts.normal_item.set_checked(mode == Mode::Normal);
-        parts.max_item.set_checked(mode == Mode::Max);
-        let rgba = render_mode_icon(mode, 32);
+        parts.eco_item.set_checked(mode == Some(Mode::Eco));
+        parts.normal_item.set_checked(mode == Some(Mode::Normal));
+        parts.max_item.set_checked(mode == Some(Mode::Max));
+        let rgba = render_mode_icon_opt(mode, 32);
         let icon =
             Icon::from_rgba(rgba, 32, 32).map_err(|err| format!("build tray icon: {err}"))?;
         parts
             .tray
             .set_icon(Some(icon))
             .map_err(|err| format!("update tray icon: {err}"))?;
+        let strings = strings(self.lang);
+        let tooltip = match mode {
+            Some(mode) => format!("power-mode — {mode}"),
+            None => format!("power-mode — {}", strings.mode_custom),
+        };
         parts
             .tray
-            .set_tooltip(Some(format!("power-mode — {mode}")))
+            .set_tooltip(Some(tooltip))
             .map_err(|err| format!("update tray tooltip: {err}"))?;
         self.mode = mode;
         Ok(())
@@ -398,12 +474,13 @@ impl TrayController {
 
 pub fn create_tray(
     egui_ctx: eframe::egui::Context,
-    initial_mode: Mode,
+    initial_mode: Option<Mode>,
     widget_visible: bool,
     autostart_enabled: bool,
     agent_mode: bool,
     keep_screen_on: bool,
     power_button_action: PowerButtonAction,
+    lang: Lang,
     command_sender: mpsc::Sender<TrayCommand>,
 ) -> Result<TrayController, String> {
     install_event_handlers(egui_ctx, command_sender);
@@ -415,12 +492,14 @@ pub fn create_tray(
         agent_mode,
         keep_screen_on,
         power_button_action,
+        lang,
     )?;
-    let parts = prepared.register(initial_mode)?;
+    let parts = prepared.register(initial_mode, lang)?;
 
     Ok(TrayController {
         parts: Some(parts),
         mode: initial_mode,
+        lang,
         widget_visible,
         autostart_enabled,
         agent_mode,
@@ -455,6 +534,7 @@ fn install_event_handlers(
                 "power.display_off" => Some(TrayCommand::DisplayOffNow),
                 "settings.autostart" => Some(TrayCommand::ToggleAutostart),
                 "settings.configure_throttlestop" => Some(TrayCommand::ConfigureThrottleStop),
+                "settings.open_window" => Some(TrayCommand::OpenSettings),
                 "settings.open_config" => Some(TrayCommand::OpenConfig),
                 "app.about" => Some(TrayCommand::About),
                 "app.exit" => Some(TrayCommand::Exit),
@@ -472,7 +552,48 @@ fn install_event_handlers(
     let tray_sender = Arc::clone(&shared_sender);
     TrayIconEvent::set_event_handler(Some(move |event| {
         let command = match event {
-            TrayIconEvent::Click { .. } => Some(TrayCommand::RefreshMode),
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state,
+                rect,
+                position,
+                ..
+            } => {
+                if let Ok(sender) = tray_sender.lock() {
+                    let _ = sender.send(TrayCommand::TrayLeftClickRect {
+                        x: rect.position.x,
+                        y: rect.position.y,
+                        w: rect.size.width as f64,
+                        h: rect.size.height as f64,
+                    });
+                    let _ = position;
+                }
+                // tray-icon raises `Click` for BOTH WM_LBUTTONDOWN and
+                // WM_LBUTTONUP — acting on both toggles the panel open and
+                // instantly closed within a single physical click. Measured
+                // in round-6 validation: the anchor was resolved and then the
+                // panel was gone before its first frame. Windows tray
+                // convention is to react on mouse-up, so exactly one toggle
+                // per physical click survives.
+                if button_state == MouseButtonState::Up {
+                    Some(TrayCommand::TogglePanel)
+                } else {
+                    None
+                }
+            }
+            TrayIconEvent::Click {
+                button: MouseButton::Right,
+                button_state,
+                ..
+            } => {
+                // Same down/up double-event shape as the left click: one
+                // focus watcher per physical click, not two.
+                if button_state == MouseButtonState::Up {
+                    Some(TrayCommand::TrayRightClick)
+                } else {
+                    None
+                }
+            }
             TrayIconEvent::DoubleClick {
                 button: MouseButton::Left,
                 ..
@@ -486,4 +607,14 @@ fn install_event_handlers(
             egui_ctx.request_repaint();
         }
     }));
+}
+
+/// Icon rendering with honesty for the neutral state: exact modes get their
+/// colored glyph, the unknown/custom state gets a neutral gear-dot icon so
+/// the tray never lies about what the machine runs (validation defect D1).
+fn render_mode_icon_opt(mode: Option<Mode>, size: u32) -> Vec<u8> {
+    match mode {
+        Some(mode) => render_mode_icon(mode, size),
+        None => crate::icon_render::render_custom_icon(size),
+    }
 }

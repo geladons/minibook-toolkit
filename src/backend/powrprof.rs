@@ -129,6 +129,7 @@ type PowerSetActiveSchemeFn = unsafe extern "system" fn(*mut c_void, *const Guid
 type PowerGetActiveSchemeFn = unsafe extern "system" fn(*mut c_void, *mut *mut Guid) -> u32;
 type PowerSetUserConfiguredPowerModeFn = unsafe extern "system" fn(*const Guid) -> u32;
 type PowerGetUserConfiguredPowerModeFn = unsafe extern "system" fn(*mut Guid) -> u32;
+type PowerGetEffectiveOverlaySchemeFn = unsafe extern "system" fn(*mut Guid) -> u32;
 
 #[derive(Clone, Copy)]
 struct PowrprofApi {
@@ -138,6 +139,12 @@ struct PowrprofApi {
     power_set_user_configured_dc_power_mode: PowerSetUserConfiguredPowerModeFn,
     power_get_user_configured_ac_power_mode: PowerGetUserConfiguredPowerModeFn,
     power_get_user_configured_dc_power_mode: PowerGetUserConfiguredPowerModeFn,
+    /// `PowerGetEffectiveOverlayScheme` (powrprof, Windows 10 1903+): the
+    /// overlay the power manager actually applies, which differs from the
+    /// configured one when energy saver forces efficiency. This is the
+    /// readback the independent validator used; round 6 displays it as the
+    /// honest effective state (defect D9).
+    power_get_effective_overlay_scheme: PowerGetEffectiveOverlaySchemeFn,
 }
 
 // The table contains only immutable function pointers into a DLL that is never
@@ -203,6 +210,10 @@ fn load_api() -> Result<PowrprofApi, String> {
                 "PowerGetUserConfiguredDCPowerMode",
                 PowerGetUserConfiguredPowerModeFn
             ),
+            power_get_effective_overlay_scheme: resolve!(
+                "PowerGetEffectiveOverlayScheme",
+                PowerGetEffectiveOverlaySchemeFn
+            ),
         })
     }
 }
@@ -266,6 +277,21 @@ pub fn set_user_configured_power_mode(mode: Mode) -> Result<(), String> {
         parts.push(error_result("PowerSetUserConfiguredDCPowerMode", dc_code));
     }
     Err(parts.join("; "))
+}
+
+/// Read the effective modern power-mode overlay — what the power manager
+/// actually applies right now. Differs from the configured overlay when
+/// energy saver forces the efficiency overlay regardless of configuration.
+/// Read-only diagnostic; never on the write path.
+pub fn get_effective_overlay() -> Result<Guid, String> {
+    let api = api()?;
+    let mut guid = Guid::BALANCED;
+    let code = unsafe { (api.power_get_effective_overlay_scheme)(&mut guid) };
+    if code == ERROR_SUCCESS {
+        Ok(guid)
+    } else {
+        Err(error_result("PowerGetEffectiveOverlayScheme", code))
+    }
 }
 
 /// Read the configured modern power-mode overlays for AC and DC. This function

@@ -18,6 +18,9 @@ fn main() -> eframe::Result<()> {
         ));
     }
 
+    power_mode::logging::install_log_bridge();
+    #[cfg(windows)]
+    power_mode::wintray::start_foreground_tracking();
     power_mode::logging::log_line("power-mode starting");
 
     let mut store = ConfigStore::load();

@@ -26,6 +26,24 @@ pub enum EnergySaverPreference {
     None,
 }
 
+/// UI language selection. `Auto` follows the operating-system display
+/// language (Russian maps to RU, everything else to EN); the explicit values
+/// are a user override. Parsed on every platform so config files are
+/// portable; only Windows has a system-locale detection implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    Auto,
+    Ru,
+    En,
+}
+
+impl Default for Language {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
 /// Energy-saver preferences of one power mode. The field is optional in TOML
 /// so a present-but-empty `[modes.eco]` table cannot accidentally erase the
 /// documented per-mode default; resolution happens in
@@ -35,6 +53,15 @@ pub enum EnergySaverPreference {
 pub struct ModeEnergySaver {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub es_preference: Option<EnergySaverPreference>,
+    /// Optional per-mode display-brightness override written into the mode's
+    /// power scheme (both AC and DC branches), percent 0-100. `None` means
+    /// power-mode does not manage scheme brightness at all: the value Windows
+    /// itself keeps in the scheme is left alone. This is deliberately opt-in —
+    /// on modern Windows the brightness power setting is mostly legacy state
+    /// synchronized from the user's manual brightness, so overriding it is a
+    /// power-user feature, not a default behavior.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<u32>,
 }
 
 /// The three per-mode energy-saver preference slots. `Default` populates the
@@ -54,13 +81,36 @@ impl Default for ModePreferences {
         Self {
             eco: ModeEnergySaver {
                 es_preference: Some(EnergySaverPreference::On),
+                brightness: None,
             },
             normal: ModeEnergySaver {
                 es_preference: Some(EnergySaverPreference::None),
+                brightness: None,
             },
             max: ModeEnergySaver {
                 es_preference: Some(EnergySaverPreference::Off),
+                brightness: None,
             },
+        }
+    }
+}
+
+impl ModePreferences {
+    /// Mutable access to one mode's preference slot, for settings edits.
+    pub fn slot_mut(&mut self, mode: Mode) -> &mut ModeEnergySaver {
+        match mode {
+            Mode::Eco => &mut self.eco,
+            Mode::Normal => &mut self.normal,
+            Mode::Max => &mut self.max,
+        }
+    }
+
+    /// Read access to one mode's preference slot.
+    pub fn slot(&self, mode: Mode) -> &ModeEnergySaver {
+        match mode {
+            Mode::Eco => &self.eco,
+            Mode::Normal => &self.normal,
+            Mode::Max => &self.max,
         }
     }
 }
@@ -116,6 +166,13 @@ pub struct Config {
     pub modes: ModePreferences,
     pub windows: WindowsConfig,
     pub hooks: Hooks,
+    /// UI language: auto / ru / en. Auto resolves against the OS display
+    /// language at runtime.
+    pub language: Language,
+    /// Widget/panel background opacity in the range 0.3-1.0. Values outside
+    /// the range are clamped at use sites rather than rejected so a hand-edited
+    /// config never breaks startup.
+    pub widget_opacity: f32,
 }
 
 impl Default for Config {
@@ -133,6 +190,8 @@ impl Default for Config {
             modes: ModePreferences::default(),
             windows: WindowsConfig::default(),
             hooks: Hooks::default(),
+            language: Language::Auto,
+            widget_opacity: 0.93,
         }
     }
 }
@@ -165,6 +224,22 @@ pub struct WindowsConfig {
     /// completed successfully.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub power_button_backup: std::collections::BTreeMap<String, [u32; 2]>,
+    /// Original STANDBYIDLE (sleep-after idle timeout) AC/DC values captured
+    /// per scheme before agent mode rewrote them to zero (never sleep). Same
+    /// backup/restore and startup-convergence invariants as
+    /// `agent_lid_backup`: merged before writes, never overwritten, cleared
+    /// only after a completed restore. Validation defect D2: without this,
+    /// agent mode's "never sleep" promise was contradicted by the 1800/900 s
+    /// idle sleep timeouts still visible in the schemes.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agent_sleep_backup: std::collections::BTreeMap<String, [u32; 2]>,
+    /// Version marker of the power-scheme template content written by backend
+    /// initialization. When the product improves the Eco/Max templates (for
+    /// example the round-6 PCIe ASPM correction in Max), this version is
+    /// bumped and existing installations re-apply the template once. Absent
+    /// (or lower) means the scheme content predates the current template.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme_content_version: Option<u32>,
     /// Optional explicit path to ThrottleStop.exe. When absent the companion
     /// scans the per-user winget package directory. This is only a detection
     /// override; power-mode never downloads or bundles ThrottleStop.

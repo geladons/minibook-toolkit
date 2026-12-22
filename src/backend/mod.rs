@@ -4,7 +4,7 @@ use core::fmt;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(windows)]
-mod powrprof;
+pub(crate) mod powrprof;
 #[cfg(windows)]
 pub mod windows;
 
@@ -39,7 +39,11 @@ impl From<&str> for BackendError {
 /// threads. Keeping power calls off the UI thread prevents even a fast system
 /// power-service round trip from becoming a visible interface freeze.
 pub trait PowerBackend: Send + Sync {
-    fn get_mode(&self) -> Mode;
+    /// Exact mode matching: `Some(mode)` only when the system is verifiably in
+    /// the mode's own backend state. Foreign/custom states return `None` so
+    /// the UI can say Custom instead of inventing a mode (round-6 honesty
+    /// model, validation defect D1).
+    fn get_mode(&self) -> Option<Mode>;
     fn set_mode(&self, mode: Mode) -> Result<()>;
 }
 

@@ -1,8 +1,11 @@
 use crate::backend::PowerBackend;
 use crate::config::ConfigStore;
 use crate::mode::Mode;
+use crate::panel::PanelState;
 use crate::power_button::PowerButtonAction;
+use crate::settings::{SettingsAction, SettingsState};
 use crate::tray::{create_tray, TrayCommand, TrayController};
+use crate::watcher::WatchEvent;
 use crate::widget::{show_widget, WidgetAction, WidgetState, ABOUT_SIZE, WIDGET_SIZE};
 use eframe::egui;
 use std::collections::BTreeMap;
@@ -15,22 +18,24 @@ enum BackendEvent {
         mode: Mode,
         result: Result<(), String>,
         elapsed: Duration,
-        /// Energy-saver preference application for this switch. Ran on the
-        /// same worker thread immediately after a successful backend switch;
-        /// None when the switch itself failed (a mode that never engaged must
-        /// not touch energy saver) or when the preference is `none`.
+        /// Energy-saver preference application for this switch. In round 6 the
+        /// publication runs FIRST in the worker, before the scheme/overlay
+        /// writes, so the asynchronous UMPO processing overlaps the slower
+        /// power-service round trips instead of trailing them (validation
+        /// defect D10 — measured desync was up to ~350 ms after the scheme).
         energy_saver: Option<crate::energysaver::ApplyReport>,
     },
     RefreshFinished {
-        mode: Mode,
+        mode: Option<Mode>,
+        scheme_guid: Option<String>,
         revision: u64,
     },
-    /// First phase of the agent-mode enable chain: original LIDACTION values
-    /// read from every target scheme. Must reach the config backup before any
-    /// zero is written, so the apply phase is spawned only here.
-    LidCaptureFinished {
-        captured: BTreeMap<String, [u32; 2]>,
-        errors: Vec<String>,
+    /// First phase of the agent-mode enable chain: original LIDACTION and
+    /// STANDBYIDLE values read from every target scheme. Must reach the config
+    /// backup before any zero is written, so the apply phase is spawned only
+    /// here.
+    AgentCaptureFinished {
+        captured: crate::agent::CaptureResult,
     },
     /// Second phase of the enable chain: zeros written, active scheme
     /// reactivated. This completes the logical enable operation.
@@ -72,31 +77,76 @@ enum BackendEvent {
 }
 
 pub struct PowerModeApp {
-    store: ConfigStore,
+    pub(crate) store: ConfigStore,
     backend: Option<Arc<dyn PowerBackend>>,
     backend_error: Option<String>,
     tray: Option<TrayController>,
     rx: mpsc::Receiver<TrayCommand>,
     backend_tx: mpsc::Sender<BackendEvent>,
     backend_rx: mpsc::Receiver<BackendEvent>,
+    watcher_rx: mpsc::Receiver<WatchEvent>,
     egui_ctx: egui::Context,
     switch_in_progress: bool,
     queued_mode: Option<Mode>,
     refresh_in_progress: bool,
     mode_revision: u64,
-    current_mode: Mode,
-    /// One LIDACTION worker chain at a time. Rapid toggles need no queue of
-    /// their own: `config.agent_mode` always holds the latest user intent and
-    /// the completion handler simply compares it with the finished operation.
+
+    // -- round-6 honesty model ------------------------------------------------
+    /// Exact product mode derived from the actual active scheme; `None` means
+    /// the machine runs a foreign/custom scheme and the UI must say so rather
+    /// than inventing a mode (validation defect D1).
+    pub(crate) effective_mode: Option<Mode>,
+    /// In-flight user intent while a switch worker runs; drives the
+    /// "Switching…" affordance in the panel.
+    pub(crate) switching_to: Option<Mode>,
+    /// Kernel-effective energy-saver state from the watcher (D9).
+    pub(crate) es_effective: Option<bool>,
+    /// Effective overlay GUID string from the watcher (D9).
+    pub(crate) effective_overlay: Option<String>,
+    /// Last active-scheme GUID seen, for exact-match derivation.
+    active_scheme_guid: Option<String>,
+
+    // -- worker concurrency guards ---------------------------------------------
     lid_op_in_progress: bool,
-    /// One PBUTTONACTION worker chain at a time. As with lid operations, the
-    /// latest user intent lives in config and completion handlers converge to it.
     power_button_op_in_progress: bool,
-    /// ThrottleStop companion configuration is idempotent but potentially
-    /// waits on UAC and process restart, so concurrent invocations are refused.
-    throttlestop_op_in_progress: bool,
-    widget: WidgetState,
+    pub(crate) throttlestop_op_in_progress: bool,
+    pub(crate) throttlestop_status: Option<String>,
+
+    // -- windows ----------------------------------------------------------------
+    pub(crate) widget: WidgetState,
+    pub(crate) panel: Option<PanelState>,
+    pub(crate) panel_anchor: Option<egui::Pos2>,
+    pub(crate) settings: Option<SettingsState>,
+
+    // -- widget live data (sampled at 1 Hz strictly while visible) -----------------
+    pub(crate) widget_live: crate::widget::WidgetLive,
+    widget_cpu: crate::sysmon::CpuSampler,
+    widget_last_sample: Instant,
+
+    // -- cross-viewport deferred actions -----------------------------------------
+    /// Immediate viewports render nested inside the root pass; opening or
+    /// closing other windows mid-render would re-enter the viewport
+    /// machinery, so cross-window actions are flags consumed afterwards.
+    pub(crate) panel_close_requested: bool,
+    pub(crate) settings_close_requested: bool,
+    pub(crate) open_settings_clicked: bool,
+    pub(crate) toggle_widget_clicked: bool,
+    pub(crate) settings_actions: Vec<SettingsAction>,
+
+    // -- misc ----------------------------------------------------------------------
+    pub(crate) lang: crate::i18n::Lang,
+    pub(crate) last_tray_click_rect: Option<(f64, f64, f64, f64)>,
+    config_file_stamp: Option<(u64, u64)>,
+    pending_config_reload: Option<Instant>,
     status_message: Option<String>,
+    /// Expiry bookkeeping for transient status messages: a consumer product
+    /// must not show "Switching to Eco…" or "Eco active" forever. The
+    /// snapshot/freshness pair detects content changes without touching the
+    /// ~30 mutation sites; startup errors (backend unavailable, config
+    /// warnings) begin sticky and expire only once replaced.
+    status_snapshot: Option<String>,
+    status_fresh_at: Option<Instant>,
+    status_sticky: bool,
     exit_requested: bool,
 }
 
@@ -106,26 +156,34 @@ impl PowerModeApp {
         store: ConfigStore,
         backend_result: Result<Arc<dyn PowerBackend>, String>,
     ) -> Result<Self, String> {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        cc.egui_ctx.set_visuals(dark_visuals());
+        crate::fonts::install(&cc.egui_ctx);
         let (backend, backend_error) = match backend_result {
             Ok(backend) => (Some(backend), None),
             Err(err) => (None, Some(err)),
         };
-        let current_mode = backend
-            .as_ref()
-            .map(|backend| backend.get_mode())
-            .unwrap_or(Mode::Normal);
+        let initial_mode = backend.as_ref().and_then(|backend| backend.get_mode());
+
+        let lang = crate::i18n::resolve(store.config.language);
 
         let (tx, rx) = mpsc::channel();
         let (backend_tx, backend_rx) = mpsc::channel();
+        let (watcher_tx, watcher_rx) = mpsc::channel();
+        crate::watcher::spawn(
+            watcher_tx,
+            cc.egui_ctx.clone(),
+            Some(store.path().to_path_buf()),
+        );
+
         let tray = create_tray(
             cc.egui_ctx.clone(),
-            current_mode,
+            initial_mode,
             store.config.show_widget,
             store.config.autostart,
             store.config.agent_mode,
             store.config.keep_screen_on,
             store.config.power_button_action,
+            lang,
             tx,
         )?;
         // winit/Windows can physically show a newly created window even when the
@@ -143,7 +201,7 @@ impl PowerModeApp {
         // startup. The size is additionally re-asserted on every logic pass
         // while the widget is visible — the window is fixed-size by design,
         // so reassertion can never fight the user — while the position is
-        // asserted only once here because the user can drag the widget
+        // asserted once per show because the user can drag the widget
         // afterwards and the drag persistence owns it from then on.
         cc.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
@@ -165,6 +223,8 @@ impl PowerModeApp {
             status_message = Some(warning.to_owned());
         }
 
+        let config_file_stamp = config_stamp(store.path());
+
         let mut app = Self {
             widget: WidgetState::new(store.config.show_widget),
             store,
@@ -174,15 +234,39 @@ impl PowerModeApp {
             rx,
             backend_tx,
             backend_rx,
+            watcher_rx,
             egui_ctx: cc.egui_ctx.clone(),
             switch_in_progress: false,
             queued_mode: None,
             refresh_in_progress: false,
             mode_revision: 0,
-            current_mode,
+            effective_mode: initial_mode,
+            switching_to: None,
+            es_effective: None,
+            effective_overlay: None,
+            active_scheme_guid: None,
             lid_op_in_progress: false,
             power_button_op_in_progress: false,
             throttlestop_op_in_progress: false,
+            throttlestop_status: None,
+            panel: None,
+            panel_anchor: None,
+            settings: None,
+            widget_live: crate::widget::WidgetLive::default(),
+            widget_cpu: crate::sysmon::CpuSampler::default(),
+            widget_last_sample: Instant::now() - Duration::from_secs(2),
+            panel_close_requested: false,
+            settings_close_requested: false,
+            open_settings_clicked: false,
+            toggle_widget_clicked: false,
+            settings_actions: Vec::new(),
+            lang,
+            last_tray_click_rect: None,
+            config_file_stamp,
+            pending_config_reload: None,
+            status_sticky: status_message.is_some(),
+            status_snapshot: status_message.clone(),
+            status_fresh_at: status_message.as_ref().map(|_| Instant::now()),
             status_message,
             exit_requested: false,
         };
@@ -193,10 +277,10 @@ impl PowerModeApp {
     /// Startup re-assertion of the two independent power toggles. The
     /// execution-state half is dynamic and dies with the process, so it is
     /// re-applied on this (long-lived UI) thread at every start. The
-    /// persistent LIDACTION half converges through the same worker machinery
-    /// the toggles use: enabled agent mode rewrites and re-captures
-    /// idempotently, while a leftover backup with agent mode off means an
-    /// interrupted restore that is completed now.
+    /// persistent LIDACTION/STANDBYIDLE half converges through the same
+    /// worker machinery the toggles use: enabled agent mode rewrites and
+    /// re-captures idempotently, while a leftover backup with agent mode off
+    /// means an interrupted restore that is completed now.
     fn reassert_power_toggles_at_startup(&mut self) {
         if self.store.config.agent_mode || self.store.config.keep_screen_on {
             if let Err(err) = crate::execstate::apply(
@@ -214,8 +298,15 @@ impl PowerModeApp {
         match command {
             TrayCommand::SetMode(mode) => self.apply_mode(mode),
             TrayCommand::RefreshMode => self.refresh_mode(),
+            TrayCommand::TogglePanel => self.toggle_panel(ctx),
+            TrayCommand::ClosePanel => self.close_panel(ctx),
             TrayCommand::ToggleWidget => self.set_widget_visible(ctx, !self.widget.visible),
             TrayCommand::ShowWidget => self.set_widget_visible(ctx, true),
+            TrayCommand::OpenSettings => {
+                if self.settings.is_none() {
+                    self.open_settings();
+                }
+            }
             TrayCommand::ToggleAutostart => self.toggle_autostart(),
             TrayCommand::ToggleAgentMode => self.set_agent_mode(!self.store.config.agent_mode),
             TrayCommand::ToggleKeepScreenOn => {
@@ -225,6 +316,13 @@ impl PowerModeApp {
             TrayCommand::SetPowerButtonAction(action) => self.set_power_button_action(action),
             TrayCommand::ConfigureThrottleStop => self.configure_throttlestop(),
             TrayCommand::OpenConfig => self.open_config(),
+            TrayCommand::TrayRightClick => {
+                #[cfg(windows)]
+                crate::wintray::watch_menu_and_restore_focus();
+            }
+            TrayCommand::TrayLeftClickRect { x, y, w, h } => {
+                self.last_tray_click_rect = Some((x, y, w, h));
+            }
             TrayCommand::About => {
                 self.widget.about_open = true;
                 self.set_widget_visible(ctx, true);
@@ -234,7 +332,7 @@ impl PowerModeApp {
         }
     }
 
-    fn apply_mode(&mut self, mode: Mode) {
+    pub(crate) fn apply_mode(&mut self, mode: Mode) {
         if self.backend.is_none() {
             let err = self
                 .backend_error
@@ -248,7 +346,13 @@ impl PowerModeApp {
             // Coalesce bursts of clicks instead of racing concurrent writes to
             // the power service. The latest request is the user's final intent.
             self.queued_mode = Some(mode);
-            self.status_message = Some(format!("{mode} mode queued"));
+            self.switching_to = Some(mode);
+            let strings = crate::i18n::strings(self.lang);
+            self.status_message = Some(format!(
+                "{} {}…",
+                strings.status_switching,
+                mode.label()
+            ));
             return;
         }
         self.start_mode_switch(mode);
@@ -260,7 +364,9 @@ impl PowerModeApp {
         };
         self.mode_revision = self.mode_revision.wrapping_add(1);
         self.switch_in_progress = true;
-        self.status_message = Some(format!("Switching to {mode}…"));
+        self.switching_to = Some(mode);
+        let strings = crate::i18n::strings(self.lang);
+        self.status_message = Some(format!("{} {mode}…", strings.status_switching));
 
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
@@ -271,14 +377,35 @@ impl PowerModeApp {
         let thread_name = format!("power-mode-switch-{mode}");
         let spawn_result = thread::Builder::new().name(thread_name).spawn(move || {
             let started = Instant::now();
+            // D10 batch ordering: the energy-saver WNF publication is
+            // effectively instant (~0.05 ms locally) but the system applies
+            // it asynchronously over the following tens of milliseconds. By
+            // publishing BEFORE the scheme/overlay writes, that asynchronous
+            // processing overlaps the slow power-service round trips instead
+            // of trailing them — measured desync shrinks by the overlay write
+            // duration. If the mode never engages, the inverse preference is
+            // published as a best-effort undo so a failed switch leaves no
+            // energy-saver side effect behind.
+            use crate::config::EnergySaverPreference;
+            let early_report = match es_preference {
+                EnergySaverPreference::None => None,
+                pref => Some(crate::energysaver::apply_preference(pref)),
+            };
             let result = backend.set_mode(mode).map_err(|err| err.to_string());
             let elapsed = started.elapsed();
-            // The mode must actually have engaged before its energy-saver
-            // preference is meaningful. A failed switch touches nothing.
-            let energy_saver = if result.is_ok() {
-                Some(crate::energysaver::apply_preference(es_preference))
-            } else {
-                None
+            let energy_saver = match (result.is_ok(), early_report, es_preference) {
+                (true, report, _) => report,
+                (false, Some(report), EnergySaverPreference::On) if report.outcome == crate::energysaver::ApplyOutcome::Written => {
+                    // Best-effort undo: the mode never engaged, so its
+                    // energy-saver side effect must not survive either.
+                    let _ = crate::energysaver::apply_preference(EnergySaverPreference::Off);
+                    Some(report)
+                }
+                (false, Some(report), EnergySaverPreference::Off) if report.outcome == crate::energysaver::ApplyOutcome::Written => {
+                    let _ = crate::energysaver::apply_preference(EnergySaverPreference::On);
+                    Some(report)
+                }
+                (false, report, _) => report,
             };
             let _ = tx.send(BackendEvent::SwitchFinished {
                 mode,
@@ -290,6 +417,7 @@ impl PowerModeApp {
         });
         if let Err(err) = spawn_result {
             self.switch_in_progress = false;
+            self.switching_to = None;
             self.status_message = Some(format!("Could not start switch worker: {err}"));
             crate::logging::log_line(&format!("switch worker spawn failed: {err}"));
         }
@@ -310,13 +438,77 @@ impl PowerModeApp {
             .name("power-mode-refresh".to_owned())
             .spawn(move || {
                 let mode = backend.get_mode();
-                let _ = tx.send(BackendEvent::RefreshFinished { mode, revision });
+                #[cfg(windows)]
+                let scheme_guid = crate::backend::windows::active_scheme_guid_string().ok();
+                #[cfg(not(windows))]
+                let scheme_guid = None;
+                let _ = tx.send(BackendEvent::RefreshFinished {
+                    mode,
+                    scheme_guid,
+                    revision,
+                });
                 egui_ctx.request_repaint();
             });
         if let Err(err) = spawn_result {
             self.refresh_in_progress = false;
             crate::logging::log_line(&format!("refresh worker spawn failed: {err}"));
         }
+    }
+
+    fn process_watcher_event(&mut self, event: WatchEvent) {
+        match event {
+            WatchEvent::ActiveScheme(guid) => {
+                let previous = self.active_scheme_guid.clone();
+                self.active_scheme_guid = Some(guid.clone());
+                if previous.as_deref() == Some(guid.as_str()) {
+                    return;
+                }
+                // Derive the honest exact mode. During our own switch the
+                // watcher simply confirms the target a little early or late;
+                // both directions converge to the same state.
+                let mode = self.exact_mode_for_scheme(&guid);
+                if mode != self.effective_mode {
+                    crate::logging::log_line(&format!(
+                        "active scheme changed externally or by switch confirmation: {guid} -> mode {}",
+                        mode.map(|m| m.label()).unwrap_or("Custom")
+                    ));
+                }
+                self.effective_mode = mode;
+                self.update_tray_mode();
+            }
+            WatchEvent::EnergySaver(state) => {
+                self.es_effective = state;
+            }
+            WatchEvent::EffectiveOverlay(overlay) => {
+                self.effective_overlay = overlay;
+            }
+            WatchEvent::ConfigEdit => {
+                // The watcher observed a config-file stamp change while the
+                // app might be fully hidden (no other frames would happen).
+                // `maybe_reload_config` — now running on every logic pass —
+                // performs the actual self-write/foreign-edit distinction;
+                // nothing else is needed here.
+            }
+        }
+    }
+
+    /// Exact-mode derivation against the configured scheme GUIDs. Kept as a
+    /// method so watcher and refresh paths share one implementation.
+    fn exact_mode_for_scheme(&self, guid: &str) -> Option<Mode> {
+        let windows = &self.store.config.windows;
+        let lower = guid.to_ascii_lowercase();
+        for (mode, configured) in [
+            (Mode::Eco, &windows.eco_scheme),
+            (Mode::Normal, &windows.normal_scheme),
+            (Mode::Max, &windows.max_scheme),
+        ] {
+            if let Some(configured) = configured {
+                if configured.eq_ignore_ascii_case(&lower) {
+                    return Some(mode);
+                }
+            }
+        }
+        None
     }
 
     fn process_backend_event(&mut self, event: BackendEvent) {
@@ -328,9 +520,12 @@ impl PowerModeApp {
                 energy_saver,
             } => {
                 self.switch_in_progress = false;
+                if self.switching_to == Some(mode) && self.queued_mode.is_none() {
+                    self.switching_to = None;
+                }
                 match result {
                     Ok(()) => {
-                        self.current_mode = mode;
+                        self.effective_mode = Some(mode);
                         if let Some(report) = &energy_saver {
                             // `Unsupported` is the documented Linux inert path
                             // and needs no per-switch noise; every other
@@ -346,14 +541,15 @@ impl PowerModeApp {
                         }
                         let hook_result =
                             crate::hooks::run_for_mode(&self.store.config.hooks, mode);
-                        let mut message = format!("{} mode active", self.current_mode);
+                        let strings = crate::i18n::strings(self.lang);
+                        let mut message = format!("{} {}", mode.label(), strings.status_mode_active);
                         if let Err(err) = hook_result {
                             message.push_str(&format!("; hook failed: {err}"));
                             crate::logging::log_line(&format!("hook failure: {err}"));
                         }
                         crate::logging::log_line(&format!(
-                            "switched to {} mode; backend set_mode elapsed {:.1} ms",
-                            self.current_mode,
+                            "switched to {} mode; backend set_mode+es elapsed {:.1} ms",
+                            mode,
                             elapsed.as_secs_f64() * 1000.0
                         ));
                         self.status_message = Some(message);
@@ -371,7 +567,11 @@ impl PowerModeApp {
                     self.start_mode_switch(next);
                 }
             }
-            BackendEvent::RefreshFinished { mode, revision } => {
+            BackendEvent::RefreshFinished {
+                mode,
+                scheme_guid,
+                revision,
+            } => {
                 self.refresh_in_progress = false;
                 // A refresh can overlap the beginning of a user-initiated
                 // switch. Dropping stale generations prevents an old external
@@ -379,27 +579,35 @@ impl PowerModeApp {
                 if revision != self.mode_revision {
                     return;
                 }
-                if mode != self.current_mode {
-                    self.current_mode = mode;
+                if let Some(guid) = scheme_guid {
+                    self.active_scheme_guid = Some(guid);
+                }
+                if mode != self.effective_mode {
+                    self.effective_mode = mode;
                 }
                 self.update_tray_mode();
             }
-            BackendEvent::LidCaptureFinished { captured, errors } => {
-                for err in &errors {
-                    crate::logging::log_line(&format!("lid capture: {err}"));
+            BackendEvent::AgentCaptureFinished { captured } => {
+                for err in &captured.errors {
+                    crate::logging::log_line(&format!("agent capture: {err}"));
                 }
-                let inserted = crate::agent::merge_backup(
+                let lid_inserted = crate::agent::merge_backup(
                     &mut self.store.config.windows.agent_lid_backup,
-                    &captured,
+                    &captured.lid,
+                );
+                let sleep_inserted = crate::agent::merge_backup(
+                    &mut self.store.config.windows.agent_sleep_backup,
+                    &captured.sleep,
                 );
                 crate::logging::log_line(&format!(
-                    "lid capture: {} schemes read, {inserted} new backup entries",
-                    captured.len()
+                    "agent capture: {} lid + {} sleep schemes read, {lid_inserted}/{sleep_inserted} new backup entries",
+                    captured.lid.len(),
+                    captured.sleep.len()
                 ));
                 self.save_config();
                 // The apply phase writes zeros exactly to backup-covered
                 // schemes: never to a scheme whose original value is unknown.
-                let schemes: Vec<String> = self
+                let mut schemes: Vec<String> = self
                     .store
                     .config
                     .windows
@@ -407,10 +615,15 @@ impl PowerModeApp {
                     .keys()
                     .cloned()
                     .collect();
+                for scheme in self.store.config.windows.agent_sleep_backup.keys() {
+                    if !schemes.contains(scheme) {
+                        schemes.push(scheme.clone());
+                    }
+                }
                 if schemes.is_empty() {
                     self.lid_op_in_progress = false;
                     let message =
-                        "Agent mode: no lid values could be captured; schemes untouched".to_owned();
+                        "Agent mode: no values could be captured; schemes untouched".to_owned();
                     crate::logging::log_line(&message);
                     self.status_message = Some(message);
                     self.continue_lid_ops_if_needed(true);
@@ -423,15 +636,15 @@ impl PowerModeApp {
                 match &result {
                     Ok(()) => {
                         crate::logging::log_line(&format!(
-                            "agent mode lid apply finished in {:.1} ms",
+                            "agent mode apply finished in {:.1} ms",
                             elapsed.as_secs_f64() * 1000.0
                         ));
-                        self.status_message =
-                            Some("Agent mode on — no sleep, lid close ignored".to_owned());
+                        let strings = crate::i18n::strings(self.lang);
+                        self.status_message = Some(strings.status_agent_on.to_owned());
                     }
                     Err(err) => {
-                        crate::logging::log_line(&format!("lid apply failed: {err}"));
-                        self.status_message = Some(format!("Agent mode lid writes failed: {err}"));
+                        crate::logging::log_line(&format!("agent apply failed: {err}"));
+                        self.status_message = Some(format!("Agent mode writes failed: {err}"));
                     }
                 }
                 self.continue_lid_ops_if_needed(true);
@@ -444,25 +657,27 @@ impl PowerModeApp {
                 self.lid_op_in_progress = false;
                 for scheme in &vanished {
                     crate::logging::log_line(&format!(
-                        "lid restore: scheme {scheme} no longer exists; dropping backup entry"
+                        "agent restore: scheme {scheme} no longer exists; dropping backup entries"
                     ));
                     self.store.config.windows.agent_lid_backup.remove(scheme);
+                    self.store.config.windows.agent_sleep_backup.remove(scheme);
                 }
                 match &result {
                     Ok(()) => {
                         self.store.config.windows.agent_lid_backup.clear();
+                        self.store.config.windows.agent_sleep_backup.clear();
                         crate::logging::log_line(&format!(
-                            "agent mode lid restore finished in {:.1} ms; backup cleared",
+                            "agent mode restore finished in {:.1} ms; backups cleared",
                             elapsed.as_secs_f64() * 1000.0
                         ));
-                        self.status_message =
-                            Some("Agent mode off — lid action restored".to_owned());
+                        let strings = crate::i18n::strings(self.lang);
+                        self.status_message = Some(strings.status_agent_off.to_owned());
                     }
                     Err(err) => {
                         // The backup is deliberately kept: the next startup's
                         // convergence logic retries the incomplete restore.
-                        crate::logging::log_line(&format!("lid restore incomplete: {err}"));
-                        self.status_message = Some(format!("Lid restore incomplete: {err}"));
+                        crate::logging::log_line(&format!("agent restore incomplete: {err}"));
+                        self.status_message = Some(format!("Agent restore incomplete: {err}"));
                     }
                 }
                 self.save_config();
@@ -581,6 +796,7 @@ impl PowerModeApp {
                             report.stopped_count,
                             report.restarted
                         ));
+                        self.throttlestop_status = Some(format!("{}", report.exe_path.display()));
                         self.status_message = Some(if report.changed {
                             "ThrottleStop configured for invisible start".to_owned()
                         } else {
@@ -592,6 +808,7 @@ impl PowerModeApp {
                             "throttlestop companion failed after {:.1} ms: {err}",
                             elapsed.as_secs_f64() * 1000.0
                         ));
+                        self.throttlestop_status = Some(format!("not configured: {err}"));
                         self.status_message =
                             Some(format!("ThrottleStop configuration failed: {err}"));
                     }
@@ -602,13 +819,13 @@ impl PowerModeApp {
 
     fn update_tray_mode(&mut self) {
         if let Some(tray) = &mut self.tray {
-            if let Err(err) = tray.update_mode(self.current_mode) {
+            if let Err(err) = tray.update_mode(self.effective_mode) {
                 crate::logging::log_line(&err);
             }
         }
     }
 
-    fn set_widget_visible(&mut self, ctx: &egui::Context, visible: bool) {
+    pub(crate) fn set_widget_visible(&mut self, ctx: &egui::Context, visible: bool) {
         if self.widget.visible == visible {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
             return;
@@ -623,11 +840,48 @@ impl PowerModeApp {
         if let Some(tray) = &mut self.tray {
             tray.update_widget_state(visible);
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
         if visible {
+            // Validation defect D3: rounds 1-5 re-asserted the position only
+            // once at startup, so a re-shown widget inside the same process
+            // reappeared at the builder-dropped default (-2,-2) instead of
+            // the persisted drag position. Position is now asserted on every
+            // show — and re-asserted across the first frames after the show,
+            // because commands aimed at a still-hidden window are dropped
+            // (round-6 measurement: single-shot assert did not stick).
+            let pos = self.widget_target_position(ctx);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            self.widget.shown_at = Some(Instant::now());
             self.resize_window(ctx);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else {
+            self.widget.shown_at = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+    }
+
+    /// Persisted widget position if valid, otherwise the default desktop
+    /// corner: bottom-right of the monitor, above the taskbar area — never
+    /// the off-screen (-2,-2) artifact of the creation-time geometry bug.
+    fn widget_target_position(&self, ctx: &egui::Context) -> egui::Pos2 {
+        if let (Some(x), Some(y)) = (self.store.config.widget_x, self.store.config.widget_y) {
+            if x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0 && x < 100_000.0 && y < 100_000.0 {
+                if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
+                    if x < monitor.x && y < monitor.y {
+                        return egui::pos2(x, y);
+                    }
+                } else {
+                    return egui::pos2(x, y);
+                }
+            }
+        }
+        // Default: bottom-right corner with margins, fully on-screen.
+        let monitor = ctx
+            .input(|input| input.viewport().monitor_size)
+            .unwrap_or(egui::vec2(1536.0, 960.0));
+        egui::pos2(
+            (monitor.x - WIDGET_SIZE[0] - 14.0).max(8.0),
+            (monitor.y - WIDGET_SIZE[1] - 48.0 - 14.0).max(8.0),
+        )
     }
 
     fn resize_window(&self, ctx: &egui::Context) {
@@ -641,7 +895,7 @@ impl PowerModeApp {
         )));
     }
 
-    fn toggle_autostart(&mut self) {
+    pub(crate) fn toggle_autostart(&mut self) {
         let wanted = !self.store.config.autostart;
         match crate::autostart::set_enabled(wanted) {
             Ok(()) => {
@@ -663,7 +917,7 @@ impl PowerModeApp {
         }
     }
 
-    fn set_agent_mode(&mut self, enabled: bool) {
+    pub(crate) fn set_agent_mode(&mut self, enabled: bool) {
         self.store.config.agent_mode = enabled;
         self.save_config();
         // Dynamic half first: instant, in-process and automatically released
@@ -673,16 +927,18 @@ impl PowerModeApp {
         if let Some(tray) = &mut self.tray {
             tray.update_agent_mode_state(enabled);
         }
+        let strings = crate::i18n::strings(self.lang);
         self.status_message = Some(match (enabled, &apply_result) {
-            (true, Ok(())) => "Agent mode on — no sleep, lid close ignored".to_owned(),
-            (false, Ok(())) => "Agent mode off — restoring lid action".to_owned(),
+            (true, Ok(())) => strings.status_agent_on.to_owned(),
+            (false, Ok(())) => strings.status_agent_off.to_owned(),
             (_, Err(err)) => format!("Agent mode: execution-state failed: {err}"),
         });
-        // Persistent half: LIDACTION writes through powercfg on a worker thread.
+        // Persistent half: LIDACTION+STANDBYIDLE writes through powercfg on a
+        // worker thread.
         self.start_lid_op();
     }
 
-    fn set_keep_screen_on(&mut self, enabled: bool) {
+    pub(crate) fn set_keep_screen_on(&mut self, enabled: bool) {
         self.store.config.keep_screen_on = enabled;
         self.save_config();
         // Pure execution-state feature: no persistent writes exist to revert.
@@ -690,14 +946,15 @@ impl PowerModeApp {
         if let Some(tray) = &mut self.tray {
             tray.update_keep_screen_on_state(enabled);
         }
+        let strings = crate::i18n::strings(self.lang);
         self.status_message = Some(match (enabled, &apply_result) {
-            (true, Ok(())) => "Keep screen on".to_owned(),
-            (false, Ok(())) => "Screen timeout restored".to_owned(),
+            (true, Ok(())) => strings.status_screen_on.to_owned(),
+            (false, Ok(())) => strings.status_screen_off.to_owned(),
             (_, Err(err)) => format!("Keep screen on: execution-state failed: {err}"),
         });
     }
 
-    fn display_off_now(&mut self) {
+    pub(crate) fn display_off_now(&mut self) {
         match crate::execstate::turn_off_display_now() {
             Ok(()) => self.status_message = Some("Display powering off".to_owned()),
             Err(err) => {
@@ -728,7 +985,7 @@ impl PowerModeApp {
     /// Start the one-shot ThrottleStop companion operation. The worker owns
     /// the whole synchronous sequence because ShellExecute `runas` can itself
     /// wait for UAC consent; the egui thread must remain responsive regardless.
-    fn configure_throttlestop(&mut self) {
+    pub(crate) fn configure_throttlestop(&mut self) {
         if self.throttlestop_op_in_progress {
             self.status_message =
                 Some("ThrottleStop configuration is already in progress".to_owned());
@@ -858,7 +1115,7 @@ impl PowerModeApp {
         }
     }
 
-    /// Start the persistent LIDACTION worker chain matching the current
+    /// Start the persistent agent-settings worker chain matching the current
     /// `config.agent_mode` intent, unless one is already running. There is no
     /// separate toggle queue: the completion handler re-reads the config,
     /// so rapid toggles converge on the latest intent automatically.
@@ -867,7 +1124,10 @@ impl PowerModeApp {
             return;
         }
         let enabled = self.store.config.agent_mode;
-        if !enabled && self.store.config.windows.agent_lid_backup.is_empty() {
+        if !enabled
+            && self.store.config.windows.agent_lid_backup.is_empty()
+            && self.store.config.windows.agent_sleep_backup.is_empty()
+        {
             // Already converged: agent mode off and nothing left to restore.
             return;
         }
@@ -877,17 +1137,17 @@ impl PowerModeApp {
             let tx = self.backend_tx.clone();
             let egui_ctx = self.egui_ctx.clone();
             let spawn_result = thread::Builder::new()
-                .name("power-mode-lid-capture".to_owned())
+                .name("power-mode-agent-capture".to_owned())
                 .spawn(move || {
-                    let (captured, errors) = crate::agent::capture_phase(&configured);
-                    let _ = tx.send(BackendEvent::LidCaptureFinished { captured, errors });
+                    let captured = crate::agent::capture_phase(&configured);
+                    let _ = tx.send(BackendEvent::AgentCaptureFinished { captured });
                     egui_ctx.request_repaint();
                 });
             if let Err(err) = spawn_result {
                 self.lid_op_in_progress = false;
-                crate::logging::log_line(&format!("lid capture worker spawn failed: {err}"));
+                crate::logging::log_line(&format!("agent capture worker spawn failed: {err}"));
                 self.status_message =
-                    Some(format!("Agent mode lid capture could not start: {err}"));
+                    Some(format!("Agent mode capture could not start: {err}"));
             }
         } else {
             self.spawn_lid_restore();
@@ -898,30 +1158,31 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-lid-apply".to_owned())
+            .name("power-mode-agent-apply".to_owned())
             .spawn(move || {
                 let started = Instant::now();
-                let result = crate::agent::apply_lid_nothing(&schemes);
+                let result = crate::agent::apply_agent_zeros(&schemes);
                 let elapsed = started.elapsed();
                 let _ = tx.send(BackendEvent::LidApplyFinished { result, elapsed });
                 egui_ctx.request_repaint();
             });
         if let Err(err) = spawn_result {
             self.lid_op_in_progress = false;
-            crate::logging::log_line(&format!("lid apply worker spawn failed: {err}"));
-            self.status_message = Some(format!("Agent mode lid apply could not start: {err}"));
+            crate::logging::log_line(&format!("agent apply worker spawn failed: {err}"));
+            self.status_message = Some(format!("Agent mode apply could not start: {err}"));
         }
     }
 
     fn spawn_lid_restore(&mut self) {
-        let backup = self.store.config.windows.agent_lid_backup.clone();
+        let lid_backup = self.store.config.windows.agent_lid_backup.clone();
+        let sleep_backup = self.store.config.windows.agent_sleep_backup.clone();
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-lid-restore".to_owned())
+            .name("power-mode-agent-restore".to_owned())
             .spawn(move || {
                 let started = Instant::now();
-                let (result, vanished) = crate::agent::restore_lid_values(&backup);
+                let (result, vanished) = crate::agent::restore_agent_values(&lid_backup, &sleep_backup);
                 let elapsed = started.elapsed();
                 let _ = tx.send(BackendEvent::LidRestoreFinished {
                     result,
@@ -932,12 +1193,12 @@ impl PowerModeApp {
             });
         if let Err(err) = spawn_result {
             self.lid_op_in_progress = false;
-            crate::logging::log_line(&format!("lid restore worker spawn failed: {err}"));
-            self.status_message = Some(format!("Lid action restore could not start: {err}"));
+            crate::logging::log_line(&format!("agent restore worker spawn failed: {err}"));
+            self.status_message = Some(format!("Agent restore could not start: {err}"));
         }
     }
 
-    /// After a lid operation chain completes, the system materializes the
+    /// After an agent operation chain completes, the system materializes the
     /// operation's target — not necessarily the latest user intent. When they
     /// differ the opposite operation starts immediately; otherwise the state
     /// has converged.
@@ -976,13 +1237,248 @@ impl PowerModeApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    fn save_config(&self) {
+    fn save_config(&mut self) {
         if let Err(err) = self.store.save() {
             crate::logging::log_line(&format!("config save failed: {err}"));
+        } else {
+            self.config_file_stamp = config_stamp(self.store.path());
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Settings actions (deferred out of the settings viewport pass)
+    // ---------------------------------------------------------------------
+
+    fn apply_settings_action(&mut self, ctx: &egui::Context, action: SettingsAction) {
+        match action {
+            SettingsAction::SetLanguage(language) => {
+                self.store.config.language = language;
+                let new_lang = crate::i18n::resolve(language);
+                self.save_config();
+                if new_lang != self.lang {
+                    self.lang = new_lang;
+                    if let Some(tray) = &mut self.tray {
+                        tray.rebuild_language(new_lang, self.effective_mode);
+                    }
+                }
+            }
+            SettingsAction::SetEsPreference(mode, preference) => {
+                self.store.config.modes.slot_mut(mode).es_preference = Some(preference);
+                self.save_config();
+                crate::logging::log_line(&format!(
+                    "es_preference for {} set to {:?} via settings",
+                    mode.label(),
+                    preference
+                ));
+            }
+            SettingsAction::SetBrightness(mode, brightness) => {
+                self.store.config.modes.slot_mut(mode).brightness = brightness;
+                self.save_config();
+                crate::logging::log_line(&format!(
+                    "brightness override for {} set to {:?} via settings",
+                    mode.label(),
+                    brightness
+                ));
+                #[cfg(windows)]
+                self.apply_brightness_override(mode, brightness);
+            }
+            SettingsAction::SetPowerButton(action) => self.set_power_button_action(action),
+            SettingsAction::ToggleWidgetOnTop => {
+                let wanted = !self.store.config.widget_always_on_top;
+                self.store.config.widget_always_on_top = wanted;
+                self.save_config();
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if wanted {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                }));
+            }
+            SettingsAction::SetOpacity(opacity) => {
+                self.store.config.widget_opacity = opacity.clamp(0.3, 1.0);
+                self.save_config();
+            }
+            SettingsAction::SetHook(mode, command) => {
+                let hooks = &mut self.store.config.hooks;
+                match mode {
+                    Mode::Eco => hooks.on_eco = command,
+                    Mode::Normal => hooks.on_normal = command,
+                    Mode::Max => hooks.on_max = command,
+                }
+                self.save_config();
+            }
+        }
+    }
+
+    /// Write an explicit per-mode brightness override into the mode's scheme
+    /// (validation defect D7: brightness policy must be user-visible and
+    /// user-controlled, never hidden). Unmanaged modes are never written.
+    #[cfg(windows)]
+    fn apply_brightness_override(&self, mode: Mode, brightness: Option<u32>) {
+        let Some(percent) = brightness else {
+            return;
+        };
+        let scheme = match mode {
+            Mode::Eco => self.store.config.windows.eco_scheme.clone(),
+            Mode::Normal => self.store.config.windows.normal_scheme.clone(),
+            Mode::Max => self.store.config.windows.max_scheme.clone(),
+        };
+        let Some(scheme) = scheme else { return };
+        thread::Builder::new()
+            .name("power-mode-brightness".to_owned())
+            .spawn(move || {
+                let result = crate::backend::windows::write_brightness(&scheme, percent);
+                match result {
+                    Ok(()) => {
+                        let _ = crate::backend::windows::reactivate_active_scheme();
+                        crate::logging::log_line(&format!(
+                            "brightness override {percent}% written to scheme {scheme}"
+                        ));
+                    }
+                    Err(err) => {
+                        crate::logging::log_line(&format!(
+                            "brightness override write failed for {scheme}: {err}"
+                        ));
+                    }
+                }
+            })
+            .map(|_| ())
+            .unwrap_or_else(|err| {
+                crate::logging::log_line(&format!("brightness worker spawn failed: {err}"));
+            });
+    }
+
+    // ---------------------------------------------------------------------
+    // Config-file external change handling (manual TOML coexistence)
+    // ---------------------------------------------------------------------
+
+    /// Poll the config file stamp at most once per logic pass. Called only
+    /// when at least one window is visible — hidden state stays zero-load —
+    /// plus whenever the panel opens. External edits are reloaded after a
+    /// short settle delay so an editor's write-then-save sequence lands as
+    /// one consistent parse.
+    fn maybe_reload_config(&mut self, ctx: &egui::Context) {
+        let stamp = config_stamp(self.store.path());
+        if stamp != self.config_file_stamp {
+            self.config_file_stamp = stamp;
+            // Ignore our own writes: the stamp was refreshed inside save_config.
+            // A foreign write changes the stamp without going through save_config.
+            if self.pending_config_reload.is_none() {
+                self.pending_config_reload = Some(Instant::now() + Duration::from_millis(600));
+            }
+        }
+        if let Some(deadline) = self.pending_config_reload {
+            if Instant::now() >= deadline {
+                self.pending_config_reload = None;
+                // Never clobber in-flight backup operations: convergence state
+                // lives in the file mid-operation and a reload could strand it.
+                if self.lid_op_in_progress || self.power_button_op_in_progress {
+                    self.pending_config_reload = Some(Instant::now() + Duration::from_secs(2));
+                    return;
+                }
+                self.reload_config_from_disk(ctx);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
+        }
+    }
+
+    fn reload_config_from_disk(&mut self, ctx: &egui::Context) {
+        let path = self.store.path().to_path_buf();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(parsed) = toml::from_str::<crate::config::Config>(&text) else {
+            crate::logging::log_line("external config edit ignored: invalid TOML");
+            return;
+        };
+        crate::logging::log_line("external config edit picked up; applying");
+        let old = self.store.config.clone();
+
+        // Structural truth that must never jump backwards mid-operation:
+        // backup maps are operation state, and a reload during worker flight
+        // is already excluded above.
+        self.store.config = parsed.clone();
+
+        // Apply user-facing deltas through the same machinery as UI edits.
+        if parsed.autostart != old.autostart {
+            if let Err(err) = crate::autostart::set_enabled(parsed.autostart) {
+                crate::logging::log_line(&format!("autostart external apply failed: {err}"));
+            }
+            if let Some(tray) = &mut self.tray {
+                tray.update_autostart_state(parsed.autostart);
+            }
+        }
+        if parsed.language != old.language {
+            let new_lang = crate::i18n::resolve(parsed.language);
+            if new_lang != self.lang {
+                self.lang = new_lang;
+                if let Some(tray) = &mut self.tray {
+                    tray.rebuild_language(new_lang, self.effective_mode);
+                }
+            }
+        }
+        if parsed.agent_mode != old.agent_mode || parsed.keep_screen_on != old.keep_screen_on {
+            let _ = crate::execstate::apply(parsed.agent_mode, parsed.keep_screen_on);
+            if let Some(tray) = &mut self.tray {
+                tray.update_agent_mode_state(parsed.agent_mode);
+                tray.update_keep_screen_on_state(parsed.keep_screen_on);
+            }
+            self.start_lid_op();
+        }
+        if parsed.power_button_action != old.power_button_action {
+            if let Some(tray) = &mut self.tray {
+                tray.update_power_button_action(parsed.power_button_action);
+            }
+            self.start_power_button_op();
+        }
+        if parsed.show_widget != old.show_widget {
+            let visible = parsed.show_widget;
+            self.widget.visible = visible;
+            if let Some(tray) = &mut self.tray {
+                tray.update_widget_state(visible);
+            }
+            if visible {
+                // Same machinery as the tray toggle: a re-shown widget must
+                // re-assert its persisted position, not the creation-time
+                // default the window was born with (validation defect D3).
+                let pos = self.widget_target_position(ctx);
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                self.widget.shown_at = Some(Instant::now());
+            } else {
+                self.widget.shown_at = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+        if parsed.widget_always_on_top != old.widget_always_on_top {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                if parsed.widget_always_on_top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                },
+            ));
+        }
+        // widget_opacity needs no command: it is a render-time alpha read from
+        // the config on every frame, and this pass already repaints.
+        if let Some(state) = self.settings.as_mut() {
+            // Refresh edit mirrors so the settings window reflects the file.
+            state.hook_eco = parsed.hooks.on_eco.clone();
+            state.hook_normal = parsed.hooks.on_normal.clone();
+            state.hook_max = parsed.hooks.on_max.clone();
+            state.initialize_brightness(&parsed.modes);
         }
     }
 
     fn track_widget_position(&mut self, ctx: &egui::Context) {
+        // Never persist positions reported for a hidden window: they can be
+        // creation-time artifacts rather than user-placed geometry (the
+        // round-5 (-2,-2) defect class). A hidden widget has no meaningful
+        // position to save at all — the persisted value is only re-applied
+        // at the moment the window becomes visible again.
+        if !self.widget.visible {
+            return;
+        }
         let pos = ctx.input(|input| input.viewport().outer_rect.map(|rect| rect.min));
         if let Some(pos) = pos {
             if self.widget.last_outer_pos != Some(pos) {
@@ -1021,10 +1517,38 @@ impl eframe::App for PowerModeApp {
         while let Ok(event) = self.backend_rx.try_recv() {
             self.process_backend_event(event);
         }
+        while let Ok(event) = self.watcher_rx.try_recv() {
+            self.process_watcher_event(event);
+        }
         while let Ok(command) = self.rx.try_recv() {
             self.process_command(ctx, command);
         }
         self.track_widget_position(ctx);
+        // Transient status expiry. Passes happen at 1 Hz whenever anything is
+        // visible, so expiry resolution is ±1 s there; when fully hidden the
+        // text is invisible anyway and lazily expires on the next visible pass.
+        if self.status_message != self.status_snapshot {
+            self.status_snapshot = self.status_message.clone();
+            self.status_fresh_at = self.status_message.as_ref().map(|_| Instant::now());
+            // Once replaced, a message is never the sticky startup error again.
+            self.status_sticky = false;
+        }
+        if !self.status_sticky {
+            if let Some(fresh_at) = self.status_fresh_at {
+                if fresh_at.elapsed() > Duration::from_secs(10) {
+                    self.status_message = None;
+                    self.status_snapshot = None;
+                    self.status_fresh_at = None;
+                }
+            }
+        }
+        // Config-file watching is event-driven through the watcher thread
+        // (round-6 measurement: a fully hidden app performs no frames at all,
+        // so stamp polling gated on visibility never noticed edits made while
+        // the widget was hidden). The check itself is a cheap in-process
+        // metadata comparison and passes only happen on events, so running it
+        // unconditionally does not violate the zero-idle invariant.
+        self.maybe_reload_config(ctx);
         if self.widget.visible {
             // The widget window is fixed-size by design (the about panel swaps
             // between the two known sizes). Re-asserting the target size on
@@ -1037,26 +1561,118 @@ impl eframe::App for PowerModeApp {
             } else {
                 WIDGET_SIZE
             };
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                size[0], size[1],
-            )));
-            // The spec permits cheap monitoring every 5-10 seconds. This is the
-            // only periodic wake-up and solely covers shell-modal drag completion,
-            // which does not reliably generate a final repaint event on Windows.
-            ctx.request_repaint_after(Duration::from_secs(5));
+            // Send the size command only when the window actually deviates:
+            // an unconditional SetWindowPos — even with an unchanged size —
+            // makes Windows emit WM_SIZE/WM_WINDOWPOSCHANGED, winit turns
+            // those into events, each event produces a frame, and the frame
+            // re-sends the command: a measured perpetual-motion machine
+            // (round-6 idle measurement: ~19% of one core with the widget
+            // merely visible). The guard keeps the self-healing property —
+            // DPI or display changes still deviate and get corrected — while
+            // a conforming window costs zero frames.
+            let current = ctx.input(|input| input.viewport().inner_rect.map(|rect| rect.size()));
+            let deviates = match current {
+                Some(current) => {
+                    (current.x - size[0]).abs() > 1.0 || (current.y - size[1]).abs() > 1.0
+                }
+                None => true,
+            };
+            if deviates {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    size[0], size[1],
+                )));
+            }
+            // Re-assert the target position across the first frames after a
+            // show — see the comment in `set_widget_visible`.
+            if self
+                .widget
+                .shown_at
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+            {
+                let pos = self.widget_target_position(ctx);
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            // 1 Hz live cadence while visible (spec invariant: live data at
+            // 1-2 Hz only while visible): battery/CPU refresh plus the
+            // shell-modal drag-completion position persistence.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+
+        // Child viewports render from LOGIC, not from `ui` — this is the
+        // load-bearing architectural detail of the whole flyout design.
+        // eframe runs a full pass (logic+ui) only when the root viewport or
+        // one of its descendants is visible; a hidden root with no visible
+        // children gets `update_logic_only`. The panel is created while the
+        // widget is hidden — at that moment no descendant exists yet, so if
+        // the viewport were shown from `ui()` the creation frame would never
+        // run: a measured chicken-and-egg deadlock in round-6 validation
+        // (click processed, anchor resolved, window never materialized).
+        // Logic passes run in both worlds, so the immediate viewport is
+        // re-shown every pass from here regardless of root visibility.
+        self.show_panel_viewport(ctx);
+        self.show_settings_viewport(ctx);
+        if self.panel.is_some() || self.settings.is_some() {
+            // Root-level cadence guarantee: the child viewports issue their
+            // own repaint requests, but those are forwarded through the
+            // parent pass anyway — requesting here keeps the tick alive even
+            // if the child window has not materialized yet.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+
+        // Consume deferred cross-viewport actions. These flags are set from
+        // inside child viewport passes (where mutating sibling-window state
+        // would be re-entrant) and must be consumed in logic for the same
+        // hidden-root reason as above.
+        if self.panel_close_requested {
+            self.panel_close_requested = false;
+            self.close_panel(ctx);
+        }
+        if self.settings_close_requested {
+            self.settings_close_requested = false;
+            self.close_settings(ctx);
+        }
+        if self.open_settings_clicked {
+            self.open_settings_clicked = false;
+            if self.settings.is_none() {
+                self.open_settings();
+            }
+        }
+        if self.toggle_widget_clicked {
+            self.toggle_widget_clicked = false;
+            let next = !self.widget.visible;
+            self.set_widget_visible(ctx, next);
+        }
+        let actions = std::mem::take(&mut self.settings_actions);
+        for action in actions {
+            self.apply_settings_action(ctx, action);
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let strings = crate::i18n::strings(self.lang);
         let config_path = self.store.path().display().to_string();
+        // Live data sampling happens here, inside the visible pass, at most
+        // once per second: a hidden widget never reaches this code because
+        // hidden windows produce no frames at all.
+        if self.widget.visible && self.widget_last_sample.elapsed() >= Duration::from_millis(950) {
+            self.widget_last_sample = Instant::now();
+            self.widget_live.cpu_percent = self.widget_cpu.sample();
+            self.widget_live.cpu_mhz = crate::sysmon::read_cpu_mhz();
+            self.widget_live.battery = crate::sysmon::read_battery();
+        }
+        let widget_live = self.widget_live;
         let actions = show_widget(
             ui,
-            self.current_mode,
+            self.effective_mode,
             self.store.config.agent_mode,
             self.store.config.keep_screen_on,
             self.status_message.as_deref(),
             self.widget.about_open,
             &config_path,
+            strings,
+            self.store.config.widget_opacity,
+            &widget_live,
         );
         let ctx = ui.ctx().clone();
         for action in actions {
@@ -1085,6 +1701,11 @@ impl eframe::App for PowerModeApp {
                 WidgetAction::DisplayOffNow => self.display_off_now(),
             }
         }
+
+        // Child viewports and their deferred actions are handled in `logic`
+        // — see the architectural note there. `ui` only runs when the root
+        // or a descendant is visible, which is exactly the wrong place to
+        // create a window whose purpose is to exist while the root is hidden.
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1099,13 +1720,13 @@ impl eframe::App for PowerModeApp {
 impl Drop for PowerModeApp {
     fn drop(&mut self) {
         self.flush_pending_widget_position();
-        self.save_config();
+        let _ = self.store.save();
     }
 }
 
 /// Scheme GUIDs currently recorded for the three PowerMode schemes. Missing
 /// entries (backend initialization never completed) are simply absent; the
-/// lid orchestration still covers a foreign active scheme in that case.
+/// agent orchestration still covers a foreign active scheme in that case.
 fn configured_scheme_guids(windows: &crate::config::WindowsConfig) -> Vec<String> {
     [
         &windows.eco_scheme,
@@ -1116,4 +1737,28 @@ fn configured_scheme_guids(windows: &crate::config::WindowsConfig) -> Vec<String
     .flatten()
     .cloned()
     .collect()
+}
+
+/// Cheap file identity for external-edit detection: modification time plus
+/// length. Collisions inside one write batch are irrelevant because the
+/// reload settles for 600 ms before parsing.
+fn config_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+    Some((modified, metadata.len()))
+}
+
+/// The round-6 dark visual baseline: Windows 11 style dark surfaces with
+/// softened contrast. Child viewports inherit the context-wide style.
+fn dark_visuals() -> egui::Visuals {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = egui::Color32::from_rgb(26, 29, 37);
+    visuals.window_fill = egui::Color32::from_rgb(28, 31, 40);
+    visuals.widgets.noninteractive.bg_stroke.color = egui::Color32::from_gray(90);
+    visuals
 }

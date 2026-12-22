@@ -1,0 +1,669 @@
+//! Settings window — the round-6 GUI replacement for hand-edited TOML.
+//!
+//! A decorated, taskbar-visible child viewport opened from the panel or the
+//! tray menu. Every control applies immediately: it mutates the config,
+//! persists it and kicks the same worker machinery the tray menu uses. The
+//! config file remains the source of truth; manual edits are picked up by
+//! the watcher-driven reload in the app layer, never silently overwritten.
+//!
+//! Sections: General, Modes, Power button, Agent mode & display, Widget,
+//! ThrottleStop companion, Hooks, About.
+
+use crate::app::PowerModeApp;
+use crate::config::EnergySaverPreference;
+use crate::mode::Mode;
+use crate::power_button::PowerButtonAction;
+use crate::theme;
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Vec2};
+
+pub const SETTINGS_SIZE: [f32; 2] = [660.0, 560.0];
+pub const SETTINGS_VIEWPORT_ID: &str = "settings";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    General,
+    Modes,
+    PowerButton,
+    AgentDisplay,
+    Widget,
+    ThrottleStop,
+    Hooks,
+    About,
+}
+
+pub struct SettingsState {
+    pub open: bool,
+    pub section: Section,
+    /// Text-input mirrors of the hook fields. egui text edits own their
+    /// buffers; the config is written on every change, so these exist purely
+    /// as widget state.
+    pub hook_eco: String,
+    pub hook_normal: String,
+    pub hook_max: String,
+    pub hooks_initialized: bool,
+    /// Persistent brightness edit buffers per mode (Eco/Normal/Max order):
+    /// egui text edits must own stable state across frames, they cannot be
+    /// re-derived from config on every pass without destroying input.
+    /// Empty string means unmanaged.
+    pub brightness_edits: [String; 3],
+    /// When the window was opened. Creation-time positions are unreliable on
+    /// this Windows/winit pair (measured with the widget in round 6: builder
+    /// positions are dropped, the window materializes at the (102,102)
+    /// cascade artifact), so the centered target position is re-asserted
+    /// across the first frames after opening.
+    pub opened_at: std::time::Instant,
+}
+
+impl SettingsState {
+    pub fn new() -> Self {
+        Self {
+            open: true,
+            section: Section::General,
+            hook_eco: String::new(),
+            hook_normal: String::new(),
+            hook_max: String::new(),
+            hooks_initialized: false,
+            brightness_edits: [String::new(), String::new(), String::new()],
+            opened_at: std::time::Instant::now(),
+        }
+    }
+
+    pub fn initialize_brightness(&mut self, modes: &crate::config::ModePreferences) {
+        for (index, mode) in Mode::ALL.iter().enumerate() {
+            self.brightness_edits[index] = match modes.slot(*mode).brightness {
+                Some(value) => value.to_string(),
+                None => String::new(),
+            };
+        }
+    }
+}
+
+impl PowerModeApp {
+    pub fn open_settings(&mut self) {
+        let mut state = SettingsState::new();
+        state.hook_eco = self.store.config.hooks.on_eco.clone();
+        state.hook_normal = self.store.config.hooks.on_normal.clone();
+        state.hook_max = self.store.config.hooks.on_max.clone();
+        state.hooks_initialized = true;
+        state.initialize_brightness(&self.store.config.modes);
+        self.settings = Some(state);
+        // Honest ThrottleStop detection the moment the window opens: the
+        // probe is a few in-process file-existence checks (no subprocess, no
+        // elevation), so running it synchronously costs microseconds. A
+        // configure-result status is never overwritten.
+        if self.throttlestop_status.is_none() && !self.throttlestop_op_in_progress {
+            let strings = crate::i18n::strings(self.lang);
+            let override_path = self.store.config.windows.throttlestop_path.clone();
+            self.throttlestop_status = Some(
+                match crate::throttlestop::detect_install(override_path.as_deref()) {
+                    Ok(install) => format!(
+                        "{} {}",
+                        strings.settings_ts_detected_at,
+                        install.exe_path.display()
+                    ),
+                    Err(_) => strings.settings_ts_not_detected.to_owned(),
+                },
+            );
+        }
+    }
+
+    pub fn close_settings(&mut self, ctx: &egui::Context) {
+        self.settings = None;
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::from_hash_of(SETTINGS_VIEWPORT_ID),
+            egui::ViewportCommand::Visible(false),
+        );
+    }
+
+    pub fn show_settings_viewport(&mut self, ctx: &egui::Context) {
+        if self.settings.is_none() {
+            return;
+        }
+        let strings = crate::i18n::strings(self.lang);
+        // Center on the monitor: a document window appears where the user
+        // expects it, not at the Windows cascade artifact position. The
+        // position is re-asserted below across the first frames because the
+        // builder position alone does not stick on this Windows/winit pair.
+        let center = ctx
+            .input(|input| input.viewport().monitor_size)
+            .map(|monitor| {
+                egui::pos2(
+                    ((monitor.x - SETTINGS_SIZE[0]) / 2.0).max(8.0),
+                    ((monitor.y - SETTINGS_SIZE[1]) / 2.0).max(8.0),
+                )
+            })
+            .unwrap_or(egui::pos2(200.0, 120.0));
+        let builder = egui::ViewportBuilder::default()
+            .with_title(strings.settings_title)
+            .with_inner_size(SETTINGS_SIZE)
+            .with_min_inner_size([520.0, 420.0])
+            .with_resizable(true)
+            .with_decorations(true)
+            .with_transparent(false)
+            .with_taskbar(true)
+            .with_position(center)
+            .with_visible(true);
+
+        let fresh = self
+            .settings
+            .as_ref()
+            .map(|state| state.opened_at.elapsed() < std::time::Duration::from_millis(500))
+            .unwrap_or(false);
+
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of(SETTINGS_VIEWPORT_ID),
+            builder,
+            |ui, _class| {
+                self.render_settings(ui);
+            },
+        );
+
+        if fresh {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of(SETTINGS_VIEWPORT_ID),
+                egui::ViewportCommand::OuterPosition(center),
+            );
+        }
+    }
+
+    fn render_settings(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+
+        // Close requested through the window chrome (X button): egui reports
+        // it as a viewport close event; honor it by hiding — never exit.
+        let close_requested = ui.input(|input| input.viewport().close_requested());
+        if close_requested {
+            self.settings_close_requested = true;
+        }
+
+        // The settings window has a solid dark surface: it is a document,
+        // not a HUD.
+        ui.painter().rect_filled(
+            ui.max_rect(),
+            0.0,
+            Color32::from_rgb(26, 29, 37),
+        );
+
+        let sections = [
+            (Section::General, strings.settings_section_general),
+            (Section::Modes, strings.settings_section_modes),
+            (Section::PowerButton, strings.settings_section_power_button),
+            (Section::AgentDisplay, strings.settings_section_agent),
+            (Section::Widget, strings.settings_section_widget),
+            (Section::ThrottleStop, strings.settings_section_throttlestop),
+            (Section::Hooks, strings.settings_section_hooks),
+            (Section::About, strings.settings_section_about),
+        ];
+
+        let full = ui.max_rect();
+        // Rail width 170: the longest section labels ("Agent mode and
+        // display", RU "Агент-режим и экран") need ~150px of item width at
+        // 12px — measured in round-6 visual validation, where the 134px
+        // items clipped the English label by a few pixels.
+        let rail = egui::Rect::from_min_size(full.min, Vec2::new(170.0, full.height()));
+        ui.painter().rect_filled(rail, 0.0, Color32::from_rgb(21, 24, 31));
+
+        let mut rail_ui = ui.new_child(egui::UiBuilder::new().max_rect(rail.shrink2(Vec2::new(8.0, 12.0))));
+        let current_section = self.settings.as_ref().map(|s| s.section).unwrap_or(Section::General);
+        let mut picked = None;
+        for (section, label) in sections {
+            let selected = section == current_section;
+            let (rect, response) = rail_ui.allocate_exact_size(
+                Vec2::new(154.0, 30.0),
+                egui::Sense::click(),
+            );
+            if selected {
+                rail_ui.painter().rect_filled(
+                    rect,
+                    7.0,
+                    Color32::from_rgba_unmultiplied(88, 130, 200, 64),
+                );
+            } else if response.hovered() {
+                rail_ui.painter().rect_filled(rect, 7.0, theme::card_fill_hover());
+            }
+            rail_ui.painter().text(
+                Pos2::new(rect.min.x + 10.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(12.0),
+                if selected { theme::text_primary() } else { theme::text_secondary() },
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, rail_ui.is_enabled(), label)
+            });
+            if response.clicked() {
+                picked = Some(section);
+            }
+            rail_ui.add_space(2.0);
+        }
+        if let Some(section) = picked {
+            if let Some(state) = self.settings.as_mut() {
+                state.section = section;
+            }
+        }
+
+        let content_rect = egui::Rect::from_min_max(
+            Pos2::new(full.min.x + 170.0, full.min.y),
+            full.max,
+        );
+        let mut content_ui =
+            ui.new_child(egui::UiBuilder::new().max_rect(content_rect.shrink2(Vec2::new(18.0, 14.0))));
+        egui::ScrollArea::vertical()
+            .id_salt("settings-scroll")
+            .show(&mut content_ui, |ui| {
+                let section = self.settings.as_ref().map(|s| s.section).unwrap_or(Section::General);
+                match section {
+                    Section::General => self.render_settings_general(ui),
+                    Section::Modes => self.render_settings_modes(ui),
+                    Section::PowerButton => self.render_settings_power_button(ui),
+                    Section::AgentDisplay => self.render_settings_agent(ui),
+                    Section::Widget => self.render_settings_widget(ui),
+                    Section::ThrottleStop => self.render_settings_throttlestop(ui),
+                    Section::Hooks => self.render_settings_hooks(ui),
+                    Section::About => self.render_settings_about(ui),
+                }
+            });
+
+        // The decorated window repaints only on events; text input and the
+        // rail already generate those. No periodic repaint here.
+    }
+
+    // ---------------------------------------------------------------------
+    // Sections
+    // ---------------------------------------------------------------------
+
+    fn render_settings_general(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_general);
+
+        // Autostart
+        let mut autostart = self.store.config.autostart;
+        let response = checkbox(ui, &mut autostart, strings.settings_autostart);
+        if response {
+            self.toggle_autostart();
+        }
+        caption(ui, strings.settings_autostart_desc);
+        ui.add_space(10.0);
+
+        // Language
+        ui.label(egui::RichText::new(strings.settings_language).color(theme::text_primary()));
+        let current = self.store.config.language;
+        let auto_label = strings.settings_language_auto;
+        let selected_text = match current {
+            crate::config::Language::Auto => auto_label,
+            crate::config::Language::Ru => "Русский",
+            crate::config::Language::En => "English",
+        };
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("language-combo")
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                for (value, label) in [
+                    (crate::config::Language::Auto, auto_label),
+                    (crate::config::Language::Ru, "Русский"),
+                    (crate::config::Language::En, "English"),
+                ] {
+                    if ui.selectable_label(current == value, label).clicked() {
+                        chosen = Some(value);
+                    }
+                }
+            });
+        if let Some(language) = chosen {
+            self.settings_actions.push(SettingsAction::SetLanguage(language));
+        }
+    }
+
+    fn render_settings_modes(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_modes);
+        caption(ui, strings.settings_modes_intro);
+        ui.add_space(4.0);
+        // Honesty documentation (validation defect D6): the user must know the
+        // schemes are custom, not stock, and what that implies.
+        note_box(ui, strings.settings_modes_honesty_note);
+        ui.add_space(8.0);
+
+        for mode in Mode::ALL {
+            let name = match mode {
+                Mode::Eco => strings.mode_eco,
+                Mode::Normal => strings.mode_normal,
+                Mode::Max => strings.mode_max,
+            };
+            ui.label(
+                egui::RichText::new(name)
+                    .size(14.0)
+                    .color(theme::mode_accent(mode).gamma_multiply(1.3)),
+            );
+
+            // es_preference dropdown
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(strings.settings_es_label).color(theme::text_secondary()).size(11.5));
+                let pref = self.store.config.modes.preference_for(mode);
+                let label_of = |pref: EnergySaverPreference| match pref {
+                    EnergySaverPreference::On => strings.settings_es_on,
+                    EnergySaverPreference::Off => strings.settings_es_off,
+                    EnergySaverPreference::None => strings.settings_es_none,
+                };
+                let mut chosen = None;
+                egui::ComboBox::from_id_salt(("es-pref", mode.slug()))
+                    .selected_text(label_of(pref))
+                    .show_ui(ui, |ui| {
+                        for value in [
+                            EnergySaverPreference::On,
+                            EnergySaverPreference::Off,
+                            EnergySaverPreference::None,
+                        ] {
+                            if ui.selectable_label(pref == value, label_of(value)).clicked() {
+                                chosen = Some(value);
+                            }
+                        }
+                    });
+                if let Some(value) = chosen {
+                    self.settings_actions.push(SettingsAction::SetEsPreference(mode, value));
+                }
+            });
+
+            // brightness override — persistent edit buffers live in the
+            // settings state; applying on every completed keystroke batch is
+            // deliberate (immediate-apply product rule).
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(strings.settings_brightness_label).color(theme::text_secondary()).size(11.5));
+                let index = match mode {
+                    Mode::Eco => 0,
+                    Mode::Normal => 1,
+                    Mode::Max => 2,
+                };
+                let Some(state) = self.settings.as_mut() else { return };
+                let buffer = &mut state.brightness_edits[index];
+                let before = buffer.clone();
+                let edit = egui::TextEdit::singleline(buffer)
+                    .desired_width(130.0)
+                    .hint_text(strings.settings_brightness_unmanaged);
+                let response = ui.add(edit);
+                let buffer_now = &self.settings.as_ref().unwrap().brightness_edits[index];
+                if *buffer_now != before || response.lost_focus() {
+                    let trimmed = buffer_now.trim();
+                    let effective = if trimmed.is_empty() {
+                        None
+                    } else {
+                        trimmed.parse::<u32>().ok().map(|v| v.min(100))
+                    };
+                    if effective != self.store.config.modes.slot(mode).brightness {
+                        self.settings_actions
+                            .push(SettingsAction::SetBrightness(mode, effective));
+                    }
+                }
+                if self.store.config.modes.slot(mode).brightness.is_some()
+                    && ui.small_button("×").clicked()
+                {
+                    self.settings_actions.push(SettingsAction::SetBrightness(mode, None));
+                    if let Some(state) = self.settings.as_mut() {
+                        state.brightness_edits[index].clear();
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        }
+        caption(ui, strings.settings_es_explained);
+        ui.add_space(2.0);
+        caption(ui, strings.settings_brightness_explained);
+    }
+
+    fn render_settings_power_button(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_power_button);
+        caption(ui, strings.settings_pb_intro);
+        ui.add_space(4.0);
+        note_box(ui, strings.settings_pb_warning);
+        ui.add_space(8.0);
+
+        let labels: [(PowerButtonAction, &str); 5] = [
+            (PowerButtonAction::SystemDefault, strings.pb_system_default),
+            (PowerButtonAction::DoNothing, strings.pb_do_nothing),
+            (PowerButtonAction::DisplayOff, strings.pb_display_off),
+            (PowerButtonAction::Sleep, strings.pb_sleep),
+            (PowerButtonAction::ShutDown, strings.pb_shut_down),
+        ];
+        let mut current = self.store.config.power_button_action;
+        for (action, label) in labels {
+            ui.radio_value(&mut current, action, label);
+        }
+        if current != self.store.config.power_button_action {
+            self.settings_actions
+                .push(SettingsAction::SetPowerButton(current));
+        }
+    }
+
+    fn render_settings_agent(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_agent);
+
+        let mut agent = self.store.config.agent_mode;
+        if checkbox(ui, &mut agent, strings.settings_agent_mode) {
+            let next = !self.store.config.agent_mode;
+            self.set_agent_mode(next);
+        }
+        caption(ui, strings.settings_agent_desc);
+        ui.add_space(8.0);
+
+        let mut keep = self.store.config.keep_screen_on;
+        if checkbox(ui, &mut keep, strings.settings_keep_screen) {
+            let next = !self.store.config.keep_screen_on;
+            self.set_keep_screen_on(next);
+        }
+        caption(ui, strings.settings_keep_screen_desc);
+        ui.add_space(8.0);
+
+        if ui.button(strings.settings_display_off_now).clicked() {
+            self.display_off_now();
+        }
+    }
+
+    fn render_settings_widget(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_widget);
+
+        let mut visible = self.widget.visible;
+        if checkbox(ui, &mut visible, strings.settings_widget_visible) {
+            self.toggle_widget_clicked = true;
+        }
+        ui.add_space(4.0);
+
+        let mut on_top = self.store.config.widget_always_on_top;
+        if checkbox(ui, &mut on_top, strings.settings_widget_on_top) {
+            self.settings_actions.push(SettingsAction::ToggleWidgetOnTop);
+        }
+        ui.add_space(8.0);
+
+        ui.label(egui::RichText::new(strings.settings_widget_opacity).color(theme::text_primary()));
+        let mut opacity = self.store.config.widget_opacity;
+        if ui
+            .add(egui::Slider::new(&mut opacity, 0.3..=1.0).fixed_decimals(2))
+            .changed()
+        {
+            self.settings_actions.push(SettingsAction::SetOpacity(opacity));
+        }
+    }
+
+    fn render_settings_throttlestop(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_throttlestop);
+        caption(ui, strings.settings_ts_desc);
+        ui.add_space(6.0);
+        let status = if self.throttlestop_op_in_progress {
+            "…".to_owned()
+        } else {
+            self.throttlestop_status.clone().unwrap_or_else(|| strings.settings_ts_status_unknown.to_owned())
+        };
+        ui.label(egui::RichText::new(status).size(11.5).color(theme::text_secondary()));
+        ui.add_space(6.0);
+        if ui.button(strings.settings_ts_configure).clicked() {
+            self.configure_throttlestop();
+        }
+    }
+
+    fn render_settings_hooks(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_hooks);
+        caption(ui, strings.settings_hooks_intro);
+        ui.add_space(8.0);
+
+        let Some(state) = self.settings.as_mut() else { return };
+        let rows = [
+            (strings.settings_hook_eco, Mode::Eco),
+            (strings.settings_hook_normal, Mode::Normal),
+            (strings.settings_hook_max, Mode::Max),
+        ];
+        for (label, mode) in rows {
+            ui.label(egui::RichText::new(label).color(theme::text_secondary()).size(11.5));
+            let buffer = match mode {
+                Mode::Eco => &mut state.hook_eco,
+                Mode::Normal => &mut state.hook_normal,
+                Mode::Max => &mut state.hook_max,
+            };
+            let response = ui.add(
+                egui::TextEdit::singleline(buffer)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if response.changed() {
+                let value = match mode {
+                    Mode::Eco => state.hook_eco.clone(),
+                    Mode::Normal => state.hook_normal.clone(),
+                    Mode::Max => state.hook_max.clone(),
+                };
+                self.settings_actions.push(SettingsAction::SetHook(mode, value));
+            }
+            // Cheap syntax validation: hooks run through cmd /C, so unmatched
+            // quotes are the classic breakage. Warn, never block.
+            let text = match mode {
+                Mode::Eco => &state.hook_eco,
+                Mode::Normal => &state.hook_normal,
+                Mode::Max => &state.hook_max,
+            };
+            if text.chars().filter(|c| *c == '"').count() % 2 == 1 {
+                ui.label(
+                    egui::RichText::new(strings.settings_hooks_invalid)
+                        .size(10.5)
+                        .color(Color32::from_rgb(235, 120, 90)),
+                );
+            }
+            ui.add_space(6.0);
+        }
+    }
+
+    fn render_settings_about(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_about);
+        ui.label(
+            egui::RichText::new(format!("power-mode {}", env!("CARGO_PKG_VERSION")))
+                .size(16.0)
+                .color(theme::text_primary()),
+        );
+        ui.label(egui::RichText::new(strings.settings_about_license).color(theme::text_secondary()).size(11.5));
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{}: {}",
+                strings.settings_about_config_path,
+                self.store.path().display()
+            ))
+            .size(10.5)
+            .color(theme::text_faint()),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "User-level Eco / Normal / Max power switching. Windows: powercfg schemes. Linux: power-profiles-daemon.",
+            )
+            .size(10.5)
+            .color(theme::text_faint()),
+        );
+    }
+}
+
+/// Actions the settings UI defers to the app shell because applying them
+/// touches windows, workers or tray state outside the settings viewport.
+#[derive(Debug, Clone)]
+pub enum SettingsAction {
+    SetLanguage(crate::config::Language),
+    SetEsPreference(Mode, EnergySaverPreference),
+    SetBrightness(Mode, Option<u32>),
+    SetPowerButton(PowerButtonAction),
+    ToggleWidgetOnTop,
+    SetOpacity(f32),
+    SetHook(Mode, String),
+}
+
+fn heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(17.0)
+            .color(theme::text_primary()),
+    );
+    ui.add_space(8.0);
+}
+
+fn caption(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(11.0)
+            .color(theme::text_secondary()),
+    );
+}
+
+/// Highlighted honesty/warning box — the product's way of making non-obvious
+/// truths visible rather than hiding them in a README.
+fn note_box(ui: &mut egui::Ui, text: &str) {
+    let width = ui.available_width();
+    let galley = ui.painter().layout(
+        text.to_owned(),
+        FontId::proportional(11.0),
+        theme::text_secondary(),
+        width - 20.0,
+    );
+    let height = galley.size().y + 14.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        7.0,
+        Color32::from_rgba_unmultiplied(218, 182, 84, 20),
+    );
+    ui.painter().rect_stroke(
+        rect.shrink(0.5),
+        7.0,
+        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(218, 182, 84, 70)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(Pos2::new(rect.min.x + 10.0, rect.min.y + 7.0), galley, theme::text_secondary());
+}
+
+/// Custom dark-theme checkbox consistent with the rest of the visual
+/// language; returns true when clicked (the caller applies the change, so
+/// the config — not the widget — owns truth).
+fn checkbox(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        // `paint_switch` only paints — it never allocates layout space, so
+        // without `allocate_exact_size` the label lands on top of the track
+        // (measured in round-6 visual validation: "Start with operating
+        // system" rendered across the switch). Allocate first, then paint
+        // into the allocation.
+        let (alloc_rect, _) = ui.allocate_exact_size(Vec2::new(36.0, 22.0), egui::Sense::hover());
+        let switch_rect = egui::Rect::from_min_size(
+            alloc_rect.min + Vec2::new(0.0, 1.0),
+            Vec2::new(36.0, 20.0),
+        );
+        let response = theme::paint_switch(ui, switch_rect, *value, Color32::from_rgb(92, 148, 224));
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
+        });
+        if response.clicked() {
+            *value = !*value;
+            clicked = true;
+        }
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(label).color(theme::text_primary()));
+    });
+    clicked
+}

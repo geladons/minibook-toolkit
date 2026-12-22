@@ -15,20 +15,22 @@ impl LinuxPowerBackend {
 }
 
 impl PowerBackend for LinuxPowerBackend {
-    fn get_mode(&self) -> Mode {
-        let Ok(output) = powerprofilesctl(&["get"]) else {
-            return Mode::Normal;
-        };
+    fn get_mode(&self) -> Option<Mode> {
+        let output = powerprofilesctl(&["get"]).ok()?;
+        // Exact matching: power-profiles-daemon profiles map one-to-one onto
+        // the product modes. An unreadable or foreign answer is None — the UI
+        // must not invent a mode the machine is not in.
         match output.trim() {
-            "power-saver" => Mode::Eco,
-            "performance" => Mode::Max,
-            _ => Mode::Normal,
+            "power-saver" => Some(Mode::Eco),
+            "performance" => Some(Mode::Max),
+            "balanced" => Some(Mode::Normal),
+            _ => None,
         }
     }
 
     fn set_mode(&self, mode: Mode) -> Result<()> {
         powerprofilesctl(&["set", mode.powerprofilesctl_name()])?;
-        if self.get_mode() == mode {
+        if self.get_mode() == Some(mode) {
             Ok(())
         } else {
             Err(BackendError::from(format!(

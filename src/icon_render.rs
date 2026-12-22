@@ -98,6 +98,76 @@ fn sample_icon(mode: Mode, x: f32, y: f32) -> Option<(u8, u8, u8)> {
     }
 }
 
+/// Neutral "custom/foreign scheme" tray icon (validation defect D1): when the
+/// active scheme is none of ours the tray must not wear a mode's colors.
+/// Same supersampled procedural pipeline; a desaturated slate disc with a
+/// question-mark-free neutral glyph — three small dots, the universal
+/// "state not in the product vocabulary" signifier, chosen over a question
+/// mark because nothing is wrong: the user simply runs their own scheme.
+pub fn render_custom_icon(size: u32) -> Vec<u8> {
+    const SS: u32 = 4;
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    let scale = 32.0 / size as f32;
+
+    for y in 0..size {
+        for x in 0..size {
+            let mut coverage = 0u32;
+            let mut sum_r = 0u32;
+            let mut sum_g = 0u32;
+            let mut sum_b = 0u32;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let u = (x as f32 + (sx as f32 + 0.5) / SS as f32) * scale;
+                    let v = (y as f32 + (sy as f32 + 0.5) / SS as f32) * scale;
+                    if let Some((r, g, b)) = sample_custom_icon(u, v) {
+                        coverage += 1;
+                        sum_r += r as u32;
+                        sum_g += g as u32;
+                        sum_b += b as u32;
+                    }
+                }
+            }
+
+            let offset = ((y * size + x) * 4) as usize;
+            if coverage != 0 {
+                let samples = SS * SS;
+                out[offset] = (sum_r / coverage) as u8;
+                out[offset + 1] = (sum_g / coverage) as u8;
+                out[offset + 2] = (sum_b / coverage) as u8;
+                out[offset + 3] = (255 * coverage / samples) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn sample_custom_icon(x: f32, y: f32) -> Option<(u8, u8, u8)> {
+    let dx = x - 16.0;
+    let dy = y - 16.0;
+    let radius = (dx * dx + dy * dy).sqrt();
+    if radius > 15.2 {
+        return None;
+    }
+    // Desaturated slate: clearly not one of the mode colors.
+    let vertical_shade = ((y - 4.0) / 28.0).clamp(0.0, 1.0);
+    let mut shade = 1.12 - vertical_shade * 0.24;
+    if radius > 14.0 {
+        shade *= 0.72;
+    }
+    let background = (
+        (104.0 * shade).min(255.0) as u8,
+        (116.0 * shade).min(255.0) as u8,
+        (134.0 * shade).min(255.0) as u8,
+    );
+    // Three horizontal dots centered in the disc.
+    let dot = |cx: f32| ((x - cx).powi(2) + (y - 16.0).powi(2)).sqrt() <= 2.3;
+    if dot(10.4) || dot(16.0) || dot(21.6) {
+        Some((250, 252, 250))
+    } else {
+        Some(background)
+    }
+}
+
 fn distance_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let vx = bx - ax;
     let vy = by - ay;

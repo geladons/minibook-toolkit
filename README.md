@@ -4,7 +4,7 @@ A lightweight, user-level Windows and Linux tray utility for switching between t
 
 ## Status
 
-Early clean-room implementation (`0.1.0`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
+Clean-room implementation (`0.6.0`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
 
 ## What it does
 
@@ -12,15 +12,18 @@ Early clean-room implementation (`0.1.0`). Windows is the primary tested platfor
   - green leaf: Eco,
   - blue balanced strokes: Normal,
   - orange lightning bolt: Max.
-- Left-clicking the tray icon opens a menu with the three modes; the detected current mode is checked.
+- **Left-clicking the tray icon opens a flyout panel** anchored to the tray edge (EarTrumpet-style, positioned through the documented `Shell_NotifyIconGetRect`): three mode cards with the effective state highlighted, a live battery + CPU status line (updated at most 1–2 Hz and only while the panel is visible), quick switches for Agent mode and Keep screen on, and buttons for Settings, Widget and Display off. The panel closes on focus loss, Escape or a repeated tray click. **Right-clicking keeps the classic menu** as the power-user fallback — and as the fully screen-reader-accessible path, because Windows renders native menus accessibly by itself.
+- Tracks the machine honestly: an external power-scheme change (another tool, Windows itself) is detected within about two seconds through the documented registry notification on the power-schemes key, and every surface shows the *effective* state — effective overlay plus energy-saver engagement — not merely the last click.
 - Switches power mode in one click; latency-sensitive Windows power calls run in-process and off the UI thread.
-- Offers two independent, persistent power toggles in the tray menu and in the widget's compact second row:
+- Offers two independent, persistent power toggles in the tray menu, in the panel and in the widget's compact second row:
   - **Agent mode** — the system never sleeps: neither on idle nor when the laptop lid is closed. GUI applications and agents keep working; the display is still allowed to power off, which is a power-saving feature, not a bug.
   - **Keep screen on** — the display never powers down on idle. No persistent system settings are written for this toggle at all.
-- **Turn off display now** menu item and widget chip: blanks the monitor immediately while everything keeps running.
-- Manages the Windows **power button action** (Settings → Power button action): Do nothing, Display off, Sleep, Shut down, or System default — with the same capture-originals-first crash-safety choreography as agent mode.
-- Optionally configures an existing **ThrottleStop** installation for invisible start (Settings → Configure ThrottleStop for invisible start). ThrottleStop is never downloaded or bundled; the configuration of the user's own install requires one consented UAC elevation per run.
-- Provides an optional frameless floating widget with three mode buttons. It can be dragged, hidden with its close button or a double-click, and remembers its position in the TOML config. The widget does not consume a taskbar slot and uses normal window z-order by default; `widget_always_on_top` is available for users who explicitly want it above other windows.
+- **Turn off display now** menu item, panel button and widget chip: blanks the monitor immediately while everything keeps running.
+- A full **settings window** (no TOML editing required): autostart, language, per-mode energy-saver and brightness preferences, power-button action, agent/display toggles, widget options, ThrottleStop companion status, a hooks editor and the about box. Changes apply instantly and are written to the config; hand-editing the TOML alongside is supported — the file is watched and re-read live.
+- **English and Russian UI** with automatic system-locale detection and a manual override in settings. Cyrillic renders through the system Segoe UI font, which is already on every Windows machine.
+- Manages the Windows **power button action**: Do nothing, Display off, Sleep, Shut down, or System default — with the same capture-originals-first crash-safety choreography as agent mode.
+- Optionally configures an existing **ThrottleStop** installation for invisible start. ThrottleStop is never downloaded or bundled; the configuration of the user's own install requires one consented UAC elevation per run.
+- Provides an optional frameless floating widget with three mode buttons. It can be dragged by any point of its background plate, hidden with its close button or a double-click, and remembers its position in the TOML config. The widget does not consume a taskbar slot and uses normal window z-order by default; `widget_always_on_top` is available for users who explicitly want it above other windows. The widget's controls are exposed to screen readers through accesskit (measured UIA tree: window plus all buttons).
 - Can start with the operating system at user level:
   - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
   - Linux: XDG autostart `.desktop` file.
@@ -161,12 +164,17 @@ a real, easy-to-miss requirement:
    zstd-compressed pacman packages) and caches the downloaded packages, so
    re-running it is cheap. It is exactly the setup used on the development
    machine; the precise package versions and runtime DLL dependency analysis
-   are recorded in `AGENT_LOG.md`.
+   are recorded in `AGENT_LOG.md`. The script also compiles the tiny
+   passthrough preprocessor shim (`scripts/rcpp-shim.rs`) that GNU `windres`
+   needs on a machine without a C compiler so the Windows version resource
+   (file properties → Details) can be embedded; without it the build still
+   succeeds, just without version metadata.
 
 3. Build with both cargo and the binutils on `PATH`:
 
    ```powershell
-   $env:PATH = "$env:USERPROFILE\.cargo\bin;" +
+   $env:PATH = "$PWD\target\tools\rcpp-shim;" +
+     "$env:USERPROFILE\.cargo\bin;" +
      "$PWD\target\tools\msys2-binutils\extracted\mingw64\bin;" +
      $env:PATH
    cargo build --release
@@ -306,17 +314,19 @@ Notes:
 - Energy-saver synchronization writes through an undocumented WNF state publication. It is the same mechanism the Quick Settings tile performs and is field-proven by G-Helper, but Microsoft may change it without notice; a failure is logged and never breaks mode switching itself. The documented `GetSystemPowerStatus` `SystemStatusFlag` does not reflect modern energy-saver engagement on AC power (measured on the validation machine), so the product reads the registry override and the kernel effective-state channel instead.
 - The energy-saver effect of Eco depends on the machine's own energy-saver configuration (brightness weight, etc.); power-mode only flips the system state, it does not define what energy saver does.
 - Measured idle memory on the Windows validation machine was marginal: 50.09 MiB private memory (82.8 MiB working set), slightly above the strict 50 MiB product target even though idle CPU measured zero. This is documented transparently in `AGENT_LOG.md`.
+- Accessibility is deliberately layered: the widget exposes its full control tree to screen readers through accesskit (measured), while the flyout panel and settings window are egui *child viewports*, for which eframe 0.38 initializes no accessibility adapter at all (`init_accesskit` runs for the root viewport only — verified in the framework source). Every panel and settings function is therefore duplicated in the native tray menu, which Windows itself renders accessibly; screen-reader users lose no functionality, only the custom-window presentation.
+- The PowerMode schemes are faithful custom copies, not byte-identical clones of stock Windows schemes (stock Balanced for example keeps a different brightness); an external switch to a foreign scheme is shown honestly as a custom state.
 
 ## Roadmap
 
 - Runtime validation on one or more Linux distributions.
 - Optional native Windows notifications for failed switches.
 - More detailed power/battery statistics without compromising the idle-resource budget.
-- Optional localization.
+- Further UI languages (the localization infrastructure is data-driven).
 
 ## Русский раздел
 
-`power-mode` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. На Windows она переключает и классическую схему питания, и современный ползунок Windows 11 через `powrprof`, без драйверов и прав администратора; оставшиеся `powercfg`/hook-процессы скрыты флагом `CREATE_NO_WINDOW`. На Linux используется `powerprofilesctl`. Два независимых переключателя: **Agent mode** — система не спит ни по простою, ни при закрытии крышки (`SetThreadExecutionState` + persistent `LIDACTION=0` с восстановлением исходных значений при выключении), **Keep screen on** — экран никогда не гаснет; оба сохраняются в конфиге и восстанавливаются при старте. Пункт **Turn off display now** гасит монитор немедленно, не прерывая работу. Подменю **Settings → Power button action** управляет действием кнопки питания Windows (ничего не делать / выключить экран / сон / завершение работы / системное значение) с тем же протоколом capture-backup-restore, что и у крышки; перехват самого нажатия и мультикликов невозможен в userspace — управляется только документированное действие power manager. Пункт **Settings → Configure ThrottleStop for invisible start** настраивает уже установленный пользователем ThrottleStop на невидимый запуск (биты `0x80`/`0x800` масок `Options1..4`, проверено на ThrottleStop 9.7); сам ThrottleStop никогда не скачивается и не распространяется, а операция выполняется короткоживущим elevated-хелпером через ShellExecute `runas` — одно интерактивное согласие UAC на запуск, без обходов UAC. Виджет не занимает место в таскбаре и по умолчанию не находится поверх окон (`widget_always_on_top` включается вручную). Переключение режимов также синхронизирует системное энергосбережение Windows 11: **Eco** включает его, **Max** выключает, **Normal** не трогает вовсе; применение происходит один раз при успешном переключении режима и никогда не перезаписывает ручной выбор пользователя до следующего переключения (настройка — `es_preference` в `[modes.*]`). Запись использует недокументированный WNF-механизм — тот же, что и плитка быстрых настроек Windows; риски и каналы чтения документированы в `AGENT_LOG.md`. Сборка: `cargo build --release`, запуск: `target\release\power-mode.exe`. Подробности измерений и ограничений — в `AGENT_LOG.md`.
+`power-mode` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. Левый клик по иконке открывает **флаяут-панель** у трея: карточки трёх режимов с подсветкой эффективного состояния, живая строка батареи и CPU, быстрые тумблеры, кнопки настроек и виджета; правый клик — классическое меню. Полное **окно настроек** избавляет от правки TOML (хотя ручная правка поддерживается — файл отслеживается и перечитывается на живую). Интерфейс на русском и английском с автоопределением системной локали. На Windows утилита переключает и классическую схему питания, и современный ползунок Windows 11 через `powrprof`, без драйверов и прав администратора; оставшиеся `powercfg`/hook-процессы скрыты флагом `CREATE_NO_WINDOW`. На Linux используется `powerprofilesctl`. Два независимых переключателя: **Агент-режим** — система не спит ни по простою, ни при закрытии крышки (`SetThreadExecutionState` + persistent `LIDACTION=0` и `STANDBYIDLE=0` с восстановлением исходных значений при выключении), **Keep screen on** — экран никогда не гаснет; оба сохраняются в конфиге и восстанавливаются при старте. Кнопка **выключения экрана** гасит монитор немедленно, не прерывая работу. Секция **Кнопка питания** управляет действием кнопки питания Windows с тем же протоколом capture-backup-restore, что и у крышки; перехват самого нажатия невозможен в userspace — управляется только документированное действие power manager. Секция **ThrottleStop** настраивает уже установленный пользователем ThrottleStop на невидимый запуск (биты `0x80`/`0x800` масок `Options1..4`, проверено на ThrottleStop 9.7); сам ThrottleStop никогда не скачивается и не распространяется, а операция выполняется короткоживущим elevated-хелпером через ShellExecute `runas` — одно интерактивное согласие UAC на запуск, без обходов UAC. Виджет не занимает место в таскбаре, перетаскивается за любую точку фона и по умолчанию не находится поверх окон (`widget_always_on_top` включается вручную). Переключение режимов также синхронизирует системное энергосбережение Windows 11: **Eco** включает его, **Max** выключает, **Normal** не трогает вовсе; применение происходит один раз при успешном переключении режима и никогда не перезаписывает ручной выбор пользователя до следующего переключения (настройка — `es_preference` в `[modes.*]`). Запись использует недокументированный WNF-механизм — тот же, что и плитка быстрых настроек Windows; риски и каналы чтения документированы в `AGENT_LOG.md`. Сборка: `cargo build --release`, запуск: `target\release\power-mode.exe`. Подробности измерений и ограничений — в `AGENT_LOG.md`.
 
 ## License
 

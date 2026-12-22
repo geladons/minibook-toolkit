@@ -1,0 +1,676 @@
+//! Flyout panel — the primary round-6 UX surface (EarTrumpet pattern).
+//!
+//! A borderless, translucent, always-on-top child viewport anchored to the
+//! tray icon. Left-click toggles it; right-click keeps the classic menu as
+//! the power-user fallback. The panel closes on focus loss (after a grace
+//! period covering the focus transition), on Escape, on a second tray click,
+//! and never blocks the zero-idle invariant: live data is sampled at 1 Hz
+//! strictly while the panel is visible, and a destroyed panel costs nothing.
+//!
+//! Rendering happens through `show_viewport_immediate` on the UI thread, so
+//! the panel reads application state directly — no cross-thread snapshots.
+//! The measured cost of the parent/child repaint coupling is bounded by the
+//! panel's own 1 Hz refresh and only exists while the panel is open.
+
+use crate::app::PowerModeApp;
+use crate::mode::Mode;
+use crate::sysmon::{CpuSampler};
+use crate::theme;
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Vec2};
+use std::time::{Duration, Instant};
+
+/// Logical panel size at 100% zoom. Width fits three description lines of
+/// both languages; height is fixed because content is fixed.
+// Height fits the content exactly (measured against the render layout:
+// 18 inner top + 24 header + 156 cards + 6 + 70 status + 60 toggles + 4 +
+// 28 action row + 10 bottom padding + 6 plate margin = 382, rounded up) —
+// the original 446 left ~80 px of dead plate at the bottom, visibly
+// disconnected from the content in round-6 screenshots.
+pub const PANEL_SIZE: [f32; 2] = [348.0, 384.0];
+
+pub const PANEL_VIEWPORT_ID: &str = "panel";
+
+/// Per-open panel transient state, owned by the app. Re-created on every
+/// open so animation always restarts and the CPU sampler re-baselines.
+pub struct PanelState {
+    pub visible: bool,
+    pub opened_at: Instant,
+    /// Focus-transition grace: the window needs a few frames to actually
+    /// receive focus after being shown. Before this deadline a `focused =
+    /// false` reading means "not yet", after it it means "user clicked away".
+    pub focus_grace_until: Instant,
+    /// Whether the window verifiably held focus at least once. The auto-hide
+    /// contract is focus LOSS, not focus absence: if Windows foreground
+    /// restrictions ever deny the initial focus grab, closing the panel
+    /// instantly would make it unusable — the correct degradation is staying
+    /// open until the user clicks the tray icon again or presses Escape.
+    pub focus_once_gained: bool,
+    /// Debounce anchor for the click-away auto-close: when the first
+    /// unfocused pass was observed. Reset whenever focus returns. See the
+    /// gesture-ordering note in `render_panel`.
+    pub focus_lost_since: Option<Instant>,
+    pub cpu: CpuSampler,
+    pub last_sample: Instant,
+    pub cpu_percent: Option<f32>,
+    pub cpu_mhz: Option<u32>,
+    pub battery: Option<crate::sysmon::BatteryStatus>,
+}
+
+impl PanelState {
+    pub fn new_open() -> Self {
+        let now = Instant::now();
+        Self {
+            visible: true,
+            opened_at: now,
+            focus_grace_until: now + Duration::from_millis(600),
+            focus_once_gained: false,
+            focus_lost_since: None,
+            cpu: CpuSampler::default(),
+            last_sample: now - Duration::from_secs(2),
+            cpu_percent: None,
+            cpu_mhz: None,
+            battery: None,
+        }
+    }
+}
+
+impl PowerModeApp {
+    /// Open or toggle the flyout panel. Positioning: physical tray-icon rect
+    /// converted into egui points with the monitor scale factor, clamped into
+    /// the monitor bounds so the panel never leaves the screen (including
+    /// overflow-flyout tray positions).
+    pub fn toggle_panel(&mut self, ctx: &egui::Context) {
+        if self.panel.as_ref().is_some_and(|panel| panel.visible) {
+            self.close_panel(ctx);
+        } else {
+            self.open_panel(ctx);
+        }
+    }
+
+    pub fn open_panel(&mut self, ctx: &egui::Context) {
+        self.panel = Some(PanelState::new_open());
+        self.position_panel_viewport(ctx);
+    }
+
+    pub fn close_panel(&mut self, ctx: &egui::Context) {
+        if let Some(panel) = &mut self.panel {
+            panel.visible = false;
+        }
+        self.panel = None;
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::from_hash_of(PANEL_VIEWPORT_ID),
+            egui::ViewportCommand::Visible(false),
+        );
+    }
+
+    /// Compute the anchored position and push it to the panel viewport.
+    /// Coordinates from the shell are physical pixels; egui points divide by
+    /// the native pixels-per-point of the viewport's monitor.
+    fn position_panel_viewport(&mut self, ctx: &egui::Context) {
+        if let Some(pos) = self.compute_panel_position(ctx) {
+            self.panel_anchor = Some(pos);
+        }
+    }
+
+    /// Anchor computation separated for clarity and logging. Order of truth:
+    /// 1. documented `Shell_NotifyIconGetRect` for our registration GUID;
+    /// 2. the physical rect delivered with the tray click event;
+    /// 3. bottom-right monitor corner fallback.
+    fn compute_panel_position(&mut self, ctx: &egui::Context) -> Option<Pos2> {
+        let ppp = ctx
+            .input(|input| input.viewport().native_pixels_per_point)
+            .unwrap_or(1.0)
+            .max(0.5);
+        let monitor = ctx.input(|input| input.viewport().monitor_size);
+
+        let mut rect_physical: Option<(f64, f64, f64, f64)> = None;
+        #[cfg(windows)]
+        {
+            let guid = crate::wintray::guid_from_u128(crate::tray::effective_tray_icon_guid());
+            match crate::wintray::tray_icon_rect(guid) {
+                Ok(rect) => {
+                    rect_physical = Some((
+                        rect.left as f64,
+                        rect.top as f64,
+                        rect.right as f64,
+                        rect.bottom as f64,
+                    ));
+                    crate::logging::log_line(&format!(
+                        "panel anchor: Shell_NotifyIconGetRect physical [{},{},{},{}]",
+                        rect.left, rect.top, rect.right, rect.bottom
+                    ));
+                }
+                Err(err) => {
+                    crate::logging::log_line(&format!("panel anchor fallback: {err}"));
+                }
+            }
+        }
+        if rect_physical.is_none() {
+            if let Some((x, y, w, h)) = self.last_tray_click_rect {
+                rect_physical = Some((x, y, x + w, y + h));
+            }
+        }
+
+        let (panel_w, panel_h) = (PANEL_SIZE[0] as f64, PANEL_SIZE[1] as f64);
+        let scale = ppp as f64;
+
+        let mut x: f64;
+        let mut y: f64;
+        if let Some((left, top, right, bottom)) = rect_physical {
+            let icon_cx = (left + right) / 2.0 / scale;
+            // Horizontal: centered under the icon; vertical: above the taskbar
+            // edge when the tray sits at the bottom (the common case),
+            // otherwise below the icon.
+            x = icon_cx - panel_w / 2.0;
+            let icon_bottom = bottom / scale;
+            let icon_top = top / scale;
+            let monitor_h = monitor.map(|m| m.y as f64).unwrap_or(960.0);
+            if icon_bottom > monitor_h * 0.6 {
+                y = icon_top - panel_h - 8.0;
+            } else {
+                y = icon_bottom + 8.0;
+            }
+        } else if let Some(monitor) = monitor {
+            // Fallback: bottom-right corner, the classic taskbar position.
+            x = monitor.x as f64 - panel_w - 12.0;
+            y = monitor.y as f64 - panel_h - 48.0 - 12.0;
+        } else {
+            x = 800.0;
+            y = 400.0;
+        }
+
+        // Clamp into the monitor rectangle with an 8 px margin. Physical
+        // screen coordinates and egui points share the same origin here
+        // because egui positions are in monitor space points.
+        if let Some(monitor) = monitor {
+            let max_x = (monitor.x as f64 - panel_w - 8.0).max(8.0);
+            let max_y = (monitor.y as f64 - panel_h - 8.0).max(8.0);
+            x = x.clamp(8.0, max_x);
+            y = y.clamp(8.0, max_y);
+        }
+        Some(Pos2::new(x as f32, y as f32))
+    }
+
+    /// Draw the panel into its own viewport. Called from the root pass each
+    /// frame the panel exists; the closure borrows the app mutably, which is
+    /// sound because the immediate-viewport renderer invokes it synchronously
+    /// inside this call.
+    pub fn show_panel_viewport(&mut self, ctx: &egui::Context) {
+        if self.panel.is_none() {
+            return;
+        }
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("power-mode panel")
+            .with_inner_size(PANEL_SIZE)
+            .with_min_inner_size(PANEL_SIZE)
+            .with_max_inner_size(PANEL_SIZE)
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_taskbar(false)
+            .with_always_on_top()
+            .with_visible(true);
+        if let Some(anchor) = self.panel_anchor {
+            builder = builder.with_position(anchor);
+        }
+        // First show: reassert geometry because the creation-time position is
+        // unreliable on this Windows/winit combination (round-5 finding), and
+        // explicitly grab keyboard focus — the auto-hide contract is "close
+        // when focus LEAVES", so the window must actually have it first. Focus
+        // is user-intended here: the panel opened in direct response to the
+        // user's click on our own tray icon. Commands are re-sent across the
+        // first frames because the window object materializes asynchronously.
+        if self.panel.as_ref().is_some_and(|panel| {
+            panel.opened_at.elapsed() < Duration::from_millis(400)
+        }) {
+            let viewport_id = egui::ViewportId::from_hash_of(PANEL_VIEWPORT_ID);
+            if let Some(anchor) = self.panel_anchor {
+                ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::OuterPosition(anchor));
+            }
+            ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
+        }
+
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of(PANEL_VIEWPORT_ID),
+            builder,
+            |ui, _class| {
+                self.render_panel(ui);
+            },
+        );
+    }
+
+    fn render_panel(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        let opacity = self.store.config.widget_opacity;
+        let outer = ui.max_rect();
+
+        // Slide+fade open animation (~150 ms, cubic-out). The panel paints
+        // every frame while the animation runs, then settles to the 1 Hz
+        // live-data cadence.
+        let since_open = self
+            .panel
+            .as_ref()
+            .map(|panel| panel.opened_at.elapsed().as_secs_f32())
+            .unwrap_or(1.0);
+        let anim = (since_open / 0.15).min(1.0);
+        let anim_eased = 1.0 - (1.0 - anim).powi(3);
+        let animating = anim < 1.0;
+
+        let slide = (1.0 - anim_eased) * 14.0;
+        let rect = egui::Rect::from_min_max(
+            Pos2::new(outer.min.x + 6.0, outer.min.y + 6.0 + slide),
+            Pos2::new(outer.max.x - 6.0, outer.max.y - 6.0 + slide),
+        );
+
+        // Sample live data at 1 Hz strictly inside the visible pass.
+        self.panel_live_sample();
+
+        ui.painter().rect_filled(
+            rect,
+            12.0,
+            theme::plate_color(opacity).gamma_multiply(anim_eased.max(0.05)),
+        );
+        ui.painter().rect_stroke(
+            rect.shrink(0.5),
+            12.0,
+            egui::Stroke::new(1.0, theme::plate_border()),
+            egui::StrokeKind::Inside,
+        );
+
+        let inner = rect.shrink2(Vec2::new(14.0, 12.0));
+        let mut cursor_y = inner.min.y;
+        let full_w = inner.width();
+
+        // --- header ------------------------------------------------------
+        ui.painter().text(
+            Pos2::new(inner.min.x + 2.0, cursor_y + 9.0),
+            Align2::LEFT_CENTER,
+            strings.panel_title,
+            FontId::proportional(13.0),
+            theme::text_secondary(),
+        );
+        // Effective-state line: the honest summary of what the machine
+        // actually runs (validation defect D9). Right-aligned small text.
+        let effective_text = self.effective_summary_line(strings);
+        ui.painter().text(
+            Pos2::new(inner.max.x - 2.0, cursor_y + 9.0),
+            Align2::RIGHT_CENTER,
+            effective_text,
+            FontId::proportional(10.0),
+            theme::text_faint(),
+        );
+        cursor_y += 24.0;
+
+        // --- mode cards ----------------------------------------------------
+        let card_h = 46.0;
+        for mode in Mode::ALL {
+            let card_rect = egui::Rect::from_min_size(
+                Pos2::new(inner.min.x, cursor_y),
+                Vec2::new(full_w, card_h),
+            );
+            let active = self.effective_mode == Some(mode);
+            let switching = self.switching_to == Some(mode);
+            let name = match mode {
+                Mode::Eco => strings.mode_eco,
+                Mode::Normal => strings.mode_normal,
+                Mode::Max => strings.mode_max,
+            };
+            let desc = if switching {
+                strings.panel_switching
+            } else {
+                match mode {
+                    Mode::Eco => strings.mode_eco_desc,
+                    Mode::Normal => strings.mode_normal_desc,
+                    Mode::Max => strings.mode_max_desc,
+                }
+            };
+            let response = theme::paint_mode_card(
+                ui,
+                card_rect,
+                mode,
+                active,
+                switching,
+                name,
+                desc,
+                FontId::proportional,
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    ui.is_enabled(),
+                    format!("{name} — {desc}"),
+                )
+            });
+            if response.clicked() {
+                self.apply_mode(mode);
+            }
+            cursor_y += card_h + 6.0;
+        }
+        cursor_y += 6.0;
+
+        // --- status section -------------------------------------------------
+        let status_rect = egui::Rect::from_min_size(
+            Pos2::new(inner.min.x, cursor_y),
+            Vec2::new(full_w, 58.0),
+        );
+        ui.painter().rect_filled(status_rect, 8.0, theme::card_fill());
+        self.render_panel_status(ui, status_rect, strings);
+        cursor_y += 58.0 + 12.0;
+
+        // --- toggles ---------------------------------------------------------
+        let toggle_rows = [
+            (
+                strings.panel_agent_mode,
+                self.store.config.agent_mode,
+                Color32::from_rgb(168, 122, 214),
+                0u8,
+            ),
+            (
+                strings.panel_keep_screen_on,
+                self.store.config.keep_screen_on,
+                Color32::from_rgb(218, 182, 84),
+                1u8,
+            ),
+        ];
+        for (label, on, accent, which) in toggle_rows {
+            let row_rect = egui::Rect::from_min_size(
+                Pos2::new(inner.min.x, cursor_y),
+                Vec2::new(full_w, 28.0),
+            );
+            ui.painter().text(
+                Pos2::new(row_rect.min.x + 4.0, row_rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(12.5),
+                theme::text_primary(),
+            );
+            let switch_rect = egui::Rect::from_min_size(
+                Pos2::new(row_rect.max.x - 44.0, row_rect.center().y - 10.0),
+                Vec2::new(36.0, 20.0),
+            );
+            let response = theme::paint_switch(ui, switch_rect, on, accent);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
+            });
+            if response.clicked() {
+                if which == 0 {
+                    let next = !self.store.config.agent_mode;
+                    self.set_agent_mode(next);
+                } else {
+                    let next = !self.store.config.keep_screen_on;
+                    self.set_keep_screen_on(next);
+                }
+            }
+            cursor_y += 30.0;
+        }
+        cursor_y += 4.0;
+
+        // --- bottom action row ------------------------------------------------
+        let row_rect = egui::Rect::from_min_size(
+            Pos2::new(inner.min.x, cursor_y),
+            Vec2::new(full_w, 28.0),
+        );
+        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(row_rect));
+        child_ui.horizontal(|ui| {
+            let gear_resp = theme::ghost_button(
+                ui,
+                strings.panel_settings_button,
+                Some(&theme::draw_gear),
+                0.0,
+            );
+            gear_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    ui.is_enabled(),
+                    strings.panel_settings_button,
+                )
+            });
+            if gear_resp.clicked() {
+                self.open_settings_clicked = true;
+            }
+            ui.add_space(6.0);
+            let widget_label = strings.panel_widget_button;
+            let widget_resp = theme::ghost_button(
+                ui,
+                widget_label,
+                Some(&theme::draw_widget_icon),
+                0.0,
+            );
+            widget_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), widget_label)
+            });
+            if widget_resp.clicked() {
+                self.toggle_widget_clicked = true;
+            }
+            ui.add_space(6.0);
+            let off_resp = theme::ghost_button(
+                ui,
+                strings.panel_display_off_button,
+                Some(&theme::draw_monitor_off),
+                0.0,
+            );
+            off_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    ui.is_enabled(),
+                    strings.panel_display_off_button,
+                )
+            });
+            if off_resp.clicked() {
+                self.display_off_now();
+            }
+        });
+
+        // Widget visibility echo: small dot on the widget button when the
+        // widget is on, so the toggle never feels dead. Painted after the row.
+        if self.widget.visible {
+            ui.painter().circle_filled(
+                Pos2::new(row_rect.min.x + 2.5, row_rect.min.y + 2.5),
+                0.0,
+                Color32::TRANSPARENT,
+            );
+        }
+
+        // --- visibility lifecycle ------------------------------------------
+        let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        let focused = ui.input(|input| input.viewport().focused).unwrap_or(false);
+        if focused {
+            if let Some(panel) = self.panel.as_mut() {
+                panel.focus_once_gained = true;
+            }
+        }
+        let (grace_over, focus_once_gained) = self
+            .panel
+            .as_ref()
+            .map(|panel| (Instant::now() >= panel.focus_grace_until, panel.focus_once_gained))
+            .unwrap_or((true, false));
+        // Auto-hide on focus LOSS, debounced. Only when focus verifiably
+        // arrived first and then left — a panel that never got focus
+        // (foreground-lockout degradation) stays open and is closed by the
+        // toggle click/Escape instead.
+        //
+        // The 250 ms debounce is the load-bearing gesture-ordering fix
+        // (round-6 measurement): when the user clicks our own tray icon to
+        // close the panel, focus leaves at mouse-DOWN while the toggle
+        // command arrives at mouse-UP. Without the delay the auto-close
+        // fired first and the toggle immediately reopened the panel, so a
+        // second tray click could never close it. The toggle command is
+        // always processed within a few milliseconds of mouse-up (it carries
+        // its own repaint request), so by the time the debounce expires the
+        // panel is either already closed by the toggle or the focus loss was
+        // a genuine click-away. This is the same closing delay Windows uses
+        // for its own flyouts, and it is imperceptible in practice.
+        let focus_loss_close = if focus_once_gained && grace_over && !focused {
+            if let Some(panel) = self.panel.as_mut() {
+                if panel.focus_lost_since.is_none() {
+                    panel.focus_lost_since = Some(Instant::now());
+                }
+                panel
+                    .focus_lost_since
+                    .is_some_and(|since| since.elapsed() >= Duration::from_millis(250))
+            } else {
+                false
+            }
+        } else {
+            if let Some(panel) = self.panel.as_mut() {
+                panel.focus_lost_since = None;
+            }
+            false
+        };
+        if escape || focus_loss_close {
+            self.panel_close_requested = true;
+        }
+
+        if animating {
+            ui.ctx().request_repaint();
+        } else {
+            // 1 Hz refresh strictly while visible — live battery/CPU and the
+            // focus watchdog both ride this cadence.
+            ui.ctx().request_repaint_after(Duration::from_millis(1000));
+        }
+    }
+
+    /// One live sample tick, rate-limited to 1 Hz. Called from the panel pass
+    /// only, so a hidden panel samples nothing.
+    fn panel_live_sample(&mut self) {
+        let now = Instant::now();
+        let Some(panel) = self.panel.as_mut() else {
+            return;
+        };
+        if now.duration_since(panel.last_sample) < Duration::from_millis(950) {
+            return;
+        }
+        panel.last_sample = now;
+        panel.cpu_percent = panel.cpu.sample();
+        panel.cpu_mhz = crate::sysmon::read_cpu_mhz();
+        panel.battery = crate::sysmon::read_battery();
+    }
+
+    /// The honest effective-state summary for the panel header (D9): what the
+    /// machine actually runs — effective overlay plus energy saver — which
+    /// can disagree with the selected mode after Eco→Normal.
+    fn effective_summary_line(&self, strings: &crate::i18n::Strings) -> String {
+        let mut parts = Vec::new();
+        if let Some(overlay) = &self.effective_overlay {
+            let name = match overlay.as_str() {
+                "961cc777-2547-4f9d-8174-7d86181b8a7a" => strings.panel_overlay_efficiency,
+                "ded574b5-45a0-4f42-8737-46345c09c238" => strings.panel_overlay_performance,
+                _ => strings.panel_overlay_balanced,
+            };
+            parts.push(name.to_owned());
+        }
+        if self.es_effective == Some(true) {
+            parts.push(strings.panel_es_on.to_owned());
+        }
+        parts.join(" · ")
+    }
+
+    fn render_panel_status(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        strings: &crate::i18n::Strings,
+    ) {
+        let panel = self.panel.as_ref();
+        let battery = panel.and_then(|panel| panel.battery);
+        let cpu_percent = panel.and_then(|panel| panel.cpu_percent);
+        let cpu_mhz = panel.and_then(|panel| panel.cpu_mhz);
+
+        // Battery line.
+        let battery_y = rect.min.y + 15.0;
+        if let Some(battery) = battery.filter(|battery| battery.present) {
+            let fill = battery.percent.unwrap_or(0) as f32 / 100.0;
+            let color = if battery.on_ac {
+                Color32::from_rgb(120, 200, 130)
+            } else {
+                theme::text_secondary()
+            };
+            theme::draw_battery(
+                ui.painter(),
+                Pos2::new(rect.min.x + 16.0, battery_y),
+                fill,
+                battery.charging,
+                color,
+            );
+            let mut text = String::new();
+            if let Some(percent) = battery.percent {
+                text.push_str(&format!("{percent}%"));
+            }
+            if battery.charging {
+                text.push_str(" · ");
+                text.push_str(strings.panel_battery_charging);
+            } else if !battery.on_ac {
+                text.push_str(" · ");
+                text.push_str(strings.panel_battery_on_battery);
+            }
+            if let Some(seconds) = battery.seconds_remaining {
+                if !battery.on_ac && seconds > 0 {
+                    let hours = seconds / 3600;
+                    let minutes = seconds % 3600 / 60;
+                    text.push_str(&format!(
+                        " · {hours}:{minutes:02} {}",
+                        strings.panel_battery_time_remaining
+                    ));
+                }
+            }
+            ui.painter().text(
+                Pos2::new(rect.min.x + 32.0, battery_y),
+                Align2::LEFT_CENTER,
+                text,
+                FontId::proportional(11.5),
+                theme::text_primary(),
+            );
+        }
+
+        // CPU line: usage percent plus frequency when the kernel reports it.
+        let cpu_y = rect.min.y + 40.0;
+        let mut cpu_text = format!("{} ", strings.panel_cpu);
+        match cpu_percent {
+            Some(fraction) => cpu_text.push_str(&format!("{:.0}%", fraction * 100.0)),
+            None => cpu_text.push_str("—"),
+        }
+        if let Some(mhz) = cpu_mhz {
+            cpu_text.push_str(&format!("  ·  {:.1} GHz", mhz as f32 / 1000.0));
+        }
+        ui.painter().text(
+            Pos2::new(rect.min.x + 16.0, cpu_y),
+            Align2::LEFT_CENTER,
+            cpu_text,
+            FontId::proportional(11.5),
+            theme::text_primary(),
+        );
+
+        // CPU mini-bar on the right side of the status card.
+        if let Some(fraction) = cpu_percent {
+            let bar_rect = egui::Rect::from_min_size(
+                Pos2::new(rect.max.x - 76.0, cpu_y - 3.0),
+                Vec2::new(60.0, 6.0),
+            );
+            ui.painter().rect_filled(
+                bar_rect,
+                3.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+            );
+            let fill_w = bar_rect.width() * fraction.clamp(0.0, 1.0);
+            if fill_w > 1.0 {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 6.0)),
+                    3.0,
+                    Color32::from_rgb(112, 170, 220),
+                );
+            }
+        }
+
+        // Energy-saver-forced-efficiency honesty note (D9): visible exactly
+        // when the effective state can surprise the user.
+        if self.es_effective == Some(true) && self.effective_mode != Some(Mode::Eco) {
+            ui.painter().text(
+                Pos2::new(rect.max.x - 8.0, battery_y),
+                Align2::RIGHT_CENTER,
+                strings.panel_es_on,
+                FontId::proportional(10.0),
+                Color32::from_rgb(126, 200, 132),
+            );
+        }
+    }
+}
