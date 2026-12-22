@@ -1,5 +1,9 @@
 # power-mode
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform: Windows · Linux](https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-lightgrey.svg)](#status)
+[![Rust: edition 2021](https://img.shields.io/badge/rust-edition%202021-orange.svg)](#stack)
+
 A lightweight, user-level Windows and Linux tray utility for switching between three power modes: **Eco**, **Normal** and **Max**.
 
 ## Status
