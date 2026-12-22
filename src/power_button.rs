@@ -26,7 +26,9 @@ use std::collections::BTreeMap;
 /// User-facing power-button actions supported by the product.
 ///
 /// The numeric indices are Windows' documented `PBUTTONACTION` values.
-/// Hibernate is deliberately not exposed in round 4; System Default is a
+/// Hibernate (index 2) was verified writeable through powercfg on the round-7
+/// machine — unlike the lid close action, `PBUTTONACTION` accepts the full
+/// 0–4 range including hibernate and display-off. System Default is a
 /// restore/not-managed state rather than a `powercfg` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +37,7 @@ pub enum PowerButtonAction {
     DoNothing,
     DisplayOff,
     Sleep,
+    Hibernate,
     ShutDown,
 }
 
@@ -45,11 +48,12 @@ impl Default for PowerButtonAction {
 }
 
 impl PowerButtonAction {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::SystemDefault,
         Self::DoNothing,
         Self::DisplayOff,
         Self::Sleep,
+        Self::Hibernate,
         Self::ShutDown,
     ];
 
@@ -59,6 +63,7 @@ impl PowerButtonAction {
             Self::SystemDefault => None,
             Self::DoNothing => Some(0),
             Self::Sleep => Some(1),
+            Self::Hibernate => Some(2),
             Self::DisplayOff => Some(4),
             Self::ShutDown => Some(3),
         }
@@ -70,6 +75,7 @@ impl PowerButtonAction {
             Self::DoNothing => "Do nothing",
             Self::DisplayOff => "Display off",
             Self::Sleep => "Sleep",
+            Self::Hibernate => "Hibernate",
             Self::ShutDown => "Shut down",
         }
     }
@@ -80,6 +86,7 @@ impl PowerButtonAction {
             Self::DoNothing => "settings.power_button.do_nothing",
             Self::DisplayOff => "settings.power_button.display_off",
             Self::Sleep => "settings.power_button.sleep",
+            Self::Hibernate => "settings.power_button.hibernate",
             Self::ShutDown => "settings.power_button.shut_down",
         }
     }
@@ -137,20 +144,43 @@ pub fn capture_values(schemes: &[String]) -> (BTreeMap<String, [u32; 2]>, Vec<St
     (captured, errors)
 }
 
-/// Worker phase: write the selected action to both supply branches of every
-/// backup-covered scheme and reactivate the active scheme. Both branches are
-/// written so behavior does not depend on whether the charger is connected.
+/// True when either supply branch is managed (non-default). The backup/
+/// restore state machine treats the setting atomically per scheme: managed
+/// captures originals first, fully-unmanaged restores them.
+pub fn branches_managed(ac: PowerButtonAction, dc: PowerButtonAction) -> bool {
+    ac != PowerButtonAction::SystemDefault || dc != PowerButtonAction::SystemDefault
+}
+
+/// Worker phase: write the selected per-branch actions of every backup-
+/// covered scheme and reactivate the active scheme. Since round 7 the
+/// branches are independent: a branch set to System Default is never
+/// written, so the pre-existing system/user value survives there. The
+/// restore path still writes both branches back — safe because unmanaged
+/// branches never deviated from their backed-up originals.
 #[cfg(windows)]
-pub fn apply_action(schemes: &[String], action: PowerButtonAction) -> Result<(), String> {
+pub fn apply_action_branches(
+    schemes: &[String],
+    ac: PowerButtonAction,
+    dc: PowerButtonAction,
+) -> Result<(), String> {
     use crate::backend::windows as win;
 
-    let Some(index) = action.windows_index() else {
+    let ac_index = ac.windows_index();
+    let dc_index = dc.windows_index();
+    if ac_index.is_none() && dc_index.is_none() {
         return Err("system default is a restore operation, not a powercfg index".to_owned());
-    };
+    }
     let mut errors = Vec::new();
     for scheme in schemes {
-        if let Err(err) = win::write_power_button_action(scheme, index, index) {
-            errors.push(format!("write PBUTTONACTION={index} to {scheme}: {err}"));
+        if let Some(index) = ac_index {
+            if let Err(err) = win::write_power_button_action_ac(scheme, index) {
+                errors.push(format!("write PBUTTONACTION AC={index} to {scheme}: {err}"));
+            }
+        }
+        if let Some(index) = dc_index {
+            if let Err(err) = win::write_power_button_action_dc(scheme, index) {
+                errors.push(format!("write PBUTTONACTION DC={index} to {scheme}: {err}"));
+            }
         }
     }
     if let Err(err) = win::reactivate_active_scheme() {
@@ -211,8 +241,12 @@ pub fn capture_values(schemes: &[String]) -> (BTreeMap<String, [u32; 2]>, Vec<St
 }
 
 #[cfg(not(windows))]
-pub fn apply_action(schemes: &[String], action: PowerButtonAction) -> Result<(), String> {
-    let _ = (schemes, action);
+pub fn apply_action_branches(
+    schemes: &[String],
+    ac: PowerButtonAction,
+    dc: PowerButtonAction,
+) -> Result<(), String> {
+    let _ = (schemes, ac, dc);
     Err(unsupported())
 }
 
@@ -231,8 +265,17 @@ mod tests {
         assert_eq!(PowerButtonAction::SystemDefault.windows_index(), None);
         assert_eq!(PowerButtonAction::DoNothing.windows_index(), Some(0));
         assert_eq!(PowerButtonAction::Sleep.windows_index(), Some(1));
+        assert_eq!(PowerButtonAction::Hibernate.windows_index(), Some(2));
         assert_eq!(PowerButtonAction::DisplayOff.windows_index(), Some(4));
         assert_eq!(PowerButtonAction::ShutDown.windows_index(), Some(3));
+    }
+
+    #[test]
+    fn branches_managed_reflects_either_branch() {
+        assert!(!branches_managed(PowerButtonAction::SystemDefault, PowerButtonAction::SystemDefault));
+        assert!(branches_managed(PowerButtonAction::SystemDefault, PowerButtonAction::Sleep));
+        assert!(branches_managed(PowerButtonAction::Hibernate, PowerButtonAction::SystemDefault));
+        assert!(branches_managed(PowerButtonAction::Sleep, PowerButtonAction::Hibernate));
     }
 
     #[test]

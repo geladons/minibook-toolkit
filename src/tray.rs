@@ -55,7 +55,7 @@ pub enum TrayCommand {
     /// open. Triggers the focus-restoration watcher.
     TrayRightClick,
     /// Physical pixel rect of the tray icon as delivered with the click
-    /// event — fallback anchor for the panel.
+    /// event â€” fallback anchor for the panel.
     TrayLeftClickRect { x: f64, y: f64, w: f64, h: f64 },
     About,
     Exit,
@@ -74,7 +74,7 @@ struct PreparedTray {
     screen_item: CheckMenuItem,
     widget_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
-    power_button_items: [CheckMenuItem; 5],
+    power_button_items: [CheckMenuItem; 6],
     power_button_menu: Submenu,
     throttlestop_item: MenuItem,
     settings_menu: Submenu,
@@ -98,7 +98,7 @@ struct TrayParts {
     screen_item: CheckMenuItem,
     widget_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
-    power_button_items: [CheckMenuItem; 5],
+    power_button_items: [CheckMenuItem; 6],
     #[allow(dead_code)]
     power_button_menu: Submenu,
     #[allow(dead_code)]
@@ -175,11 +175,12 @@ impl PreparedTray {
             MenuItem::with_id("settings.open_window", strings.menu_open_settings, true, None);
         let open_config_item =
             MenuItem::with_id("settings.open_config", strings.menu_open_config, true, None);
-        let pb_labels: [(&str, PowerButtonAction); 5] = [
+        let pb_labels: [(&str, PowerButtonAction); 6] = [
             (strings.pb_system_default, PowerButtonAction::SystemDefault),
             (strings.pb_do_nothing, PowerButtonAction::DoNothing),
             (strings.pb_display_off, PowerButtonAction::DisplayOff),
             (strings.pb_sleep, PowerButtonAction::Sleep),
+            (strings.pb_hibernate, PowerButtonAction::Hibernate),
             (strings.pb_shut_down, PowerButtonAction::ShutDown),
         ];
         let power_button_items = PowerButtonAction::ALL.map(|action| {
@@ -276,8 +277,8 @@ impl PreparedTray {
     fn register(self, mode: Option<Mode>, lang: Lang) -> Result<TrayParts, String> {
         let strings = strings(lang);
         let tooltip = match mode {
-            Some(mode) => format!("power-mode — {mode}"),
-            None => format!("power-mode — {}", strings.mode_custom),
+            Some(mode) => format!("power-mode â€” {mode}"),
+            None => format!("power-mode â€” {}", strings.mode_custom),
         };
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(self.menu))
@@ -285,7 +286,7 @@ impl PreparedTray {
             .with_icon(self.icon)
             // Round-6 interaction model: LEFT click owns the flyout panel, so
             // the native menu must NOT open on left clicks. tray-icon defaults
-            // `menu_on_left_click` to true — with it, every left click entered
+            // `menu_on_left_click` to true â€” with it, every left click entered
             // the modal TrackPopupMenu nested loop and the panel never stood
             // a chance (measured in round-6 validation: popup window #32768
             // appeared instead of the panel, focus stranding on the invisible
@@ -380,7 +381,7 @@ impl TrayController {
     /// even for mode refreshes (see `update_mode`); on every platform it is
     /// the only correct way to rebuild menu item strings after a language
     /// change, because the shell/tray protocol has no string-update path.
-    /// Uses only platform-neutral machinery, so it is compiled everywhere —
+    /// Uses only platform-neutral machinery, so it is compiled everywhere â€”
     /// the round-6 linux check caught the stale `#[cfg(windows)]` gate when
     /// `rebuild_language` started calling it unconditionally.
     fn recreate(&mut self, mode: Option<Mode>) -> Result<(), String> {
@@ -419,8 +420,8 @@ impl TrayController {
             .map_err(|err| format!("update tray icon: {err}"))?;
         let strings = strings(self.lang);
         let tooltip = match mode {
-            Some(mode) => format!("power-mode — {mode}"),
-            None => format!("power-mode — {}", strings.mode_custom),
+            Some(mode) => format!("power-mode â€” {mode}"),
+            None => format!("power-mode â€” {}", strings.mode_custom),
         };
         parts
             .tray
@@ -458,15 +459,19 @@ impl TrayController {
         }
     }
 
-    pub fn update_power_button_action(&mut self, action: PowerButtonAction) {
-        self.power_button_action = action;
+    /// Update the power-button menu check state. `None` unchecks everything:
+    /// since round 7 the branches are configurable independently in the
+    /// settings window, and a divergent AC/battery pair has no honest
+    /// representation in a single-action menu.
+    pub fn update_power_button_action(&mut self, action: Option<PowerButtonAction>) {
+        self.power_button_action = action.unwrap_or(PowerButtonAction::SystemDefault);
         if let Some(parts) = &self.parts {
             for (item, item_action) in parts
                 .power_button_items
                 .iter()
                 .zip(PowerButtonAction::ALL.iter())
             {
-                item.set_checked(*item_action == action);
+                item.set_checked(Some(*item_action) == action);
             }
         }
     }
@@ -569,7 +574,7 @@ fn install_event_handlers(
                     let _ = position;
                 }
                 // tray-icon raises `Click` for BOTH WM_LBUTTONDOWN and
-                // WM_LBUTTONUP — acting on both toggles the panel open and
+                // WM_LBUTTONUP â€” acting on both toggles the panel open and
                 // instantly closed within a single physical click. Measured
                 // in round-6 validation: the anchor was resolved and then the
                 // panel was gone before its first frame. Windows tray

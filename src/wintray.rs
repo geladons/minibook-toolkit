@@ -77,7 +77,10 @@ extern "system" {
         tid: u32,
         flags: u32,
     ) -> *mut c_void;
-    fn GetMessageW(msg: *mut WinMsg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
+    // The message parameter is c_void rather than WinMsg so this declaration
+    // is type-identical to the lid monitor's GetMessageW (lid.rs): duplicate
+    // extern declarations of one symbol must not differ within a crate.
+    fn GetMessageW(msg: *mut c_void, hwnd: *mut c_void, min: u32, max: u32) -> i32;
     fn IsWindow(hwnd: *mut c_void) -> i32;
     fn EnumWindows(cb: extern "system" fn(*mut c_void, isize) -> i32, lparam: isize) -> i32;
     fn GetClassNameW(hwnd: *mut c_void, text: *mut u16, count: i32) -> i32;
@@ -198,7 +201,12 @@ pub fn start_foreground_tracking() {
             // thread's message queue; pumping is mandatory. No windows are
             // ever created here, so the loop only wakes for hook delivery.
             loop {
-                let rc = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+                let rc = GetMessageW(
+                    &mut msg as *mut WinMsg as *mut c_void,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                );
                 if rc <= 0 {
                     break;
                 }

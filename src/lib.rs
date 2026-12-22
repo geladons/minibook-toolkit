@@ -9,6 +9,7 @@ pub mod fonts;
 pub mod hooks;
 pub mod i18n;
 pub mod icon_render;
+pub mod lid;
 pub mod logging;
 pub mod mode;
 pub mod panel;

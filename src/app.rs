@@ -30,10 +30,10 @@ enum BackendEvent {
         scheme_guid: Option<String>,
         revision: u64,
     },
-    /// First phase of the agent-mode enable chain: original LIDACTION and
-    /// STANDBYIDLE values read from every target scheme. Must reach the config
-    /// backup before any zero is written, so the apply phase is spawned only
-    /// here.
+    /// First phase of the agent-mode enable chain: original STANDBYIDLE
+    /// values read from every target scheme. Must reach the config backup
+    /// before any zero is written, so the apply phase is spawned only here.
+    /// (The LIDACTION half moved to the lid resolver chain in round 7.)
     AgentCaptureFinished {
         captured: crate::agent::CaptureResult,
     },
@@ -49,20 +49,39 @@ enum BackendEvent {
         vanished: Vec<String>,
         elapsed: Duration,
     },
-    /// First phase of a power-button apply chain. `action` is the operation's
-    /// target, not necessarily the latest config value if the user clicked
-    /// again while powercfg was running.
+    /// First phase of a power-button apply chain. `branches` is the
+    /// operation's AC/DC target pair, not necessarily the latest config
+    /// value if the user clicked again while powercfg was running.
     PowerButtonCaptureFinished {
-        action: PowerButtonAction,
+        branches: (PowerButtonAction, PowerButtonAction),
         captured: BTreeMap<String, [u32; 2]>,
         errors: Vec<String>,
     },
     PowerButtonApplyFinished {
-        action: PowerButtonAction,
+        branches: (PowerButtonAction, PowerButtonAction),
         result: Result<(), String>,
         elapsed: Duration,
     },
     PowerButtonRestoreFinished {
+        result: Result<(), String>,
+        vanished: Vec<String>,
+        elapsed: Duration,
+    },
+    /// Lid resolver chain (round 7): originals captured before the first
+    /// write of any lid writer (agent mode, custom lid action, native lid
+    /// configuration — they share the single LIDACTION setting).
+    LidResolverCaptureFinished {
+        intent: crate::lid::LidIntent,
+        captured: BTreeMap<String, [u32; 2]>,
+        errors: Vec<String>,
+    },
+    LidResolverApplyFinished {
+        intent: crate::lid::LidIntent,
+        result: Result<(), String>,
+        purged: Vec<String>,
+        elapsed: Duration,
+    },
+    LidResolverRestoreFinished {
         result: Result<(), String>,
         vanished: Vec<String>,
         elapsed: Duration,
@@ -85,6 +104,7 @@ pub struct PowerModeApp {
     backend_tx: mpsc::Sender<BackendEvent>,
     backend_rx: mpsc::Receiver<BackendEvent>,
     watcher_rx: mpsc::Receiver<WatchEvent>,
+    lid_rx: mpsc::Receiver<crate::lid::LidEvent>,
     egui_ctx: egui::Context,
     switch_in_progress: bool,
     queued_mode: Option<Mode>,
@@ -108,6 +128,7 @@ pub struct PowerModeApp {
 
     // -- worker concurrency guards ---------------------------------------------
     lid_op_in_progress: bool,
+    lid_resolver_op_in_progress: bool,
     power_button_op_in_progress: bool,
     pub(crate) throttlestop_op_in_progress: bool,
     pub(crate) throttlestop_status: Option<String>,
@@ -174,7 +195,24 @@ impl PowerModeApp {
             cc.egui_ctx.clone(),
             Some(store.path().to_path_buf()),
         );
+        // Lid open/close monitor (round 7): message-only window registered
+        // for GUID_LIDSWITCH_STATE_CHANGE. Spawns unconditionally because the
+        // cost is one thread and one hidden window; events are acted on only
+        // when a custom lid action is configured.
+        let (lid_tx, lid_rx) = mpsc::channel();
+        crate::lid::spawn(lid_tx, cc.egui_ctx.clone());
 
+        // The tray power-button menu expresses one action for both supply
+        // branches. When the branches diverge (configurable per-branch in
+        // settings since round 7) no tray item is checked — honest, because
+        // the tray cannot represent that state.
+        let uniform_tray_action = if store.config.power_button_action_ac
+            == store.config.power_button_action_dc
+        {
+            store.config.power_button_action_ac
+        } else {
+            PowerButtonAction::SystemDefault
+        };
         let tray = create_tray(
             cc.egui_ctx.clone(),
             initial_mode,
@@ -182,7 +220,7 @@ impl PowerModeApp {
             store.config.autostart,
             store.config.agent_mode,
             store.config.keep_screen_on,
-            store.config.power_button_action,
+            uniform_tray_action,
             lang,
             tx,
         )?;
@@ -235,6 +273,7 @@ impl PowerModeApp {
             backend_tx,
             backend_rx,
             watcher_rx,
+            lid_rx,
             egui_ctx: cc.egui_ctx.clone(),
             switch_in_progress: false,
             queued_mode: None,
@@ -246,6 +285,7 @@ impl PowerModeApp {
             effective_overlay: None,
             active_scheme_guid: None,
             lid_op_in_progress: false,
+            lid_resolver_op_in_progress: false,
             power_button_op_in_progress: false,
             throttlestop_op_in_progress: false,
             throttlestop_status: None,
@@ -292,6 +332,10 @@ impl PowerModeApp {
         }
         self.start_lid_op();
         self.start_power_button_op();
+        // Round 7: the unified lid resolver converges its own backup state.
+        // A legacy migrated backup with no current lid management completes
+        // its interrupted restore here; managed intents rewrite idempotently.
+        self.start_lid_resolver_op();
     }
 
     fn process_command(&mut self, ctx: &egui::Context, command: TrayCommand) {
@@ -591,35 +635,28 @@ impl PowerModeApp {
                 for err in &captured.errors {
                     crate::logging::log_line(&format!("agent capture: {err}"));
                 }
-                let lid_inserted = crate::agent::merge_backup(
-                    &mut self.store.config.windows.agent_lid_backup,
-                    &captured.lid,
-                );
+                // Round 7: the capture is STANDBYIDLE-only. The LIDACTION
+                // half belongs to the lid resolver chain, which runs in
+                // parallel and owns the unified lid backup.
                 let sleep_inserted = crate::agent::merge_backup(
                     &mut self.store.config.windows.agent_sleep_backup,
                     &captured.sleep,
                 );
                 crate::logging::log_line(&format!(
-                    "agent capture: {} lid + {} sleep schemes read, {lid_inserted}/{sleep_inserted} new backup entries",
-                    captured.lid.len(),
+                    "agent capture: {} sleep schemes read, {sleep_inserted} new backup entries",
                     captured.sleep.len()
                 ));
                 self.save_config();
                 // The apply phase writes zeros exactly to backup-covered
                 // schemes: never to a scheme whose original value is unknown.
-                let mut schemes: Vec<String> = self
+                let schemes: Vec<String> = self
                     .store
                     .config
                     .windows
-                    .agent_lid_backup
+                    .agent_sleep_backup
                     .keys()
                     .cloned()
                     .collect();
-                for scheme in self.store.config.windows.agent_sleep_backup.keys() {
-                    if !schemes.contains(scheme) {
-                        schemes.push(scheme.clone());
-                    }
-                }
                 if schemes.is_empty() {
                     self.lid_op_in_progress = false;
                     let message =
@@ -659,12 +696,10 @@ impl PowerModeApp {
                     crate::logging::log_line(&format!(
                         "agent restore: scheme {scheme} no longer exists; dropping backup entries"
                     ));
-                    self.store.config.windows.agent_lid_backup.remove(scheme);
                     self.store.config.windows.agent_sleep_backup.remove(scheme);
                 }
                 match &result {
                     Ok(()) => {
-                        self.store.config.windows.agent_lid_backup.clear();
                         self.store.config.windows.agent_sleep_backup.clear();
                         crate::logging::log_line(&format!(
                             "agent mode restore finished in {:.1} ms; backups cleared",
@@ -684,7 +719,7 @@ impl PowerModeApp {
                 self.continue_lid_ops_if_needed(false);
             }
             BackendEvent::PowerButtonCaptureFinished {
-                action,
+                branches,
                 captured,
                 errors,
             } => {
@@ -696,8 +731,9 @@ impl PowerModeApp {
                     &captured,
                 );
                 crate::logging::log_line(&format!(
-                    "power-button capture for {}: {} schemes read, {inserted} new backup entries",
-                    action.menu_label(),
+                    "power-button capture for AC={} DC={}: {} schemes read, {inserted} new backup entries",
+                    branches.0.menu_label(),
+                    branches.1.menu_label(),
                     captured.len()
                 ));
                 self.save_config();
@@ -719,13 +755,13 @@ impl PowerModeApp {
                             .to_owned();
                     crate::logging::log_line(&message);
                     self.status_message = Some(message);
-                    self.continue_power_button_ops_if_needed(action);
+                    self.continue_power_button_ops_if_needed(branches);
                 } else {
-                    self.spawn_power_button_apply(schemes, action);
+                    self.spawn_power_button_apply(schemes, branches);
                 }
             }
             BackendEvent::PowerButtonApplyFinished {
-                action,
+                branches,
                 result,
                 elapsed,
             } => {
@@ -733,19 +769,23 @@ impl PowerModeApp {
                 match &result {
                     Ok(()) => {
                         crate::logging::log_line(&format!(
-                            "power-button action '{}' apply finished in {:.1} ms",
-                            action.menu_label(),
+                            "power-button action AC={} DC={} apply finished in {:.1} ms",
+                            branches.0.menu_label(),
+                            branches.1.menu_label(),
                             elapsed.as_secs_f64() * 1000.0
                         ));
-                        self.status_message =
-                            Some(format!("Power button action: {}", action.menu_label()));
+                        self.status_message = Some(format!(
+                            "Power button action: {} (AC) / {} (battery)",
+                            branches.0.menu_label(),
+                            branches.1.menu_label()
+                        ));
                     }
                     Err(err) => {
                         crate::logging::log_line(&format!("power-button apply failed: {err}"));
                         self.status_message = Some(format!("Power button writes failed: {err}"));
                     }
                 }
-                self.continue_power_button_ops_if_needed(action);
+                self.continue_power_button_ops_if_needed(branches);
             }
             BackendEvent::PowerButtonRestoreFinished {
                 result,
@@ -779,7 +819,109 @@ impl PowerModeApp {
                     }
                 }
                 self.save_config();
-                self.continue_power_button_ops_if_needed(PowerButtonAction::SystemDefault);
+                self.continue_power_button_ops_if_needed((
+                    PowerButtonAction::SystemDefault,
+                    PowerButtonAction::SystemDefault,
+                ));
+            }
+            BackendEvent::LidResolverCaptureFinished {
+                intent,
+                captured,
+                errors,
+            } => {
+                for err in &errors {
+                    crate::logging::log_line(&format!("lid resolver capture: {err}"));
+                }
+                let inserted = crate::lid::merge_backup(
+                    &mut self.store.config.windows.lid_backup,
+                    &captured,
+                );
+                crate::logging::log_line(&format!(
+                    "lid resolver capture for {intent:?}: {} schemes read, {inserted} new backup entries",
+                    captured.len()
+                ));
+                self.save_config();
+                // Apply only to backup-covered schemes: a setting whose
+                // original could not be captured is never written.
+                if self.store.config.windows.lid_backup.is_empty() {
+                    self.lid_resolver_op_in_progress = false;
+                    let message =
+                        "Lid action: no values could be captured; schemes untouched".to_owned();
+                    crate::logging::log_line(&message);
+                    self.status_message = Some(message);
+                    self.continue_lid_resolver_ops_if_needed(intent);
+                } else {
+                    self.spawn_lid_resolver_apply(intent);
+                }
+            }
+            BackendEvent::LidResolverApplyFinished {
+                intent,
+                result,
+                purged,
+                elapsed,
+            } => {
+                self.lid_resolver_op_in_progress = false;
+                // Foreign-scheme entries restored inline by the native-intent
+                // apply leave the backup: native management writes only
+                // PowerMode schemes, so those entries are obsolete.
+                if !purged.is_empty() {
+                    for scheme in &purged {
+                        self.store.config.windows.lid_backup.remove(scheme);
+                    }
+                    crate::logging::log_line(&format!(
+                        "lid resolver: {} foreign backup entries purged after restore",
+                        purged.len()
+                    ));
+                    self.save_config();
+                }
+                match &result {
+                    Ok(()) => {
+                        crate::logging::log_line(&format!(
+                            "lid resolver apply {intent:?} finished in {:.1} ms",
+                            elapsed.as_secs_f64() * 1000.0
+                        ));
+                    }
+                    Err(err) => {
+                        crate::logging::log_line(&format!("lid resolver apply failed: {err}"));
+                        self.status_message = Some(format!("Lid action writes failed: {err}"));
+                    }
+                }
+                self.continue_lid_resolver_ops_if_needed(intent);
+            }
+            BackendEvent::LidResolverRestoreFinished {
+                result,
+                vanished,
+                elapsed,
+            } => {
+                self.lid_resolver_op_in_progress = false;
+                for scheme in &vanished {
+                    crate::logging::log_line(&format!(
+                        "lid resolver restore: scheme {scheme} no longer exists; dropping backup entry"
+                    ));
+                    self.store.config.windows.lid_backup.remove(scheme);
+                }
+                match &result {
+                    Ok(()) => {
+                        self.store.config.windows.lid_backup.clear();
+                        crate::logging::log_line(&format!(
+                            "lid resolver restore finished in {:.1} ms; backup cleared",
+                            elapsed.as_secs_f64() * 1000.0
+                        ));
+                    }
+                    Err(err) => {
+                        // Keep the backup for the next startup convergence retry.
+                        crate::logging::log_line(&format!(
+                            "lid resolver restore incomplete: {err}"
+                        ));
+                        self.status_message =
+                            Some(format!("Lid action restore incomplete: {err}"));
+                    }
+                }
+                self.save_config();
+                self.continue_lid_resolver_ops_if_needed(crate::lid::LidIntent::Native {
+                    ac: crate::lid::NativeLidAction::SystemDefault,
+                    dc: crate::lid::NativeLidAction::SystemDefault,
+                });
             }
             BackendEvent::ThrottleStopConfigureFinished { result, elapsed } => {
                 self.throttlestop_op_in_progress = false;
@@ -813,6 +955,94 @@ impl PowerModeApp {
                             Some(format!("ThrottleStop configuration failed: {err}"));
                     }
                 }
+            }
+        }
+    }
+
+    /// Custom lid-close action execution (round 7, feature 3b). Only
+    /// `Closed` triggers anything: the spec's custom actions are close
+    /// behaviors. The system lid setting is forced to do-nothing while any
+    /// custom action is configured, so nothing stacks with what runs here.
+    /// Everything executes on the UI thread — every branch is either
+    /// in-process or a fire-and-forget spawn, so the latency budget of the
+    /// lid event (user perception: the machine reacts as the lid closes) is
+    /// met trivially.
+    fn process_lid_event(&mut self, event: crate::lid::LidEvent) {
+        use crate::lid::LidCustomAction;
+
+        if event != crate::lid::LidEvent::Closed {
+            return;
+        }
+        let action = self.store.config.lid_custom_action;
+        if matches!(action, LidCustomAction::SystemDefault | LidCustomAction::DoNothing) {
+            return;
+        }
+        crate::logging::log_line(&format!("lid close event; running custom action {action:?}"));
+        match action {
+            LidCustomAction::SystemDefault | LidCustomAction::DoNothing => {}
+            LidCustomAction::CycleModes => {
+                // Foreign schemes have no cycle position; the deterministic
+                // entry point is Normal, the balanced default (documented).
+                let next = match self.effective_mode {
+                    Some(Mode::Eco) => Mode::Normal,
+                    Some(Mode::Normal) => Mode::Max,
+                    Some(Mode::Max) => Mode::Eco,
+                    None => Mode::Normal,
+                };
+                crate::logging::log_line(&format!("lid action: cycling to {}", next.label()));
+                self.apply_mode(next);
+            }
+            LidCustomAction::SwitchMode => {
+                let slug = self.store.config.lid_custom_mode.trim().to_ascii_lowercase();
+                let target = Mode::ALL.iter().copied().find(|mode| mode.slug() == slug);
+                match target {
+                    Some(mode) => {
+                        crate::logging::log_line(&format!(
+                            "lid action: switching to {}",
+                            mode.label()
+                        ));
+                        self.apply_mode(mode);
+                    }
+                    None => {
+                        crate::logging::log_line(&format!(
+                            "lid action: unknown mode slug {slug:?}; nothing switched"
+                        ));
+                        self.status_message =
+                            Some(format!("Lid action: unknown mode '{slug}'"));
+                    }
+                }
+            }
+            LidCustomAction::RunCommand => {
+                let command = self.store.config.lid_custom_command.trim().to_owned();
+                if command.is_empty() {
+                    crate::logging::log_line("lid action: run-command selected but empty");
+                } else {
+                    #[cfg(windows)]
+                    let mut process = std::process::Command::new("cmd.exe");
+                    #[cfg(windows)]
+                    process.args(["/C", &command]);
+                    #[cfg(not(windows))]
+                    let mut process = std::process::Command::new("/bin/sh");
+                    #[cfg(not(windows))]
+                    process.args(["-c", &command]);
+                    crate::process::hide_console_window(&mut process);
+                    match process.spawn() {
+                        Ok(_) => crate::logging::log_line(&format!(
+                            "lid action: command spawned: {command:?}"
+                        )),
+                        Err(err) => {
+                            crate::logging::log_line(&format!(
+                                "lid action: command spawn failed: {err}"
+                            ));
+                            self.status_message =
+                                Some(format!("Lid command failed to start: {err}"));
+                        }
+                    }
+                }
+            }
+            LidCustomAction::DisplayOff => {
+                crate::logging::log_line("lid action: turning display off");
+                self.display_off_now();
             }
         }
     }
@@ -933,9 +1163,11 @@ impl PowerModeApp {
             (false, Ok(())) => strings.status_agent_off.to_owned(),
             (_, Err(err)) => format!("Agent mode: execution-state failed: {err}"),
         });
-        // Persistent half: LIDACTION+STANDBYIDLE writes through powercfg on a
-        // worker thread.
+        // Persistent halves: STANDBYIDLE zeros through the agent chain, the
+        // LIDACTION half through the lid resolver — agent mode forces the
+        // lid-close action to do-nothing there since round 7.
         self.start_lid_op();
+        self.start_lid_resolver_op();
     }
 
     pub(crate) fn set_keep_screen_on(&mut self, enabled: bool) {
@@ -964,11 +1196,15 @@ impl PowerModeApp {
         }
     }
 
+    /// Tray power-button selection. The tray menu cannot express per-branch
+    /// state, so it always writes both branches identically — the round 4-6
+    /// behavior — while the settings window offers independent AC/DC control.
     fn set_power_button_action(&mut self, action: PowerButtonAction) {
-        self.store.config.power_button_action = action;
+        self.store.config.power_button_action_ac = action;
+        self.store.config.power_button_action_dc = action;
         self.save_config();
         if let Some(tray) = &mut self.tray {
-            tray.update_power_button_action(action);
+            tray.update_power_button_action(Some(action));
         }
         self.status_message = Some(if action == PowerButtonAction::SystemDefault {
             "Power button action: restoring system default…".to_owned()
@@ -976,8 +1212,38 @@ impl PowerModeApp {
             format!("Power button action: applying {}…", action.menu_label())
         });
         crate::logging::log_line(&format!(
-            "power-button action selection changed to '{}'",
+            "power-button action selection changed to '{}' (both branches, tray)",
             action.menu_label()
+        ));
+        self.start_power_button_op();
+    }
+
+    /// Settings-window per-branch power-button selection (round 7). Only the
+    /// given branch changes; the tray check state follows the uniform-action
+    /// convention and shows nothing once the branches diverge.
+    pub(crate) fn set_power_button_branch(&mut self, ac_branch: bool, action: PowerButtonAction) {
+        if ac_branch {
+            self.store.config.power_button_action_ac = action;
+        } else {
+            self.store.config.power_button_action_dc = action;
+        }
+        self.save_config();
+        let ac = self.store.config.power_button_action_ac;
+        let dc = self.store.config.power_button_action_dc;
+        if let Some(tray) = &mut self.tray {
+            if ac == dc {
+                tray.update_power_button_action(Some(ac));
+            } else {
+                // Divergent branches: no tray item can be honestly checked.
+                tray.update_power_button_action(None);
+            }
+        }
+        crate::logging::log_line(&format!(
+            "power-button {} branch changed to '{}' (ac={} dc={})",
+            if ac_branch { "AC" } else { "battery" },
+            action.menu_label(),
+            ac.menu_label(),
+            dc.menu_label()
         ));
         self.start_power_button_op();
     }
@@ -1027,14 +1293,16 @@ impl PowerModeApp {
         if self.power_button_op_in_progress {
             return;
         }
-        let action = self.store.config.power_button_action;
-        if action == PowerButtonAction::SystemDefault
-            && self.store.config.windows.power_button_backup.is_empty()
-        {
+        let branches = (
+            self.store.config.power_button_action_ac,
+            self.store.config.power_button_action_dc,
+        );
+        let managed = crate::power_button::branches_managed(branches.0, branches.1);
+        if !managed && self.store.config.windows.power_button_backup.is_empty() {
             return;
         }
         self.power_button_op_in_progress = true;
-        if action == PowerButtonAction::SystemDefault {
+        if !managed {
             self.spawn_power_button_restore();
         } else {
             let configured = configured_scheme_guids(&self.store.config.windows);
@@ -1046,7 +1314,7 @@ impl PowerModeApp {
                 .spawn(move || {
                     let (captured, errors) = crate::power_button::capture_values(&targets);
                     let _ = tx.send(BackendEvent::PowerButtonCaptureFinished {
-                        action,
+                        branches,
                         captured,
                         errors,
                     });
@@ -1062,17 +1330,22 @@ impl PowerModeApp {
         }
     }
 
-    fn spawn_power_button_apply(&mut self, schemes: Vec<String>, action: PowerButtonAction) {
+    fn spawn_power_button_apply(
+        &mut self,
+        schemes: Vec<String>,
+        branches: (PowerButtonAction, PowerButtonAction),
+    ) {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
             .name("power-mode-button-apply".to_owned())
             .spawn(move || {
                 let started = Instant::now();
-                let result = crate::power_button::apply_action(&schemes, action);
+                let result =
+                    crate::power_button::apply_action_branches(&schemes, branches.0, branches.1);
                 let elapsed = started.elapsed();
                 let _ = tx.send(BackendEvent::PowerButtonApplyFinished {
-                    action,
+                    branches,
                     result,
                     elapsed,
                 });
@@ -1109,10 +1382,133 @@ impl PowerModeApp {
         }
     }
 
-    fn continue_power_button_ops_if_needed(&mut self, finished_action: PowerButtonAction) {
-        if self.store.config.power_button_action != finished_action {
+    fn continue_power_button_ops_if_needed(
+        &mut self,
+        finished_branches: (PowerButtonAction, PowerButtonAction),
+    ) {
+        let current = (
+            self.store.config.power_button_action_ac,
+            self.store.config.power_button_action_dc,
+        );
+        if current != finished_branches {
             self.start_power_button_op();
         }
+    }
+
+    /// Resolve the lid intent from the current config — the single decision
+    /// point shared by the worker starter and the convergence comparison.
+    fn current_lid_intent(&self) -> crate::lid::LidIntent {
+        crate::lid::resolve(
+            self.store.config.agent_mode,
+            self.store.config.lid_custom_action,
+            self.store.config.lid_action_ac,
+            self.store.config.lid_action_dc,
+        )
+    }
+
+    /// Start the lid resolver worker chain matching the resolved intent,
+    /// unless one is already running. Managed intents capture originals
+    /// before writing; the fully-unmanaged state restores leftovers. Rapid
+    /// config changes converge through the completion handlers re-resolving.
+    fn start_lid_resolver_op(&mut self) {
+        if self.lid_resolver_op_in_progress {
+            return;
+        }
+        let intent = self.current_lid_intent();
+        let managed = crate::lid::intent_managed(intent);
+        if !managed && self.store.config.windows.lid_backup.is_empty() {
+            // Already converged: nothing managed and nothing left to restore.
+            return;
+        }
+        self.lid_resolver_op_in_progress = true;
+        if !managed {
+            self.spawn_lid_resolver_restore();
+        } else {
+            let configured = configured_scheme_guids(&self.store.config.windows);
+            let tx = self.backend_tx.clone();
+            let egui_ctx = self.egui_ctx.clone();
+            let spawn_result = thread::Builder::new()
+                .name("power-mode-lid-capture".to_owned())
+                .spawn(move || {
+                    let (captured, errors) = crate::lid::capture_values(&configured);
+                    let _ = tx.send(BackendEvent::LidResolverCaptureFinished {
+                        intent,
+                        captured,
+                        errors,
+                    });
+                    egui_ctx.request_repaint();
+                });
+            if let Err(err) = spawn_result {
+                self.lid_resolver_op_in_progress = false;
+                crate::logging::log_line(&format!("lid capture worker spawn failed: {err}"));
+                self.status_message = Some(format!("Lid action capture could not start: {err}"));
+            }
+        }
+    }
+
+    fn spawn_lid_resolver_apply(&mut self, intent: crate::lid::LidIntent) {
+        let backup = self.store.config.windows.lid_backup.clone();
+        let configured = configured_scheme_guids(&self.store.config.windows);
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-lid-apply".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let (result, purged) = crate::lid::apply_intent(&backup, &configured, intent);
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::LidResolverApplyFinished {
+                    intent,
+                    result,
+                    purged,
+                    elapsed,
+                });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.lid_resolver_op_in_progress = false;
+            crate::logging::log_line(&format!("lid apply worker spawn failed: {err}"));
+            self.status_message = Some(format!("Lid action apply could not start: {err}"));
+        }
+    }
+
+    fn spawn_lid_resolver_restore(&mut self) {
+        let backup = self.store.config.windows.lid_backup.clone();
+        let schemes: Vec<String> = backup.keys().cloned().collect();
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-lid-restore".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let (result, vanished) = crate::lid::restore_subset(&backup, &schemes);
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::LidResolverRestoreFinished {
+                    result,
+                    vanished,
+                    elapsed,
+                });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.lid_resolver_op_in_progress = false;
+            crate::logging::log_line(&format!("lid restore worker spawn failed: {err}"));
+            self.status_message = Some(format!("Lid action restore could not start: {err}"));
+        }
+    }
+
+    fn continue_lid_resolver_ops_if_needed(&mut self, finished_intent: crate::lid::LidIntent) {
+        if self.current_lid_intent() != finished_intent {
+            self.start_lid_resolver_op();
+        }
+    }
+
+    /// Settings/round-7 lid configuration entry point: any change to native
+    /// lid branches, the custom action or agent mode re-resolves and starts
+    /// the convergence chain.
+    pub(crate) fn reconfigure_lid(&mut self) {
+        self.save_config();
+        self.start_lid_resolver_op();
     }
 
     /// Start the persistent agent-settings worker chain matching the current
@@ -1124,11 +1520,11 @@ impl PowerModeApp {
             return;
         }
         let enabled = self.store.config.agent_mode;
-        if !enabled
-            && self.store.config.windows.agent_lid_backup.is_empty()
-            && self.store.config.windows.agent_sleep_backup.is_empty()
-        {
+        if !enabled && self.store.config.windows.agent_sleep_backup.is_empty() {
             // Already converged: agent mode off and nothing left to restore.
+            // (Round 7: legacy agent_lid_backup entries migrate into the
+            // unified lid backup at load, so only the sleep backup matters
+            // for this chain's convergence check.)
             return;
         }
         self.lid_op_in_progress = true;
@@ -1174,7 +1570,6 @@ impl PowerModeApp {
     }
 
     fn spawn_lid_restore(&mut self) {
-        let lid_backup = self.store.config.windows.agent_lid_backup.clone();
         let sleep_backup = self.store.config.windows.agent_sleep_backup.clone();
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
@@ -1182,7 +1577,7 @@ impl PowerModeApp {
             .name("power-mode-agent-restore".to_owned())
             .spawn(move || {
                 let started = Instant::now();
-                let (result, vanished) = crate::agent::restore_agent_values(&lid_backup, &sleep_backup);
+                let (result, vanished) = crate::agent::restore_agent_values(&sleep_backup);
                 let elapsed = started.elapsed();
                 let _ = tx.send(BackendEvent::LidRestoreFinished {
                     result,
@@ -1283,6 +1678,36 @@ impl PowerModeApp {
                 self.apply_brightness_override(mode, brightness);
             }
             SettingsAction::SetPowerButton(action) => self.set_power_button_action(action),
+            SettingsAction::SetPowerButtonBranch(ac_branch, action) => {
+                self.set_power_button_branch(ac_branch, action);
+            }
+            SettingsAction::SetLidBranch(ac_branch, action) => {
+                if ac_branch {
+                    self.store.config.lid_action_ac = action;
+                } else {
+                    self.store.config.lid_action_dc = action;
+                }
+                crate::logging::log_line(&format!(
+                    "native lid {} branch changed to {action:?}",
+                    if ac_branch { "AC" } else { "battery" }
+                ));
+                self.reconfigure_lid();
+            }
+            SettingsAction::SetLidCustomAction(action) => {
+                self.store.config.lid_custom_action = action;
+                crate::logging::log_line(&format!("custom lid action changed to {action:?}"));
+                self.reconfigure_lid();
+            }
+            SettingsAction::SetLidCustomMode(slug) => {
+                // Payload-only change: affects what runs when the lid closes,
+                // never the system writes, so no resolver convergence needed.
+                self.store.config.lid_custom_mode = slug;
+                self.save_config();
+            }
+            SettingsAction::SetLidCustomCommand(command) => {
+                self.store.config.lid_custom_command = command;
+                self.save_config();
+            }
             SettingsAction::ToggleWidgetOnTop => {
                 let wanted = !self.store.config.widget_always_on_top;
                 self.store.config.widget_always_on_top = wanted;
@@ -1425,9 +1850,25 @@ impl PowerModeApp {
             }
             self.start_lid_op();
         }
-        if parsed.power_button_action != old.power_button_action {
+        // Round 7: anything that can alter the lid resolution — agent mode,
+        // native branches, custom action — re-converges the resolver chain.
+        if parsed.agent_mode != old.agent_mode
+            || parsed.lid_action_ac != old.lid_action_ac
+            || parsed.lid_action_dc != old.lid_action_dc
+            || parsed.lid_custom_action != old.lid_custom_action
+        {
+            self.start_lid_resolver_op();
+        }
+        if parsed.power_button_action_ac != old.power_button_action_ac
+            || parsed.power_button_action_dc != old.power_button_action_dc
+        {
             if let Some(tray) = &mut self.tray {
-                tray.update_power_button_action(parsed.power_button_action);
+                let uniform = if parsed.power_button_action_ac == parsed.power_button_action_dc {
+                    Some(parsed.power_button_action_ac)
+                } else {
+                    None
+                };
+                tray.update_power_button_action(uniform);
             }
             self.start_power_button_op();
         }
@@ -1467,6 +1908,7 @@ impl PowerModeApp {
             state.hook_normal = parsed.hooks.on_normal.clone();
             state.hook_max = parsed.hooks.on_max.clone();
             state.initialize_brightness(&parsed.modes);
+            state.lid_command_edit = parsed.lid_custom_command.clone();
         }
     }
 
@@ -1519,6 +1961,9 @@ impl eframe::App for PowerModeApp {
         }
         while let Ok(event) = self.watcher_rx.try_recv() {
             self.process_watcher_event(event);
+        }
+        while let Ok(event) = self.lid_rx.try_recv() {
+            self.process_lid_event(event);
         }
         while let Ok(command) = self.rx.try_recv() {
             self.process_command(ctx, command);

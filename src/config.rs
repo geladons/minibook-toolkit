@@ -210,10 +210,33 @@ pub struct Config {
     /// Keep screen on: the display never powers down on idle. Independent of
     /// agent mode; combined on top of it when both are enabled.
     pub keep_screen_on: bool,
-    /// Selected Windows power-button action. `SystemDefault` means the product
-    /// does not manage the setting; after it has been managed once, selecting
-    /// this state restores the values captured before the first write.
+    /// Legacy combined power-button action (rounds 4-6). Deserialized only
+    /// for the schema-2 migration that copies it into the per-branch fields;
+    /// never serialized again. Remove once the round-7 release line is the
+    /// oldest supported upgrade source.
+    #[serde(skip_serializing)]
     pub power_button_action: PowerButtonAction,
+    /// Power-button action when on AC power. `SystemDefault` means this
+    /// branch is not managed and whatever the system/user set survives.
+    pub power_button_action_ac: PowerButtonAction,
+    /// Power-button action when on battery; independent since round 7 — the
+    /// Windows-native granularity the product previously lacked (spec
+    /// skeptic finding: Windows manages AC/DC separately, power-mode did not).
+    pub power_button_action_dc: PowerButtonAction,
+    /// Native lid-close action on AC power. Valid values exclude display-off:
+    /// powercfg rejects LIDACTION index 4 as malformed (measured round 7).
+    pub lid_action_ac: crate::lid::NativeLidAction,
+    /// Native lid-close action on DC power.
+    pub lid_action_dc: crate::lid::NativeLidAction,
+    /// App-side custom lid-close behavior. Any non-default value forces the
+    /// native setting to do-nothing (backup/restore pattern) so actions never
+    /// stack — see `lid.rs` for the resolver.
+    pub lid_custom_action: crate::lid::LidCustomAction,
+    /// Target mode slug for the `SwitchMode` custom lid action.
+    pub lid_custom_mode: String,
+    /// Shell command for the `RunCommand` custom lid action. Runs through
+    /// the same console-less `cmd /C` path as mode hooks.
+    pub lid_custom_command: String,
     pub modes: ModePreferences,
     pub windows: WindowsConfig,
     pub hooks: Hooks,
@@ -228,10 +251,15 @@ pub struct Config {
     pub display: DisplayItems,
 }
 
+/// Current config schema version. Version 2 introduced per-branch power
+/// button/lid actions, custom lid actions and the unified lid backup;
+/// the load-time migration copies round 4-6 values forward.
+pub const SCHEMA_VERSION: u32 = 2;
+
 impl Default for Config {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             autostart: true,
             show_widget: false,
             widget_always_on_top: false,
@@ -240,12 +268,46 @@ impl Default for Config {
             agent_mode: false,
             keep_screen_on: false,
             power_button_action: PowerButtonAction::SystemDefault,
+            power_button_action_ac: PowerButtonAction::SystemDefault,
+            power_button_action_dc: PowerButtonAction::SystemDefault,
+            lid_action_ac: crate::lid::NativeLidAction::SystemDefault,
+            lid_action_dc: crate::lid::NativeLidAction::SystemDefault,
+            lid_custom_action: crate::lid::LidCustomAction::SystemDefault,
+            lid_custom_mode: "normal".to_owned(),
+            lid_custom_command: String::new(),
             modes: ModePreferences::default(),
             windows: WindowsConfig::default(),
             hooks: Hooks::default(),
             language: Language::Auto,
             widget_opacity: 0.93,
             display: DisplayItems::default(),
+        }
+    }
+}
+
+impl Config {
+    /// Schema-2 migration, applied once at load when the file predates
+    /// round 7. Two data moves:
+    ///
+    /// * the combined legacy power-button action becomes both branches —
+    ///   rounds 4-6 wrote both branches identically, so this is exact;
+    /// * `agent_lid_backup` entries merge into the unified `lid_backup`
+    ///   without overwriting (agent mode's lid half moved into the lid
+    ///   resolver; the backups describe the same pre-management originals).
+    pub fn migrate_schema(&mut self, file_version: u32) {
+        if file_version >= 2 {
+            return;
+        }
+        if self.power_button_action != PowerButtonAction::SystemDefault
+            && self.power_button_action_ac == PowerButtonAction::SystemDefault
+            && self.power_button_action_dc == PowerButtonAction::SystemDefault
+        {
+            self.power_button_action_ac = self.power_button_action;
+            self.power_button_action_dc = self.power_button_action;
+        }
+        let legacy_lid = std::mem::take(&mut self.windows.agent_lid_backup);
+        for (scheme, values) in legacy_lid {
+            self.windows.lid_backup.entry(scheme).or_insert(values);
         }
     }
 }
@@ -271,6 +333,15 @@ pub struct WindowsConfig {
     /// convergence re-completes.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub agent_lid_backup: std::collections::BTreeMap<String, [u32; 2]>,
+    /// Original LIDACTION AC/DC values captured per scheme before the unified
+    /// lid resolver first managed the setting (round 7). Covers all three
+    /// writers — agent mode's never-sleep zeros, custom lid actions and the
+    /// native per-branch configuration — because they share the single
+    /// underlying setting. Round 4-6 `agent_lid_backup` entries migrate here
+    /// at load. Same never-overwrite and startup-convergence invariants as
+    /// the other backup maps.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lid_backup: std::collections::BTreeMap<String, [u32; 2]>,
     /// Original PBUTTONACTION (power button action) AC/DC values captured per
     /// PowerMode scheme before the product first managed that setting. The same
     /// never-overwrite and startup-convergence invariants as `agent_lid_backup`
@@ -325,7 +396,9 @@ impl ConfigStore {
         let config = match fs::read_to_string(&path) {
             Ok(text) => match toml::from_str::<Config>(&text) {
                 Ok(mut config) => {
-                    config.schema_version = 1;
+                    let file_version = config.schema_version;
+                    config.migrate_schema(file_version);
+                    config.schema_version = SCHEMA_VERSION;
                     config
                 }
                 Err(err) => {
@@ -432,7 +505,7 @@ mod tests {
         assert!(cfg.autostart);
         assert!(!cfg.show_widget);
         assert!(!cfg.widget_always_on_top);
-        assert_eq!(cfg.schema_version, 1);
+        assert_eq!(cfg.schema_version, SCHEMA_VERSION);
     }
 
     #[test]
@@ -456,15 +529,18 @@ mod tests {
 
     #[test]
     fn lid_backup_survives_toml_roundtrip() {
+        // Round-7 shape: per-branch actions and the unified lid backup are
+        // the serialized truth; the legacy combined action never serializes.
         let mut cfg = Config::default();
         cfg.agent_mode = true;
         cfg.windows
-            .agent_lid_backup
+            .lid_backup
             .insert("05923c5a-bfc7-4f71-baf5-387e5a00c534".to_owned(), [1, 1]);
         cfg.windows
-            .agent_lid_backup
+            .lid_backup
             .insert("dc9c4ba4-ddae-4f9c-b6e4-fd78293d3b15".to_owned(), [2, 0]);
-        cfg.power_button_action = PowerButtonAction::DisplayOff;
+        cfg.power_button_action_ac = PowerButtonAction::DisplayOff;
+        cfg.power_button_action_dc = PowerButtonAction::Hibernate;
         cfg.windows
             .power_button_backup
             .insert("05923c5a-bfc7-4f71-baf5-387e5a00c534".to_owned(), [4, 1]);
@@ -472,19 +548,84 @@ mod tests {
         let parsed: Config = toml::from_str(&text).unwrap();
         assert!(parsed.agent_mode);
         assert!(!parsed.keep_screen_on);
-        assert_eq!(parsed.power_button_action, PowerButtonAction::DisplayOff);
+        assert_eq!(
+            parsed.power_button_action_ac,
+            PowerButtonAction::DisplayOff
+        );
+        assert_eq!(
+            parsed.power_button_action_dc,
+            PowerButtonAction::Hibernate
+        );
         assert_eq!(
             parsed.windows.power_button_backup["05923c5a-bfc7-4f71-baf5-387e5a00c534"],
             [4, 1]
         );
         assert_eq!(
-            parsed.windows.agent_lid_backup["05923c5a-bfc7-4f71-baf5-387e5a00c534"],
+            parsed.windows.lid_backup["05923c5a-bfc7-4f71-baf5-387e5a00c534"],
             [1, 1]
         );
         assert_eq!(
-            parsed.windows.agent_lid_backup["dc9c4ba4-ddae-4f9c-b6e4-fd78293d3b15"],
+            parsed.windows.lid_backup["dc9c4ba4-ddae-4f9c-b6e4-fd78293d3b15"],
             [2, 0]
         );
+    }
+
+    #[test]
+    fn schema1_combined_action_migrates_to_both_branches() {
+        // Round 4-6 wrote both branches identically through the combined
+        // field, so copying it forward is exact.
+        let mut cfg: Config = toml::from_str(
+            "schema_version = 1\npower_button_action = \"sleep\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.power_button_action, PowerButtonAction::Sleep);
+        assert_eq!(cfg.power_button_action_ac, PowerButtonAction::SystemDefault);
+        cfg.migrate_schema(1);
+        assert_eq!(cfg.power_button_action_ac, PowerButtonAction::Sleep);
+        assert_eq!(cfg.power_button_action_dc, PowerButtonAction::Sleep);
+    }
+
+    #[test]
+    fn schema1_agent_lid_backup_migrates_without_overwrite() {
+        let mut cfg: Config = toml::from_str(
+            "schema_version = 1\n\
+             [windows.agent_lid_backup]\n\
+             aaaa = [1, 1]\n\
+             bbbb = [2, 0]\n\
+             [windows.lid_backup]\n\
+             aaaa = [9, 9]\n",
+        )
+        .unwrap();
+        cfg.migrate_schema(1);
+        // Pre-existing unified entries win (never-overwrite invariant);
+        // the rest of the legacy map moves across wholesale.
+        assert_eq!(cfg.windows.lid_backup["aaaa"], [9, 9]);
+        assert_eq!(cfg.windows.lid_backup["bbbb"], [2, 0]);
+        assert!(cfg.windows.agent_lid_backup.is_empty());
+    }
+
+    #[test]
+    fn schema2_files_skip_migration() {
+        let mut cfg: Config = toml::from_str(
+            "schema_version = 2\npower_button_action = \"sleep\"\n",
+        )
+        .unwrap();
+        cfg.migrate_schema(2);
+        // The legacy field is deliberately ignored at version 2: branches
+        // are the truth and a stale legacy line must not resurrect.
+        assert_eq!(cfg.power_button_action_ac, PowerButtonAction::SystemDefault);
+        assert_eq!(cfg.power_button_action_dc, PowerButtonAction::SystemDefault);
+    }
+
+    #[test]
+    fn legacy_power_button_action_never_serializes() {
+        let mut cfg = Config::default();
+        cfg.power_button_action = PowerButtonAction::Sleep;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        // Exact-key check: the per-branch keys end in _ac/_dc, so a bare
+        // "power_button_action =" match means the legacy key leaked.
+        assert!(!text.contains("power_button_action ="), "{text}");
+        assert!(text.contains("power_button_action_ac = \"system_default\""), "{text}");
     }
 
     #[test]
@@ -492,10 +633,11 @@ mod tests {
         let cfg = Config::default();
         let text = toml::to_string_pretty(&cfg).unwrap();
         assert!(!text.contains("agent_lid_backup"));
+        assert!(!text.contains("lid_backup"));
         assert!(!text.contains("power_button_backup"));
         assert!(text.contains("agent_mode = false"));
         assert!(text.contains("keep_screen_on = false"));
-        assert!(text.contains("power_button_action = \"system_default\""));
+        assert!(text.contains("power_button_action_ac = \"system_default\""));
     }
 
     #[test]

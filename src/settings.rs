@@ -46,6 +46,10 @@ pub struct SettingsState {
     /// re-derived from config on every pass without destroying input.
     /// Empty string means unmanaged.
     pub brightness_edits: [String; 3],
+    /// Persistent edit buffer for the custom lid-close command (round 7):
+    /// same ownership constraint as the hook fields — egui text edits must
+    /// own stable state across frames.
+    pub lid_command_edit: String,
     /// When the window was opened. Creation-time positions are unreliable on
     /// this Windows/winit pair (measured with the widget in round 6: builder
     /// positions are dropped, the window materializes at the (102,102)
@@ -64,6 +68,7 @@ impl SettingsState {
             hook_max: String::new(),
             hooks_initialized: false,
             brightness_edits: [String::new(), String::new(), String::new()],
+            lid_command_edit: String::new(),
             opened_at: std::time::Instant::now(),
         }
     }
@@ -86,6 +91,7 @@ impl PowerModeApp {
         state.hook_max = self.store.config.hooks.on_max.clone();
         state.hooks_initialized = true;
         state.initialize_brightness(&self.store.config.modes);
+        state.lid_command_edit = self.store.config.lid_custom_command.clone();
         self.settings = Some(state);
         // Honest ThrottleStop detection the moment the window opens: the
         // probe is a few in-process file-existence checks (no subprocess, no
@@ -417,21 +423,211 @@ impl PowerModeApp {
         note_box(ui, strings.settings_pb_warning);
         ui.add_space(8.0);
 
-        let labels: [(PowerButtonAction, &str); 5] = [
+        // Round 7: per-branch combo boxes — the Windows-native granularity
+        // the radio group never expressed. Every change applies immediately
+        // through the backup/apply worker chain.
+        let pb_labels: [(PowerButtonAction, &str); 6] = [
             (PowerButtonAction::SystemDefault, strings.pb_system_default),
             (PowerButtonAction::DoNothing, strings.pb_do_nothing),
             (PowerButtonAction::DisplayOff, strings.pb_display_off),
             (PowerButtonAction::Sleep, strings.pb_sleep),
+            (PowerButtonAction::Hibernate, strings.pb_hibernate),
             (PowerButtonAction::ShutDown, strings.pb_shut_down),
         ];
-        let mut current = self.store.config.power_button_action;
-        for (action, label) in labels {
-            ui.radio_value(&mut current, action, label);
+        for ac_branch in [true, false] {
+            let mut current = if ac_branch {
+                self.store.config.power_button_action_ac
+            } else {
+                self.store.config.power_button_action_dc
+            };
+            let row_label = if ac_branch {
+                strings.settings_pb_plugged_in
+            } else {
+                strings.settings_pb_on_battery
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(row_label).color(theme::text_primary()));
+                egui::ComboBox::from_id_salt(if ac_branch { "pb-ac" } else { "pb-dc" })
+                    .selected_text(
+                        pb_labels
+                            .iter()
+                            .find(|(action, _)| *action == current)
+                            .map(|(_, label)| *label)
+                            .unwrap_or(strings.pb_system_default),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (action, label) in pb_labels {
+                            ui.selectable_value(&mut current, action, label);
+                        }
+                    });
+            });
+            let stored = if ac_branch {
+                self.store.config.power_button_action_ac
+            } else {
+                self.store.config.power_button_action_dc
+            };
+            if current != stored {
+                self.settings_actions
+                    .push(SettingsAction::SetPowerButtonBranch(ac_branch, current));
+            }
         }
-        if current != self.store.config.power_button_action {
+        ui.add_space(14.0);
+
+        // --- native lid-close actions (round 7, feature 3a) -----------------
+        // Same per-branch shape as the power button, minus display-off:
+        // powercfg rejects LIDACTION index 4 as malformed (measured).
+        heading(ui, strings.settings_lid_header);
+        caption(ui, strings.settings_lid_intro);
+        ui.add_space(4.0);
+        if crate::lid::force_nothing(
+            self.store.config.agent_mode,
+            self.store.config.lid_custom_action,
+        ) {
+            note_box(ui, strings.settings_lid_native_hidden_note);
+            ui.add_space(4.0);
+        }
+        let native_labels: [(crate::lid::NativeLidAction, &str); 5] = [
+            (crate::lid::NativeLidAction::SystemDefault, strings.pb_system_default),
+            (crate::lid::NativeLidAction::DoNothing, strings.pb_do_nothing),
+            (crate::lid::NativeLidAction::Sleep, strings.pb_sleep),
+            (crate::lid::NativeLidAction::Hibernate, strings.pb_hibernate),
+            (crate::lid::NativeLidAction::ShutDown, strings.pb_shut_down),
+        ];
+        for ac_branch in [true, false] {
+            let mut current = if ac_branch {
+                self.store.config.lid_action_ac
+            } else {
+                self.store.config.lid_action_dc
+            };
+            let row_label = if ac_branch {
+                strings.settings_pb_plugged_in
+            } else {
+                strings.settings_pb_on_battery
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(row_label).color(theme::text_primary()));
+                egui::ComboBox::from_id_salt(if ac_branch { "lid-ac" } else { "lid-dc" })
+                    .selected_text(
+                        native_labels
+                            .iter()
+                            .find(|(action, _)| *action == current)
+                            .map(|(_, label)| *label)
+                            .unwrap_or(strings.pb_system_default),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (action, label) in native_labels {
+                            ui.selectable_value(&mut current, action, label);
+                        }
+                    });
+            });
+            let stored = if ac_branch {
+                self.store.config.lid_action_ac
+            } else {
+                self.store.config.lid_action_dc
+            };
+            if current != stored {
+                self.settings_actions
+                    .push(SettingsAction::SetLidBranch(ac_branch, current));
+            }
+        }
+        ui.add_space(14.0);
+
+        // --- custom lid-close behavior (round 7, feature 3b) -----------------
+        heading(ui, strings.settings_lid_custom_header);
+        caption(ui, strings.settings_lid_custom_intro);
+        ui.add_space(4.0);
+        let custom_labels: [(crate::lid::LidCustomAction, &str); 6] = [
+            (
+                crate::lid::LidCustomAction::SystemDefault,
+                strings.lid_custom_system_default,
+            ),
+            (crate::lid::LidCustomAction::DoNothing, strings.lid_custom_do_nothing),
+            (
+                crate::lid::LidCustomAction::CycleModes,
+                strings.lid_custom_cycle_modes,
+            ),
+            (
+                crate::lid::LidCustomAction::SwitchMode,
+                strings.lid_custom_switch_mode,
+            ),
+            (
+                crate::lid::LidCustomAction::RunCommand,
+                strings.lid_custom_run_command,
+            ),
+            (
+                crate::lid::LidCustomAction::DisplayOff,
+                strings.lid_custom_display_off,
+            ),
+        ];
+        let mut custom = self.store.config.lid_custom_action;
+        egui::ComboBox::from_id_salt("lid-custom")
+            .selected_text(
+                custom_labels
+                    .iter()
+                    .find(|(action, _)| *action == custom)
+                    .map(|(_, label)| *label)
+                    .unwrap_or(strings.lid_custom_system_default),
+            )
+            .show_ui(ui, |ui| {
+                for (action, label) in custom_labels {
+                    ui.selectable_value(&mut custom, action, label);
+                }
+            });
+        if custom != self.store.config.lid_custom_action {
             self.settings_actions
-                .push(SettingsAction::SetPowerButton(current));
+                .push(SettingsAction::SetLidCustomAction(custom));
         }
+
+        // Conditional parameter controls for the two parameterized actions.
+        if self.store.config.lid_custom_action == crate::lid::LidCustomAction::SwitchMode {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(strings.settings_lid_mode_label)
+                        .color(theme::text_primary()),
+                );
+                let mut slug = self.store.config.lid_custom_mode.clone();
+                egui::ComboBox::from_id_salt("lid-custom-mode")
+                    .selected_text(slug_label(&slug, strings))
+                    .show_ui(ui, |ui| {
+                        for mode in Mode::ALL {
+                            if ui
+                                .selectable_label(
+                                    slug == mode.slug(),
+                                    localized_mode_name(mode, strings),
+                                )
+                                .clicked()
+                            {
+                                slug = mode.slug().to_owned();
+                            }
+                        }
+                    });
+                if slug != self.store.config.lid_custom_mode {
+                    self.settings_actions
+                        .push(SettingsAction::SetLidCustomMode(slug));
+                }
+            });
+        }
+        if self.store.config.lid_custom_action == crate::lid::LidCustomAction::RunCommand {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(strings.settings_lid_command_label)
+                        .color(theme::text_primary()),
+                );
+                if let Some(state) = self.settings.as_mut() {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut state.lid_command_edit)
+                            .desired_width(320.0),
+                    );
+                    if response.changed() {
+                        let command = state.lid_command_edit.clone();
+                        self.settings_actions
+                            .push(SettingsAction::SetLidCustomCommand(command));
+                    }
+                }
+            });
+        }
+        ui.add_space(4.0);
+        caption(ui, strings.settings_lid_precedence_note);
     }
 
     fn render_settings_agent(&mut self, ui: &mut egui::Ui) {
@@ -651,9 +847,37 @@ pub enum SettingsAction {
     SetEsPreference(Mode, EnergySaverPreference),
     SetBrightness(Mode, Option<u32>),
     SetPowerButton(PowerButtonAction),
+    /// Round 7 per-branch power-button selection; bool is true for AC.
+    SetPowerButtonBranch(bool, PowerButtonAction),
+    /// Round 7 per-branch native lid action selection; bool is true for AC.
+    SetLidBranch(bool, crate::lid::NativeLidAction),
+    SetLidCustomAction(crate::lid::LidCustomAction),
+    SetLidCustomMode(String),
+    SetLidCustomCommand(String),
     ToggleWidgetOnTop,
     SetOpacity(f32),
     SetHook(Mode, String),
+}
+
+/// Localized display name of a mode — the same mapping the modes section
+/// and panel use, factored out for the custom-lid picker.
+fn localized_mode_name(mode: Mode, strings: &crate::i18n::Strings) -> &'static str {
+    match mode {
+        Mode::Eco => strings.mode_eco,
+        Mode::Normal => strings.mode_normal,
+        Mode::Max => strings.mode_max,
+    }
+}
+
+/// Display label for a mode slug in the custom-lid mode picker. Falls back
+/// to the raw slug for unknown values — honest rather than silent.
+fn slug_label(slug: &str, strings: &crate::i18n::Strings) -> String {
+    Mode::ALL
+        .iter()
+        .copied()
+        .find(|mode| mode.slug() == slug)
+        .map(|mode| localized_mode_name(mode, strings).to_owned())
+        .unwrap_or_else(|| slug.to_owned())
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {

@@ -381,6 +381,22 @@ pub fn write_lid_action(scheme: &str, ac: u32, dc: u32) -> Result<()> {
     set_ac_dc(scheme, SUB_BUTTONS, LIDACTION, ac, dc)
 }
 
+/// Write one supply branch of the lid close action. Round 7 manages AC and
+/// DC independently (separate user selects): a branch set to "system
+/// default" is never written, so this single-branch primitive is the honest
+/// write path — the untouched branch keeps whatever the system/user had.
+pub fn write_lid_action_ac(scheme: &str, ac: u32) -> Result<()> {
+    run_powercfg(&["/setacvalueindex", scheme, SUB_BUTTONS, LIDACTION, &ac.to_string()])?;
+    Ok(())
+}
+
+/// Write the DC supply branch of the lid close action; see
+/// [`write_lid_action_ac`] for why single-branch writes exist.
+pub fn write_lid_action_dc(scheme: &str, dc: u32) -> Result<()> {
+    run_powercfg(&["/setdcvalueindex", scheme, SUB_BUTTONS, LIDACTION, &dc.to_string()])?;
+    Ok(())
+}
+
 /// Read the power-button action AC/DC indices of one scheme. Plain `/query`
 /// prints only the scheme header for this hidden setting on Windows 11; `/qh`
 /// is the documented hidden-settings query and is what power-mode validates.
@@ -398,6 +414,19 @@ pub fn read_power_button_action(scheme: &str) -> Result<(u32, u32)> {
 /// after the batch so the new value applies immediately.
 pub fn write_power_button_action(scheme: &str, ac: u32, dc: u32) -> Result<()> {
     set_ac_dc(scheme, SUB_BUTTONS_ALIAS, PBUTTONACTION_ALIAS, ac, dc)
+}
+
+/// Write one supply branch of the power-button action. Round 7 manages the
+/// branches independently; system-default branches are never written.
+pub fn write_power_button_action_ac(scheme: &str, ac: u32) -> Result<()> {
+    run_powercfg(&["/setacvalueindex", scheme, SUB_BUTTONS_ALIAS, PBUTTONACTION_ALIAS, &ac.to_string()])?;
+    Ok(())
+}
+
+/// Write the DC supply branch of the power-button action.
+pub fn write_power_button_action_dc(scheme: &str, dc: u32) -> Result<()> {
+    run_powercfg(&["/setdcvalueindex", scheme, SUB_BUTTONS_ALIAS, PBUTTONACTION_ALIAS, &dc.to_string()])?;
+    Ok(())
 }
 
 /// True when the scheme GUID is still present in `powercfg /list`. Restore

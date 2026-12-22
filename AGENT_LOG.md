@@ -569,3 +569,30 @@ The round-6 linux `cargo check` caught two real defects the Windows build cannot
 - Windows `cargo build --release`: success, incremental rebuild 41.5–56 s. Executable **5,400,064 bytes** — inside the < 15 MB budget — with the VERSIONINFO resource verifiably embedded (`FileVersionInfo` reads FileDescription `power-mode — Eco/Normal/Max power switching`, FileVersion `0.6.0`, ProductName `power-mode`); GUI subsystem, no console window.
 - Linux `cargo check --target x86_64-unknown-linux-gnu`: **clean** — zero errors, zero warnings — after the tray/watcher cross-platform repairs; Windows `cargo check` likewise warning-free.
 - The D11 toolchain chain on this machine: MSYS2 binutils windres + the `rcpp-shim` passthrough preprocessor (`target/tools/rcpp-shim/gcc.exe`, compiled once by `scripts/setup-windows-build.ps1`); measured windres preprocessor invocation `gcc -E -xc -DRC_INVOKED <input>`, shim strips comments because comments are a preprocessor-level — not parser-level — feature of rc files (both `//` and `/* */` are syntax errors at the GNU windres parser, measured).
+
+## Round 7 — watts display, display-item customization (features 1+2)
+
+### SystemBatteryState watts — machine measurements (CHUWI MiniBook X, U300)
+
+- `NtPowerInformation(SystemBatteryState)` level 5 layout verified: boolean bytes at +0..+3 (AC line, present, charging, discharging), ULONG capacity fields at +8/+12 (max/remaining mWh), signed rate at +16 (mW), estimate at +20.
+- **Rate is a firmware-quantized stepwise estimate, not a live meter.** At 100% charge on AC the machine topped the battery at 934–1102 mW trickle, then dropped to exactly 0 mW when truly full. Earlier measurements during active charging: 1314–7797 mW, changing only when the capacity register ticks.
+- **Rate does not respond to CPU load on AC**: a 20 s all-core stress window produced no rate change — on AC it is charge-controller telemetry, not system consumption.
+- The discharge path could not be measured remotely (machine was AC-connected throughout every observation window); sign handling is deliberately magnitude-based with direction from the charging/discharging flags, so either firmware sign convention renders correctly.
+- Zero rate means "firmware not reporting" and hides the watts display — validated live: with Rate=0 the panel battery line renders the plain `charging` fallback word, exactly as designed.
+
+### Empirical validation of features 1+2 (dev instance, sandboxed config)
+
+- Widget with Rate=934 mW displayed `100% ↑ 0.9 W charging` — matches the firmware reading divided by 1000 within rounding (screenshot `shot1-widget-default.png`).
+- External config edit `watts=false` picked up by the file watcher in ≤ 3 s (`external config edit picked up; applying` in the dev log) — widget re-rendered without watts; `cpu_load`/`cpu_freq` off removed the CPU segment entirely; restoring defaults brought everything back (screenshots shot3/shot4/shot5).
+- Settings UI chain measured end-to-end: one physical click on the `Charge/discharge power, watts` checkbox wrote `watts = false` into the sandbox config file within the same second — no deferred action involved, direct mutation + save.
+- **Panel dynamic collapse validated live**: with all six display items off, the open panel dropped the entire status card and the window shrank in height within one second — no dead framed space, no reopen needed (screenshots `panel-collapsed.png` vs `panel-restored.png`). The egui immediate-viewport builder re-sent each frame does apply inner-size changes on this Windows/winit pairing.
+- Panel fallback correctness: Rate=0 → battery line `100% · charging` (no watts, no garbage) — the honesty requirement of the spec demonstrated on real firmware behavior.
+
+### Validation tooling facts (cost hours, record for future rounds)
+
+- **Tray icons of a fresh dev instance land in the hidden overflow popup**; `Shell_NotifyIconGetRect` then returns virtual popup-space coordinates that can be entirely offscreen (measured y=1285–1315 on a 1200 px tall screen). The two-stage click works: click the overflow chevron, then click the icon inside the opened popup at its visible position.
+- For visible tray icons `Shell_NotifyIconGetRect` returns physical pixels consistently regardless of the calling process's DPI awareness context (probed unaware/system-aware/per-monitor-v2 — identical results, matching the production app's own anchor logs).
+- **The probe process's DPI awareness changes `GetWindowRect` results**: a non-aware probe reported the widget at logical 40,480 368x116 while a DPI-aware probe measured physical 50,600 460x145 — exactly ×1.25. Click math must know which space the coordinates came from.
+- Windows 11 26H2 tracks tray icon registration in `HKCU\Control Panel\NotifyIconSettings\<uid>` with `IconGuid`+`ExecutablePath` values.
+- **Dev instances adopt existing PowerMode schemes by name** — they do not duplicate duplicates. Cleanup must never delete scheme GUIDs found in a dev sandbox config: those are the production instance's schemes. The round-7 validation script attempted exactly that and was saved only by the powercfg active-scheme deletion guard (eco was active). Rule: diff `powercfg /list` before/after and delete only GUIDs that did not pre-exist.
+- First dev launch in a fresh sandbox is slow: scheme creation + system font load ≈ 8–9 s before the widget window appears; subsequent launches are fast. Poll for windows, never fixed-sleep.
