@@ -14,6 +14,25 @@
 //!   semi-documented but structurally stable `PROCESSOR_POWER_INFORMATION`
 //!   readback (current MHz per processor). Best-effort: absent means the
 //!   panel simply hides the frequency.
+//! * Battery power (watts): `NtPowerInformation(SystemBatteryState)` — the
+//!   documented `SYSTEM_BATTERY_STATE` structure (WinNT.h) whose `Rate`
+//!   field is the firmware's charge/discharge power estimate in milliwatts.
+//!   Documented sign semantics: positive while charging, negative while
+//!   discharging, with the caveat that some firmware reports magnitudes
+//!   only — direction is therefore taken from the Charging/Discharging
+//!   flags and the magnitude from the absolute value.
+//!
+//!   Round-7 machine measurements (Windows 11 26H2, Intel U300): on AC the
+//!   value is charge-controller telemetry updated in steps only when the
+//!   capacity register ticks over (every ~15-30 s while charging at 7+ W,
+//!   every few minutes in the full-battery taper region). It does **not**
+//!   respond to CPU load on AC within a 20 s stress window — it is not a
+//!   live system power meter there. Zero means "firmware not reporting"
+//!   and hides the display, as does any reading with neither direction
+//!   flag set. The discharge path could not be measured remotely (the
+//!   machine was AC-connected whenever under observation); sign handling
+//!   follows the documented semantics and is deliberately magnitude-based
+//!   so either firmware convention renders correctly.
 
 
 /// Battery/power-adapter snapshot. `percent` is 0-100 (255 means unknown in
@@ -28,6 +47,53 @@ pub struct BatteryStatus {
     /// False on machines without a battery (the API reports flag 128 =
     /// no system battery). The panel hides the battery line then.
     pub present: bool,
+    /// Firmware charge/discharge power estimate in milliwatts, signed exactly
+    /// as the kernel reports it (positive = charging per the documented
+    /// semantics). None when the machine has no battery or the kernel read
+    /// failed. The discharging direction is not part of the legacy
+    /// GetSystemPowerStatus surface and is re-derived in `read_battery`.
+    pub rate_mw: Option<i32>,
+    /// SYSTEM_BATTERY_STATE.Discharging flag, needed because the documented
+    /// GetSystemPowerStatus battery-flag byte has no discharging bit.
+    pub discharging: bool,
+}
+
+/// Direction of battery power flow for the watts display. Taken from the
+/// firmware flags rather than the sign of `Rate`, because the documentation
+/// explicitly warns that some batteries report magnitudes only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WattsDirection {
+    Charging,
+    Discharging,
+}
+
+/// Honest watts presentation decision for one battery snapshot.
+///
+/// Returns `(watts, direction)` or None when there is nothing truthful to
+/// show. The garbage filters are the product of the round-7 spec's honesty
+/// requirement and the machine measurements in the module documentation:
+///
+/// * no battery, no rate reading, or a zero rate — hidden;
+/// * charging flag set with a nonzero rate — charge power, magnitude in W;
+/// * discharging flag set with a nonzero rate — consumption, magnitude in W;
+/// * neither flag set — the battery is inert, so a nonzero rate would be
+///   firmware garbage: hidden.
+pub fn watts_display(battery: &BatteryStatus) -> Option<(f32, WattsDirection)> {
+    if !battery.present {
+        return None;
+    }
+    let rate = battery.rate_mw?;
+    if rate == 0 {
+        return None;
+    }
+    let watts = rate.abs() as f32 / 1000.0;
+    if battery.charging {
+        Some((watts, WattsDirection::Charging))
+    } else if battery.discharging {
+        Some((watts, WattsDirection::Discharging))
+    } else {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -59,6 +125,7 @@ pub fn read_battery() -> Option<BatteryStatus> {
     if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
         return None;
     }
+    let kernel_battery = read_system_battery_state();
     // battery_flag bits: 1 = high, 2 = low, 4 = critical, 8 = charging,
     // 128 = no system battery, 255 = unknown status.
     if status.battery_flag == 255 || status.battery_flag & 128 != 0 {
@@ -68,6 +135,8 @@ pub fn read_battery() -> Option<BatteryStatus> {
             charging: false,
             seconds_remaining: None,
             present: false,
+            rate_mw: None,
+            discharging: false,
         });
     }
     let percent = if status.battery_life_percent <= 100 {
@@ -86,6 +155,52 @@ pub fn read_battery() -> Option<BatteryStatus> {
         charging: status.battery_flag & 8 != 0,
         seconds_remaining: seconds,
         present: true,
+        rate_mw: kernel_battery.map(|state| state.rate),
+        discharging: kernel_battery.is_some_and(|state| state.discharging),
+    })
+}
+
+/// Kernel `SYSTEM_BATTERY_STATE` projection used by the watts display. Only
+/// the fields power-mode consumes; the full structure is documented in
+/// WinNT.h and its layout verified against ntpoapi.h.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+struct KernelBatteryState {
+    rate: i32,
+    discharging: bool,
+}
+
+/// `NtPowerInformation(SystemBatteryState)` readback. Level 5 is documented
+/// in the power-management header set; the output structure layout is:
+/// 4 boolean bytes (AC line, present, charging, discharging), 3 spare bytes,
+/// 1 tag byte, then six ULONGs — max capacity, remaining capacity, rate,
+/// estimated time, two alert thresholds. Offsets verified empirically on the
+/// round-7 machine: capacity values land exactly at +8/+12 with plausible
+/// mWh magnitudes and the milliwatt rate at +16.
+#[cfg(windows)]
+fn read_system_battery_state() -> Option<KernelBatteryState> {
+    let api = crate::energysaver::ntdll_power_information()?;
+    let mut buffer = [0u8; 32];
+    let status = unsafe {
+        api(
+            5, // SystemBatteryState
+            std::ptr::null(),
+            0,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let present = buffer[1] != 0;
+    if !present {
+        return None;
+    }
+    let rate = i32::from_le_bytes(buffer[16..20].try_into().ok()?);
+    Some(KernelBatteryState {
+        rate,
+        discharging: buffer[3] != 0,
     })
 }
 
@@ -199,4 +314,75 @@ fn num_cpus_upper_bound() -> usize {
 #[cfg(not(windows))]
 pub fn read_cpu_mhz() -> Option<u32> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn battery(rate_mw: Option<i32>, charging: bool, discharging: bool) -> BatteryStatus {
+        BatteryStatus {
+            percent: Some(75),
+            on_ac: charging,
+            charging,
+            seconds_remaining: None,
+            present: true,
+            rate_mw,
+            discharging,
+        }
+    }
+
+    #[test]
+    fn watts_hidden_without_battery_or_reading() {
+        let mut absent = battery(Some(5000), true, false);
+        absent.present = false;
+        assert_eq!(watts_display(&absent), None);
+        assert_eq!(watts_display(&battery(None, true, false)), None);
+    }
+
+    #[test]
+    fn watts_hidden_on_zero_rate_and_inert_flags() {
+        assert_eq!(watts_display(&battery(Some(0), true, false)), None);
+        assert_eq!(watts_display(&battery(Some(0), false, true)), None);
+        // Neither direction flag: the battery is inert, any nonzero rate is
+        // firmware garbage and must not be displayed.
+        assert_eq!(watts_display(&battery(Some(4200), false, false)), None);
+        assert_eq!(watts_display(&battery(Some(-4200), false, false)), None);
+    }
+
+    #[test]
+    fn charging_direction_uses_magnitude() {
+        assert_eq!(
+            watts_display(&battery(Some(7800), true, false)),
+            Some((7.8, WattsDirection::Charging))
+        );
+        // Negative-while-charging firmware weirdness still renders the
+        // correct magnitude because direction comes from the flag.
+        assert_eq!(
+            watts_display(&battery(Some(-7800), true, false)),
+            Some((7.8, WattsDirection::Charging))
+        );
+    }
+
+    #[test]
+    fn discharging_direction_uses_magnitude_for_either_sign_convention() {
+        assert_eq!(
+            watts_display(&battery(Some(-12300), false, true)),
+            Some((12.3, WattsDirection::Discharging))
+        );
+        assert_eq!(
+            watts_display(&battery(Some(12300), false, true)),
+            Some((12.3, WattsDirection::Discharging))
+        );
+    }
+
+    #[test]
+    fn charging_flag_wins_when_both_flags_set() {
+        // Contradictory firmware state: the documented charging indication
+        // is the stronger signal (AC power is present).
+        assert_eq!(
+            watts_display(&battery(Some(5000), true, true)),
+            Some((5.0, WattsDirection::Charging))
+        );
+    }
 }

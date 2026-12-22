@@ -10,6 +10,7 @@
 //! users could not discover, and egui 0.38's containment hit-testing lets
 //! foreground controls keep their clicks while drags fall through.
 
+use crate::config::DisplayItems;
 use crate::mode::Mode;
 use crate::sysmon::BatteryStatus;
 use crate::theme;
@@ -82,6 +83,7 @@ pub fn show_widget(
     strings: &crate::i18n::Strings,
     opacity: f32,
     live: &WidgetLive,
+    display: DisplayItems,
 ) -> Vec<WidgetAction> {
     let mut actions = Vec::new();
     let outer_rect = ui.max_rect();
@@ -152,7 +154,7 @@ pub fn show_widget(
 
     // --- compact live status line ------------------------------------------------
     let status_y = cards_top + card_h + 8.0;
-    render_live_line(ui, outer_rect.min.x + margin + 2.0, status_y, strings, live);
+    render_live_line(ui, outer_rect.min.x + margin + 2.0, status_y, strings, live, display);
 
     // --- toggle chips row ---------------------------------------------------------
     let chips_y = status_y + 20.0;
@@ -263,55 +265,87 @@ fn render_live_line(
     y: f32,
     strings: &crate::i18n::Strings,
     live: &WidgetLive,
+    display: DisplayItems,
 ) {
     let mut cursor = x;
-    if let Some(battery) = live.battery.filter(|battery| battery.present) {
-        let fill = battery.percent.unwrap_or(0) as f32 / 100.0;
-        let color = if battery.on_ac {
-            Color32::from_rgb(120, 200, 130)
-        } else {
-            theme::text_secondary()
-        };
-        theme::draw_battery(
-            ui.painter(),
-            Pos2::new(cursor + 8.0, y + 6.0),
-            fill,
-            battery.charging,
-            color,
-        );
-        cursor += 19.0;
-        let mut text = String::new();
-        if let Some(percent) = battery.percent {
-            text.push_str(&format!("{percent}%"));
+    // Battery segment: hidden entirely when the user disabled every battery
+    // item — the icon is part of the data presentation here, not a separate
+    // affordance (unlike the panel, where the line itself collapses).
+    if display.any_battery_item() {
+        if let Some(battery) = live.battery.filter(|battery| battery.present) {
+            let fill = battery.percent.unwrap_or(0) as f32 / 100.0;
+            let color = if battery.on_ac {
+                Color32::from_rgb(120, 200, 130)
+            } else {
+                theme::text_secondary()
+            };
+            theme::draw_battery(
+                ui.painter(),
+                Pos2::new(cursor + 8.0, y + 6.0),
+                fill,
+                battery.charging,
+                color,
+            );
+            cursor += 19.0;
+            let watts = if display.watts {
+                crate::sysmon::watts_display(&battery)
+            } else {
+                None
+            };
+            let mut parts: Vec<String> = Vec::new();
+            if display.battery_percent {
+                if let Some(percent) = battery.percent {
+                    parts.push(format!("{percent}%"));
+                }
+            }
+            match watts {
+                Some((w, crate::sysmon::WattsDirection::Charging)) => {
+                    parts.push(format!("↑ {w:.1} W {}", strings.panel_watts_charging));
+                }
+                Some((w, crate::sysmon::WattsDirection::Discharging)) => {
+                    parts.push(format!("↓ {w:.1} W {}", strings.panel_watts_consumption));
+                }
+                None => {
+                    if battery.charging {
+                        parts.push(strings.panel_battery_charging.to_owned());
+                    }
+                }
+            }
+            let text = parts.join(" ");
+            let width = measure_chip(ui, &text);
+            ui.painter().text(
+                Pos2::new(cursor, y + 6.0),
+                Align2::LEFT_CENTER,
+                text,
+                FontId::proportional(10.0),
+                theme::text_secondary(),
+            );
+            cursor += width + 12.0;
         }
-        if battery.charging {
-            text.push_str(&format!(" {}", strings.panel_battery_charging));
+    }
+    if display.any_cpu_item() {
+        let mut cpu_text = format!("{} ", strings.panel_cpu);
+        let mut parts: Vec<String> = Vec::new();
+        if display.cpu_load {
+            match live.cpu_percent {
+                Some(fraction) => parts.push(format!("{:.0}%", fraction * 100.0)),
+                None => parts.push("—".to_owned()),
+            }
         }
-        let width = measure_chip(ui, &text);
+        if display.cpu_freq {
+            if let Some(mhz) = live.cpu_mhz {
+                parts.push(format!("{:.1} GHz", mhz as f32 / 1000.0));
+            }
+        }
+        cpu_text.push_str(&parts.join(" "));
         ui.painter().text(
             Pos2::new(cursor, y + 6.0),
             Align2::LEFT_CENTER,
-            text,
+            cpu_text,
             FontId::proportional(10.0),
             theme::text_secondary(),
         );
-        cursor += width + 12.0;
     }
-    let mut cpu_text = format!("{} ", strings.panel_cpu);
-    match live.cpu_percent {
-        Some(fraction) => cpu_text.push_str(&format!("{:.0}%", fraction * 100.0)),
-        None => cpu_text.push_str("—"),
-    }
-    if let Some(mhz) = live.cpu_mhz {
-        cpu_text.push_str(&format!(" {:.1} GHz", mhz as f32 / 1000.0));
-    }
-    ui.painter().text(
-        Pos2::new(cursor, y + 6.0),
-        Align2::LEFT_CENTER,
-        cpu_text,
-        FontId::proportional(10.0),
-        theme::text_secondary(),
-    );
 }
 
 fn toggle_chip(

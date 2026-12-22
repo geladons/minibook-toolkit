@@ -483,6 +483,67 @@ impl PowerModeApp {
         {
             self.settings_actions.push(SettingsAction::SetOpacity(opacity));
         }
+        ui.add_space(12.0);
+
+        // --- display-item customization (round 7, feature 2) ---------------
+        // Every toggle is live-applied: panel and widget rendering read the
+        // config on every frame, and the panel window shrinks/grows with the
+        // remaining content. Direct config mutation plus save — no window or
+        // worker involvement, so no deferred action is needed.
+        ui.label(
+            egui::RichText::new(strings.settings_display_items_header)
+                .size(13.0)
+                .color(theme::text_primary()),
+        );
+        ui.add_space(4.0);
+        let rows: [(bool, &'static str); 6] = [
+            (
+                self.store.config.display.battery_percent,
+                strings.settings_display_battery_percent,
+            ),
+            (
+                self.store.config.display.watts,
+                strings.settings_display_watts,
+            ),
+            (
+                self.store.config.display.time_remaining,
+                strings.settings_display_time_remaining,
+            ),
+            (
+                self.store.config.display.cpu_load,
+                strings.settings_display_cpu_load,
+            ),
+            (
+                self.store.config.display.cpu_freq,
+                strings.settings_display_cpu_freq,
+            ),
+            (
+                self.store.config.display.effective_state,
+                strings.settings_display_effective_state,
+            ),
+        ];
+        let mut changed = false;
+        // Fixed-order rows: the index IS the field identity, no matching needed.
+        for (index, (value, label)) in rows.into_iter().enumerate() {
+            let mut v = value;
+            if checkbox(ui, &mut v, label) {
+                let display = &mut self.store.config.display;
+                match index {
+                    0 => display.battery_percent = v,
+                    1 => display.watts = v,
+                    2 => display.time_remaining = v,
+                    3 => display.cpu_load = v,
+                    4 => display.cpu_freq = v,
+                    _ => display.effective_state = v,
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_config();
+        }
+        ui.add_space(4.0);
+        caption(ui, strings.settings_display_watts_note);
     }
 
     fn render_settings_throttlestop(&mut self, ui: &mut egui::Ui) {

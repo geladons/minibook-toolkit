@@ -1237,7 +1237,7 @@ impl PowerModeApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    fn save_config(&mut self) {
+    pub(crate) fn save_config(&mut self) {
         if let Err(err) = self.store.save() {
             crate::logging::log_line(&format!("config save failed: {err}"));
         } else {
@@ -1673,6 +1673,7 @@ impl eframe::App for PowerModeApp {
             strings,
             self.store.config.widget_opacity,
             &widget_live,
+            self.store.config.display,
         );
         let ctx = ui.ctx().clone();
         for action in actions {

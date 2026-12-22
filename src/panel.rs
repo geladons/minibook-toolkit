@@ -19,14 +19,70 @@ use crate::theme;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Vec2};
 use std::time::{Duration, Instant};
 
-/// Logical panel size at 100% zoom. Width fits three description lines of
-/// both languages; height is fixed because content is fixed.
+/// Logical panel width at 100% zoom. Fits three description lines of both
+/// languages. The height is dynamic since round 7: the live-data card
+/// collapses line by line when the user disables display items in settings
+/// (feature: customizable panel/widget info), so the window never shows a
+/// dead empty card. `PANEL_MAX_HEIGHT` is the full-content height.
 // Height fits the content exactly (measured against the render layout:
 // 18 inner top + 24 header + 156 cards + 6 + 70 status + 60 toggles + 4 +
 // 28 action row + 10 bottom padding + 6 plate margin = 382, rounded up) —
 // the original 446 left ~80 px of dead plate at the bottom, visibly
 // disconnected from the content in round-6 screenshots.
-pub const PANEL_SIZE: [f32; 2] = [348.0, 384.0];
+pub const PANEL_WIDTH: f32 = 348.0;
+pub const PANEL_MAX_HEIGHT: f32 = 384.0;
+/// Height of the panel with the live-data card completely removed.
+pub const PANEL_MIN_HEIGHT: f32 = 314.0;
+
+/// Backwards-compatible constant for the anchoring fallback math; the live
+/// height comes from `PowerModeApp::panel_size`.
+pub const PANEL_SIZE: [f32; 2] = [PANEL_WIDTH, PANEL_MAX_HEIGHT];
+
+/// Height of the live-data status card including its 12 px trailing gap,
+/// for the two possible content lines. Two lines reproduce the round-6
+/// geometry exactly (58 + 12); one line collapses to a single-row card;
+/// zero lines remove the card and its gap from the layout entirely.
+/// Pure layout arithmetic, separated for unit testing.
+pub fn status_card_height(battery_line: bool, cpu_line: bool) -> f32 {
+    let lines = battery_line as u32 + cpu_line as u32;
+    match lines {
+        0 => 0.0,
+        1 => 33.0 + 12.0,
+        _ => 58.0 + 12.0,
+    }
+}
+
+/// Total panel window height for a given status-card height. The fixed
+/// content (header, mode cards, toggles, action row, plate margins) is
+/// exactly `PANEL_MIN_HEIGHT` tall; the card adds its own height on top.
+pub fn panel_height_for(card_height_with_gap: f32) -> f32 {
+    PANEL_MIN_HEIGHT + card_height_with_gap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_content_reproduces_round6_height() {
+        assert_eq!(status_card_height(true, true), 70.0);
+        assert_eq!(panel_height_for(status_card_height(true, true)), PANEL_MAX_HEIGHT);
+    }
+
+    #[test]
+    fn empty_status_removes_card_completely() {
+        assert_eq!(status_card_height(false, false), 0.0);
+        assert_eq!(panel_height_for(status_card_height(false, false)), PANEL_MIN_HEIGHT);
+    }
+
+    #[test]
+    fn single_line_is_between_min_and_max() {
+        let height = panel_height_for(status_card_height(true, false));
+        assert!(height > PANEL_MIN_HEIGHT);
+        assert!(height < PANEL_MAX_HEIGHT);
+        assert_eq!(height, panel_height_for(status_card_height(false, true)));
+    }
+}
 
 pub const PANEL_VIEWPORT_ID: &str = "panel";
 
@@ -103,6 +159,31 @@ impl PowerModeApp {
         );
     }
 
+    /// Live-data line visibility derived from the user's display-item
+    /// config plus the actual battery presence. The battery line exists
+    /// only when at least one battery data item is enabled AND the machine
+    /// has a battery; the CPU line exists when at least one CPU item is
+    /// enabled. Pure inputs, unit-testable through `status_card_layout`.
+    fn status_line_visibility(&self) -> (bool, bool) {
+        let items = self.store.config.display;
+        let battery_present = self
+            .panel
+            .as_ref()
+            .and_then(|panel| panel.battery)
+            .is_some_and(|battery| battery.present);
+        let battery_line = battery_present && items.any_battery_item();
+        let cpu_line = items.any_cpu_item();
+        (battery_line, cpu_line)
+    }
+
+    /// Dynamic panel size: the live-data card collapses per hidden line and
+    /// disappears entirely when the user disabled every data item, so the
+    /// window never frames dead space. Width is constant.
+    pub fn panel_size(&self) -> [f32; 2] {
+        let (battery_line, cpu_line) = self.status_line_visibility();
+        [PANEL_WIDTH, panel_height_for(status_card_height(battery_line, cpu_line))]
+    }
+
     /// Compute the anchored position and push it to the panel viewport.
     /// Coordinates from the shell are physical pixels; egui points divide by
     /// the native pixels-per-point of the viewport's monitor.
@@ -151,7 +232,8 @@ impl PowerModeApp {
             }
         }
 
-        let (panel_w, panel_h) = (PANEL_SIZE[0] as f64, PANEL_SIZE[1] as f64);
+        let live_size = self.panel_size();
+        let (panel_w, panel_h) = (live_size[0] as f64, live_size[1] as f64);
         let scale = ppp as f64;
 
         let mut x: f64;
@@ -199,11 +281,12 @@ impl PowerModeApp {
         if self.panel.is_none() {
             return;
         }
+        let size = self.panel_size();
         let mut builder = egui::ViewportBuilder::default()
             .with_title("power-mode panel")
-            .with_inner_size(PANEL_SIZE)
-            .with_min_inner_size(PANEL_SIZE)
-            .with_max_inner_size(PANEL_SIZE)
+            .with_inner_size(size)
+            .with_min_inner_size(size)
+            .with_max_inner_size(size)
             .with_resizable(false)
             .with_decorations(false)
             .with_transparent(true)
@@ -291,14 +374,19 @@ impl PowerModeApp {
         );
         // Effective-state line: the honest summary of what the machine
         // actually runs (validation defect D9). Right-aligned small text.
-        let effective_text = self.effective_summary_line(strings);
-        ui.painter().text(
-            Pos2::new(inner.max.x - 2.0, cursor_y + 9.0),
-            Align2::RIGHT_CENTER,
-            effective_text,
-            FontId::proportional(10.0),
-            theme::text_faint(),
-        );
+        // User-toggleable since round 7 (display-item customization).
+        if self.store.config.display.effective_state {
+            let effective_text = self.effective_summary_line(strings);
+            if !effective_text.is_empty() {
+                ui.painter().text(
+                    Pos2::new(inner.max.x - 2.0, cursor_y + 9.0),
+                    Align2::RIGHT_CENTER,
+                    effective_text,
+                    FontId::proportional(10.0),
+                    theme::text_faint(),
+                );
+            }
+        }
         cursor_y += 24.0;
 
         // --- mode cards ----------------------------------------------------
@@ -349,13 +437,21 @@ impl PowerModeApp {
         cursor_y += 6.0;
 
         // --- status section -------------------------------------------------
-        let status_rect = egui::Rect::from_min_size(
-            Pos2::new(inner.min.x, cursor_y),
-            Vec2::new(full_w, 58.0),
-        );
-        ui.painter().rect_filled(status_rect, 8.0, theme::card_fill());
-        self.render_panel_status(ui, status_rect, strings);
-        cursor_y += 58.0 + 12.0;
+        // Dynamic since round 7: hidden display items collapse the card line
+        // by line; disabling everything removes the card entirely (and the
+        // window shrinks accordingly — see `panel_size`).
+        let (battery_line, cpu_line) = self.status_line_visibility();
+        let card_height = status_card_height(battery_line, cpu_line);
+        if card_height > 0.0 {
+            let card_body = card_height - 12.0;
+            let status_rect = egui::Rect::from_min_size(
+                Pos2::new(inner.min.x, cursor_y),
+                Vec2::new(full_w, card_body),
+            );
+            ui.painter().rect_filled(status_rect, 8.0, theme::card_fill());
+            self.render_panel_status(ui, status_rect, strings, battery_line, cpu_line);
+            cursor_y += card_height;
+        }
 
         // --- toggles ---------------------------------------------------------
         let toggle_rows = [
@@ -570,15 +666,36 @@ impl PowerModeApp {
         ui: &mut egui::Ui,
         rect: egui::Rect,
         strings: &crate::i18n::Strings,
+        battery_line: bool,
+        cpu_line: bool,
     ) {
+        let items = self.store.config.display;
         let panel = self.panel.as_ref();
         let battery = panel.and_then(|panel| panel.battery);
         let cpu_percent = panel.and_then(|panel| panel.cpu_percent);
         let cpu_mhz = panel.and_then(|panel| panel.cpu_mhz);
 
-        // Battery line.
-        let battery_y = rect.min.y + 15.0;
-        if let Some(battery) = battery.filter(|battery| battery.present) {
+        // Line centers: first line at +15, each following 25 px lower —
+        // matches the round-6 geometry in the two-line case while letting
+        // either line exist alone.
+        let mut line_index = 0.0;
+        let mut next_y = |offset: f32| {
+            let y = rect.min.y + offset + line_index * 25.0;
+            line_index += 1.0;
+            y
+        };
+
+        // Battery line: icon plus the user-enabled subset of percent, watts
+        // and remaining time. When watts are unavailable (firmware reports
+        // nothing truthful) the plain charging/on-battery word is the honest
+        // fallback; when watts ARE shown the direction arrow already carries
+        // that meaning and the separate word would be redundant.
+        let battery_y = if battery_line {
+            Some(next_y(15.0))
+        } else {
+            None
+        };
+        if let (Some(battery_y), Some(battery)) = (battery_y, battery.filter(|b| b.present)) {
             let fill = battery.percent.unwrap_or(0) as f32 / 100.0;
             let color = if battery.on_ac {
                 Color32::from_rgb(120, 200, 130)
@@ -592,85 +709,116 @@ impl PowerModeApp {
                 battery.charging,
                 color,
             );
-            let mut text = String::new();
-            if let Some(percent) = battery.percent {
-                text.push_str(&format!("{percent}%"));
+            let watts = if items.watts {
+                crate::sysmon::watts_display(&battery)
+            } else {
+                None
+            };
+            let mut parts: Vec<String> = Vec::new();
+            if items.battery_percent {
+                if let Some(percent) = battery.percent {
+                    parts.push(format!("{percent}%"));
+                }
             }
-            if battery.charging {
-                text.push_str(" · ");
-                text.push_str(strings.panel_battery_charging);
-            } else if !battery.on_ac {
-                text.push_str(" · ");
-                text.push_str(strings.panel_battery_on_battery);
+            match watts {
+                Some((w, crate::sysmon::WattsDirection::Charging)) => {
+                    parts.push(format!("↑ {w:.1} W {}", strings.panel_watts_charging));
+                }
+                Some((w, crate::sysmon::WattsDirection::Discharging)) => {
+                    parts.push(format!("↓ {w:.1} W {}", strings.panel_watts_consumption));
+                }
+                None => {
+                    if battery.charging {
+                        parts.push(strings.panel_battery_charging.to_owned());
+                    } else if !battery.on_ac {
+                        parts.push(strings.panel_battery_on_battery.to_owned());
+                    }
+                }
             }
-            if let Some(seconds) = battery.seconds_remaining {
-                if !battery.on_ac && seconds > 0 {
-                    let hours = seconds / 3600;
-                    let minutes = seconds % 3600 / 60;
-                    text.push_str(&format!(
-                        " · {hours}:{minutes:02} {}",
-                        strings.panel_battery_time_remaining
-                    ));
+            if items.time_remaining {
+                if let Some(seconds) = battery.seconds_remaining {
+                    if !battery.on_ac && seconds > 0 {
+                        let hours = seconds / 3600;
+                        let minutes = seconds % 3600 / 60;
+                        parts.push(format!(
+                            "{hours}:{minutes:02} {}",
+                            strings.panel_battery_time_remaining
+                        ));
+                    }
                 }
             }
             ui.painter().text(
                 Pos2::new(rect.min.x + 32.0, battery_y),
                 Align2::LEFT_CENTER,
-                text,
+                parts.join(" · "),
                 FontId::proportional(11.5),
                 theme::text_primary(),
             );
         }
 
-        // CPU line: usage percent plus frequency when the kernel reports it.
-        let cpu_y = rect.min.y + 40.0;
-        let mut cpu_text = format!("{} ", strings.panel_cpu);
-        match cpu_percent {
-            Some(fraction) => cpu_text.push_str(&format!("{:.0}%", fraction * 100.0)),
-            None => cpu_text.push_str("—"),
-        }
-        if let Some(mhz) = cpu_mhz {
-            cpu_text.push_str(&format!("  ·  {:.1} GHz", mhz as f32 / 1000.0));
-        }
-        ui.painter().text(
-            Pos2::new(rect.min.x + 16.0, cpu_y),
-            Align2::LEFT_CENTER,
-            cpu_text,
-            FontId::proportional(11.5),
-            theme::text_primary(),
-        );
+        // CPU line: usage percent plus frequency when the kernel reports it,
+        // each independently toggleable. The "CPU" prefix is a section label
+        // and stays whenever the line itself exists.
+        if cpu_line {
+            let cpu_y = next_y(15.0);
+            let mut cpu_text = format!("{} ", strings.panel_cpu);
+            let mut parts: Vec<String> = Vec::new();
+            if items.cpu_load {
+                match cpu_percent {
+                    Some(fraction) => parts.push(format!("{:.0}%", fraction * 100.0)),
+                    None => parts.push("—".to_owned()),
+                }
+            }
+            if items.cpu_freq {
+                if let Some(mhz) = cpu_mhz {
+                    parts.push(format!("{:.1} GHz", mhz as f32 / 1000.0));
+                }
+            }
+            cpu_text.push_str(&parts.join("  ·  "));
+            ui.painter().text(
+                Pos2::new(rect.min.x + 16.0, cpu_y),
+                Align2::LEFT_CENTER,
+                cpu_text,
+                FontId::proportional(11.5),
+                theme::text_primary(),
+            );
 
-        // CPU mini-bar on the right side of the status card.
-        if let Some(fraction) = cpu_percent {
-            let bar_rect = egui::Rect::from_min_size(
-                Pos2::new(rect.max.x - 76.0, cpu_y - 3.0),
-                Vec2::new(60.0, 6.0),
-            );
-            ui.painter().rect_filled(
-                bar_rect,
-                3.0,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-            );
-            let fill_w = bar_rect.width() * fraction.clamp(0.0, 1.0);
-            if fill_w > 1.0 {
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 6.0)),
-                    3.0,
-                    Color32::from_rgb(112, 170, 220),
-                );
+            // CPU mini-bar on the right side of the status card.
+            if items.cpu_load {
+                if let Some(fraction) = cpu_percent {
+                    let bar_rect = egui::Rect::from_min_size(
+                        Pos2::new(rect.max.x - 76.0, cpu_y - 3.0),
+                        Vec2::new(60.0, 6.0),
+                    );
+                    ui.painter().rect_filled(
+                        bar_rect,
+                        3.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                    );
+                    let fill_w = bar_rect.width() * fraction.clamp(0.0, 1.0);
+                    if fill_w > 1.0 {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 6.0)),
+                            3.0,
+                            Color32::from_rgb(112, 170, 220),
+                        );
+                    }
+                }
             }
         }
 
         // Energy-saver-forced-efficiency honesty note (D9): visible exactly
         // when the effective state can surprise the user.
         if self.es_effective == Some(true) && self.effective_mode != Some(Mode::Eco) {
-            ui.painter().text(
-                Pos2::new(rect.max.x - 8.0, battery_y),
-                Align2::RIGHT_CENTER,
-                strings.panel_es_on,
-                FontId::proportional(10.0),
-                Color32::from_rgb(126, 200, 132),
-            );
+            if let Some(battery_y) = battery_y {
+                ui.painter().text(
+                    Pos2::new(rect.max.x - 8.0, battery_y),
+                    Align2::RIGHT_CENTER,
+                    strings.panel_es_on,
+                    FontId::proportional(10.0),
+                    Color32::from_rgb(126, 200, 132),
+                );
+            }
         }
     }
 }

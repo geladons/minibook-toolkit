@@ -138,6 +138,57 @@ impl ModePreferences {
     }
 }
 
+/// Which live-data items the panel and widget render. Every item defaults
+/// to true (the round-6 behavior); users disable clutter, not features.
+/// Applied at render time on every frame, so settings changes are live
+/// without any window re-creation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayItems {
+    /// Battery charge percent in the panel battery line and the widget's
+    /// compact status row. The battery icon itself stays — it is the
+    /// affordance, not data clutter.
+    pub battery_percent: bool,
+    /// Charge/discharge power in watts (`SYSTEM_BATTERY_STATE.Rate`,
+    /// firmware estimate — see `sysmon` for the honest machine measurements).
+    pub watts: bool,
+    /// Remaining-runtime prognosis (`h:mm left`) in the panel battery line.
+    pub time_remaining: bool,
+    /// CPU busy percent.
+    pub cpu_load: bool,
+    /// CPU frequency readback.
+    pub cpu_freq: bool,
+    /// Effective-state summary in the panel header (effective overlay plus
+    /// energy-saver engagement).
+    pub effective_state: bool,
+}
+
+impl Default for DisplayItems {
+    fn default() -> Self {
+        Self {
+            battery_percent: true,
+            watts: true,
+            time_remaining: true,
+            cpu_load: true,
+            cpu_freq: true,
+            effective_state: true,
+        }
+    }
+}
+
+impl DisplayItems {
+    /// True when at least one battery-line data item is enabled. The line
+    /// itself additionally requires a present battery at render time.
+    pub fn any_battery_item(&self) -> bool {
+        self.battery_percent || self.watts || self.time_remaining
+    }
+
+    /// True when at least one CPU-line item is enabled.
+    pub fn any_cpu_item(&self) -> bool {
+        self.cpu_load || self.cpu_freq
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -173,6 +224,8 @@ pub struct Config {
     /// the range are clamped at use sites rather than rejected so a hand-edited
     /// config never breaks startup.
     pub widget_opacity: f32,
+    /// Which live-data items the panel and widget render (round-7 feature).
+    pub display: DisplayItems,
 }
 
 impl Default for Config {
@@ -192,6 +245,7 @@ impl Default for Config {
             hooks: Hooks::default(),
             language: Language::Auto,
             widget_opacity: 0.93,
+            display: DisplayItems::default(),
         }
     }
 }
@@ -520,6 +574,63 @@ mod tests {
     fn unknown_energy_saver_value_is_rejected() {
         let result = toml::from_str::<Config>("[modes.eco]\nes_preference = \"sometimes\"\n");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn display_items_default_all_enabled() {
+        let cfg = Config::default();
+        assert!(cfg.display.battery_percent);
+        assert!(cfg.display.watts);
+        assert!(cfg.display.time_remaining);
+        assert!(cfg.display.cpu_load);
+        assert!(cfg.display.cpu_freq);
+        assert!(cfg.display.effective_state);
+        assert!(cfg.display.any_battery_item());
+        assert!(cfg.display.any_cpu_item());
+    }
+
+    #[test]
+    fn display_items_missing_table_defaults_to_all_enabled() {
+        let cfg: Config = toml::from_str("show_widget = true\n").unwrap();
+        assert!(cfg.display.watts);
+        assert!(cfg.display.effective_state);
+    }
+
+    #[test]
+    fn display_items_partial_table_keeps_defaults_elsewhere() {
+        let cfg: Config = toml::from_str("[display]\nwatts = false\n").unwrap();
+        assert!(!cfg.display.watts);
+        assert!(cfg.display.battery_percent);
+        assert!(cfg.display.cpu_load);
+        assert!(cfg.display.any_battery_item());
+    }
+
+    #[test]
+    fn display_items_line_helpers_reflect_combinations() {
+        let mut items = DisplayItems::default();
+        items.battery_percent = false;
+        items.time_remaining = false;
+        // watts still on -> battery line still has content
+        assert!(items.any_battery_item());
+        items.watts = false;
+        assert!(!items.any_battery_item());
+        items.cpu_load = false;
+        items.cpu_freq = false;
+        assert!(!items.any_cpu_item());
+    }
+
+    #[test]
+    fn display_items_survive_toml_roundtrip_visibly() {
+        let mut cfg = Config::default();
+        cfg.display.watts = false;
+        cfg.display.cpu_freq = false;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("[display]"), "{text}");
+        assert!(text.contains("watts = false"), "{text}");
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert!(!parsed.display.watts);
+        assert!(!parsed.display.cpu_freq);
+        assert!(parsed.display.battery_percent);
     }
 
     #[test]
