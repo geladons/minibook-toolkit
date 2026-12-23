@@ -37,12 +37,12 @@
 ;   the uninstaller ASKS before removing it, because power scheme GUIDs,
 ;   backup state and hooks live there and the user may reinstall.
 ; * Persistent power-settings the app may have written while its features
-;   were enabled (lid action / power button action inside the PowerMode
-;   schemes) are application state, not installer state: turning those
+;   were enabled (lid/power button actions and Sleep Guardian RTCWAKE inside
+;   power schemes) are application state, not installer state: turning those
 ;   features off before uninstalling restores the system, and the
 ;   uninstaller says so. This is documented in README.md.
 
-#define MyAppVersion "0.7.0"
+#define MyAppVersion "0.8.0"
 ; ^^^ Keep in sync with Cargo.toml `version` and power-mode.rc. The release
 ; checklist in docs/RELEASING.md includes this line explicitly.
 
@@ -60,7 +60,7 @@ AppPublisherURL=https://github.com/geladons/power-mode
 AppSupportURL=https://github.com/geladons/power-mode/issues
 AppUpdatesURL=https://github.com/geladons/power-mode/releases
 AppCopyright=MIT License — clean-room implementation
-VersionInfoVersion=0.7.0.0
+VersionInfoVersion=0.8.0.0
 VersionInfoDescription=power-mode {#MyAppVersion} installer
 
 PrivilegesRequired=lowest
@@ -74,7 +74,7 @@ DirExistsWarning=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
-; Installer artifact naming: target\installer\power-mode-0.7.0-setup.exe
+; Installer artifact naming: target\installer\power-mode-0.8.0-setup.exe
 OutputDir=..\target\installer
 OutputBaseFilename=power-mode-{#MyAppVersion}-setup
 Compression=lzma2/ultra64
@@ -227,12 +227,15 @@ begin
       // convergence restores originals when features are turned off while the
       // app is still installed — so the truly clean uninstall path is to turn
       // the features off first, and the user deserves to know that.
-      MsgBox('Note: if you used Agent mode, custom lid actions or a managed power ' +
-             'button action, those features wrote persistent Windows power settings ' +
-             'whose originals were meant to be restored when the feature is turned off ' +
-             'inside power-mode. If you uninstalled with a feature still active, the ' +
-             'settings remain ordinary powercfg values — you can change them in ' +
-             'Windows power options (lid close / power button action).',
+      MsgBox('Note: if you used Agent mode, custom lid actions, a managed power ' +
+             'button action or the Sleep/Battery Guardian, those features wrote ' +
+             'persistent Windows power settings whose originals were meant to be ' +
+             'restored when the feature is turned off inside power-mode (guardian ' +
+             'off means both hibernation thresholds set to zero). If you uninstalled ' +
+             'with a feature still active, the settings remain ordinary powercfg ' +
+             'values — you can change them in Windows power options. Sleep ' +
+             'remediation rollback is available after reinstalling when its backup ' +
+             'configuration was kept.',
              mbInformation, MB_OK);
     end;
   end;

@@ -18,8 +18,8 @@
 //   FILESUBTYPE   0x00000000  = VFT2_UNKNOWN
 
 1 VERSIONINFO
-FILEVERSION     0,7,0,0
-PRODUCTVERSION  0,7,0,0
+FILEVERSION     0,8,0,0
+PRODUCTVERSION  0,8,0,0
 FILEFLAGSMASK   0x0000003F
 FILEFLAGS       0
 FILEOS          0x00040004
@@ -32,12 +32,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "power-mode open source project"
             VALUE "FileDescription",  "power-mode — Eco/Normal/Max power switching"
-            VALUE "FileVersion",      "0.7.0"
+            VALUE "FileVersion",      "0.8.0"
             VALUE "InternalName",     "power-mode"
             VALUE "LegalCopyright",   "MIT License — clean-room implementation"
             VALUE "OriginalFilename", "power-mode.exe"
             VALUE "ProductName",      "power-mode"
-            VALUE "ProductVersion",   "0.7.0"
+            VALUE "ProductVersion",   "0.8.0"
         END
     END
     BLOCK "VarFileInfo"
