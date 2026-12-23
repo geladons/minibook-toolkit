@@ -26,7 +26,18 @@ pub const RAPL_BASELINE_FILE: &str = "rapl-baseline.json";
 pub const RAPL_BASELINE_VERSION: u32 = 1;
 pub const RAPL_ACTIVE_FILE: &str = "rapl-active.json";
 pub const RAPL_ACTIVE_VERSION: u32 = 1;
+pub const FAN_OWNER_FILE: &str = "fan-owner.json";
+pub const FAN_OWNER_VERSION: u32 = 1;
 pub const MAX_RECORD_BYTES: u64 = 64 * 1024;
+
+/// Constant installation-wide controller identity. A deliberate design
+/// decision rather than a per-install random GUID: release-to-automatic is
+/// unconditionally the safe direction, so adopting recovery of a crashed
+/// predecessor — including a reinstalled or side-by-side power-mode service —
+/// is always correct as long as the record schema validates and the hardware
+/// profile matches. Genuinely foreign or unparseable records still require
+/// the supervised user-confirmed flow and are never silently overwritten.
+pub const FAN_CONTROLLER_ID: &str = "power-mode-hw/1";
 
 #[derive(Debug)]
 pub enum HwStateError {
@@ -197,7 +208,147 @@ pub fn delete_rapl_ownership(dir: &Path) -> Result<(), HwStateError> {
     }
 }
 
+/// Fan-manual ownership marker. Lifecycle contract from the EC dossier:
+/// written with create-new semantics BEFORE the first manual-mode hardware
+/// write; refreshed on verified state transitions through atomic replace;
+/// deleted only after a verified return to automatic mode. Survives reboot
+/// deliberately — Fast Startup means a Windows "shutdown" is not a full EC
+/// reset, and even a cold reboot is not documented to clear the manual bit,
+/// so the marker is recovery evidence first and audit evidence second.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FanOwnerMarker {
+    pub version: u32,
+    pub controller_id: String,
+    /// Windows boot time as a FILETIME integer; evidence-grade boot identity
+    /// for attribution. Recovery decisions rest on controller identity and
+    /// process liveness, with the boot id disambiguating whether a dead
+    /// owner died before or after the last reboot.
+    pub boot_filetime: u64,
+    pub process_id: u32,
+    pub created_unix_ms: i64,
+    pub updated_unix_ms: i64,
+    /// Hardware-profile identity captured at takeover: the value that made
+    /// this machine eligible. Recovery re-verifies the live profile rather
+    /// than trusting the record.
+    pub pwm_period_at_takeover: u8,
+    /// "owned" while manual control is held; "release_pending" after a
+    /// release attempt could not be verified. Anything else is malformed.
+    pub recovery_state: String,
+    pub last_verified_duty: Option<u8>,
+    pub last_verified_manual: bool,
+    /// The fan mode intent ("quiet"/"balanced"/"performance") so resume or
+    /// recovery logs can say honestly what the user had selected. Never a
+    /// re-takeover instruction by itself.
+    pub mode_intent: String,
+}
+
+impl FanOwnerMarker {
+    pub fn new(boot_filetime: u64, process_id: u32, now_unix_ms: i64, pwm_period: u8) -> Self {
+        Self {
+            version: FAN_OWNER_VERSION,
+            controller_id: FAN_CONTROLLER_ID.to_owned(),
+            boot_filetime,
+            process_id,
+            created_unix_ms: now_unix_ms,
+            updated_unix_ms: now_unix_ms,
+            pwm_period_at_takeover: pwm_period,
+            recovery_state: "owned".to_owned(),
+            last_verified_duty: None,
+            last_verified_manual: false,
+            mode_intent: String::new(),
+        }
+    }
+
+    pub fn is_ours(&self) -> bool {
+        self.controller_id == FAN_CONTROLLER_ID
+    }
+}
+
+fn parse_fan_marker(bytes: &[u8], path: &Path) -> Result<FanOwnerMarker, HwStateError> {
+    let record: FanOwnerMarker =
+        serde_json::from_slice(bytes).map_err(|error| HwStateError::Malformed {
+            path: path.to_path_buf(),
+            detail: error.to_string(),
+        })?;
+    if record.version != FAN_OWNER_VERSION {
+        return Err(HwStateError::Version {
+            expected: FAN_OWNER_VERSION,
+            actual: record.version,
+        });
+    }
+    if record.recovery_state != "owned" && record.recovery_state != "release_pending" {
+        return Err(HwStateError::Malformed {
+            path: path.to_path_buf(),
+            detail: format!("unknown recovery_state {:?}", record.recovery_state),
+        });
+    }
+    Ok(record)
+}
+
+pub fn load_fan_marker(dir: &Path) -> Result<Option<FanOwnerMarker>, HwStateError> {
+    let path = dir.join(FAN_OWNER_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = read_bounded(&path)?;
+    parse_fan_marker(&bytes, &path).map(Some)
+}
+
+/// Create-new semantics for the first marker write: if any record already
+/// exists — even a stale one of ours — creation fails loudly instead of
+/// truncating recovery evidence. Callers must run reconciliation first.
+pub fn create_fan_marker_new(dir: &Path, marker: &FanOwnerMarker) -> Result<(), HwStateError> {
+    use std::io::Write;
+    let path = dir.join(FAN_OWNER_FILE);
+    let payload = serde_json::to_vec_pretty(marker).map_err(|error| HwStateError::Malformed {
+        path: path.clone(),
+        detail: format!("serialization failed: {error}"),
+    })?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| HwStateError::Io {
+            path: path.clone(),
+            detail: format!("create-new marker write failed (a marker may already exist): {error}"),
+        })?;
+    file.write_all(&payload)
+        .and_then(|()| file.sync_data())
+        .map_err(|error| HwStateError::Io {
+            path: path.clone(),
+            detail: error.to_string(),
+        })
+}
+
+/// Atomic replace for state transitions of a marker this service already
+/// owns. Never used for first creation and never for foreign records.
+pub fn replace_fan_marker(dir: &Path, marker: &FanOwnerMarker) -> Result<(), HwStateError> {
+    let path = dir.join(FAN_OWNER_FILE);
+    let payload = serde_json::to_vec_pretty(marker).map_err(|error| HwStateError::Malformed {
+        path: path.clone(),
+        detail: format!("serialization failed: {error}"),
+    })?;
+    write_record_atomic(&path, &payload).map_err(|error| HwStateError::Io {
+        path,
+        detail: error.to_string(),
+    })
+}
+
+pub fn delete_fan_marker(dir: &Path) -> Result<(), HwStateError> {
+    let path = dir.join(FAN_OWNER_FILE);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(HwStateError::Io {
+            path,
+            detail: error.to_string(),
+        }),
+    }
+}
+
 fn read_bounded(path: &Path) -> Result<Vec<u8>, HwStateError> {
+
     let map_io = |error: io::Error| HwStateError::Io {
         path: path.to_path_buf(),
         detail: error.to_string(),
@@ -353,9 +504,71 @@ pub fn ensure_secure_hwstate_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Exact system boot time as a FILETIME integer via
+/// NtQuerySystemInformation(SystemTimeOfDayInformation). Unlike the
+/// GetTickCount64-derived estimate this is immune to wall-clock adjustments,
+/// which matters because boot identity is written into recovery evidence.
+#[cfg(windows)]
+pub fn boot_filetime() -> Result<u64, String> {
+    #[repr(C)]
+    struct SystemTimeOfDayInformation {
+        boot_time: u64,
+        current_time: u64,
+        time_zone_bias: i64,
+        time_zone_id: u32,
+        reserved: u32,
+        boot_time_bias: u64,
+        sleep_time_bias: u64,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(
+            class: u32,
+            info: *mut core::ffi::c_void,
+            length: u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
+
+    const SYSTEM_TIME_OF_DAY_INFORMATION: u32 = 3;
+    let mut info = SystemTimeOfDayInformation {
+        boot_time: 0,
+        current_time: 0,
+        time_zone_bias: 0,
+        time_zone_id: 0,
+        reserved: 0,
+        boot_time_bias: 0,
+        sleep_time_bias: 0,
+    };
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_TIME_OF_DAY_INFORMATION,
+            &mut info as *mut _ as *mut core::ffi::c_void,
+            size_of::<SystemTimeOfDayInformation>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "NtQuerySystemInformation(TimeOfDay) failed with NTSTATUS 0x{status:08X}"
+        ));
+    }
+    if info.boot_time == 0 {
+        return Err("NtQuerySystemInformation(TimeOfDay) returned a zero boot time".to_owned());
+    }
+    Ok(info.boot_time)
+}
+
+#[cfg(not(windows))]
+pub fn boot_filetime() -> Result<u64, String> {
+    Err("boot identity is implemented for the Windows service host only".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
 
     #[test]
     fn baseline_roundtrip_preserves_exact_raw_values() {

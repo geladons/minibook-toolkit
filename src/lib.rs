@@ -6,6 +6,7 @@ pub mod config;
 pub mod ecproto;
 pub mod energysaver;
 pub mod execstate;
+pub mod fanctl;
 pub mod fonts;
 pub mod hooks;
 pub mod hwclient;

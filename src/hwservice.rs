@@ -438,8 +438,16 @@ pub fn run_console() -> Result<(), String> {
     let _server = PipeServer::start(Arc::clone(&backend))?;
     service_log_line("console: broker ready");
     println!("power-mode-hw console broker running on {}; press Ctrl+C to exit", hwproto::PIPE_NAME);
+    println!("note: Ctrl+C is a hard kill; ownership recovery runs at the next start by design");
+    let mut tick_counter = 0_u32;
     loop {
-        std::thread::sleep(Duration::from_secs(3600));
+        std::thread::sleep(Duration::from_millis(500));
+        tick_counter = tick_counter.wrapping_add(1);
+        if tick_counter % 2 == 0 {
+            if let Ok(mut guard) = backend.lock() {
+                guard.tick();
+            }
+        }
     }
 }
 
@@ -516,11 +524,22 @@ fn service_main_inner() -> windows_service::Result<()> {
         }
     };
 
+    // The control-loop tick runs at ~1 Hz (every second 500 ms wakeup). It
+    // shares the single backend mutex with IPC handlers and power events:
+    // this is the serialization the fan ownership contract requires — no
+    // concurrent stop/power-event/heartbeat paths ever run independent
+    // hardware sequences.
+    let mut tick_counter = 0_u32;
     loop {
         match shutdown_rx.recv_timeout(Duration::from_millis(500)) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Later phases use this cadence for heartbeat supervision.
+                tick_counter = tick_counter.wrapping_add(1);
+                if tick_counter % 2 == 0 {
+                    if let Ok(mut guard) = backend.lock() {
+                        guard.tick();
+                    }
+                }
             }
         }
     }

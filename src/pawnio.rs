@@ -211,15 +211,15 @@ mod windows_imp {
     use windows::Wdk::System::IO::NtDeviceIoControlFile;
     use windows::Wdk::System::Threading::NtWaitForSingleObject;
     use windows::Win32::Foundation::{
-        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, NTSTATUS, STATUS_PENDING,
-        UNICODE_STRING,
+        CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, GENERIC_READ, GENERIC_WRITE,
+        HANDLE, NTSTATUS, STATUS_PENDING, UNICODE_STRING,
     };
     use windows::Win32::Storage::FileSystem::{
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     use windows::Win32::System::IO::IO_STATUS_BLOCK;
     use windows::Win32::System::Kernel::NotificationEvent;
-    use windows::Win32::System::Threading::EVENT_ALL_ACCESS;
+    use windows::Win32::System::Threading::{GetCurrentProcess, EVENT_ALL_ACCESS};
     use windows::core::PWSTR;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,6 +394,35 @@ mod windows_imp {
         pub fn load_module(&self, blob: &[u8]) -> Result<(), NtStatusError> {
             self.synchronous_ioctl(IOCTL_PIO_LOAD_BINARY, Some(blob), None)?;
             Ok(())
+        }
+
+        /// Duplicate the handle within this process. Both clones reference
+        /// the SAME underlying file object — and therefore the same loaded
+        /// module binding — so no module reload occurs and no second driver-
+        /// side VM instance appears. Used to give independent bounded
+        /// consumers (fan control vs telemetry) their own handle lifetime
+        /// without violating the one-module-per-open-file-object driver model.
+        /// Concurrent use remains serialized by the backend-wide mutex.
+        pub fn try_clone(&self) -> Result<Self, NtStatusError> {
+            let mut target = HANDLE::default();
+            unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    self.handle.0,
+                    GetCurrentProcess(),
+                    &mut target,
+                    0,
+                    false,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            }
+            .map_err(|_| NtStatusError {
+                operation: "DuplicateHandle(PawnIO device)",
+                status: -7,
+            })?;
+            Ok(Self {
+                handle: KernelHandle(target),
+            })
         }
 
         pub fn execute(

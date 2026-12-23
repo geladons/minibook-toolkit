@@ -80,6 +80,13 @@ pub trait HardwareBackend: Send {
     /// Last-chance release path for orderly service stop/shutdown. The marker
     /// contract requires this to be attempted before reporting stopped.
     fn release_on_shutdown(&mut self) {}
+
+    /// Control-loop cadence hook, driven by the service runtime at a fixed
+    /// rate (nominally 1 Hz). Fan curve evaluation, invariant verification
+    /// and heartbeat evidence live here rather than inside IPC handlers so
+    /// that supervision continues regardless of client behavior. The default
+    /// is correct for backends without owned control loops.
+    fn tick(&mut self) {}
 }
 
 /// Backend used before hardware qualification (and as a permanent degradation

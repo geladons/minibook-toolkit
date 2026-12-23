@@ -8,8 +8,9 @@
 //! architecture is present and live-validated.
 
 use crate::ecproto::{
-    ec_read_byte, EcPortIo, EC_DATA_PORT, EC_STATUS_COMMAND_PORT,
+    ec_read_byte, ec_write_byte, EcPortIo, EC_DATA_PORT, EC_STATUS_COMMAND_PORT,
 };
+use crate::fanctl::{EcIo, FanController, TempSource};
 use crate::hwcore::{unix_ms_now, BackendError, BackendResult, HardwareBackend};
 use crate::hwproto::{
     Capability, CapabilityState, FanControlState, FanModeWire, FanState, HardwareTelemetry,
@@ -171,6 +172,88 @@ impl EcPortIo for PawnEcPorts<'_> {
     }
 }
 
+/// Production EC access for the fan controller. Defense in depth below the
+/// controller's own logic: reads are confined to the qualified whitelist and
+/// writes are confined to exactly the two registers the fan contract ever
+/// touches — a bug anywhere above cannot emit an arbitrary EC write. Every
+/// operation acquires the cooperative Access_EC mutex for the duration of
+/// its own transaction, matching the transaction-level serialization the
+/// dossier specifies (multi-transaction atomicity is impossible against
+/// acpi.sys regardless, so no wider lock is pretended).
+struct HwEcIo {
+    device: PawnIoDevice,
+}
+
+impl EcIo for HwEcIo {
+    fn read_ec(&mut self, register: u8) -> Result<u8, String> {
+        if !crate::hwqual::READ_ONLY_EC_WHITELIST.contains(&register) {
+            return Err(format!(
+                "refusing EC read outside the qualified whitelist: 0x{register:02X}"
+            ));
+        }
+        let guard = AccessEcGuard::acquire()?;
+        if guard.abandoned {
+            // An abandoned cooperative mutex means a previous holder may have
+            // died mid-transaction. Reads are still safe individually, but
+            // the fact is surfaced rather than hidden.
+            crate::hwservice::service_log_line(
+                "fan ec read proceeding after abandoned Access_EC inheritance",
+            );
+        }
+        let mut ports = PawnEcPorts {
+            device: &self.device,
+        };
+        ec_read_byte(&mut ports, register).map_err(|error| format!("EC 0x{register:02X}: {error}"))
+    }
+
+    fn write_ec(&mut self, register: u8, value: u8) -> Result<(), String> {
+        use crate::hwqual::{EC_REG_FAN_DUTY, EC_REG_FAN_FLAGS};
+        if register != EC_REG_FAN_FLAGS && register != EC_REG_FAN_DUTY {
+            return Err(format!(
+                "refusing EC write outside the fan write whitelist: 0x{register:02X}"
+            ));
+        }
+        let guard = AccessEcGuard::acquire()?;
+        if guard.abandoned {
+            // Writes after an abandoned inheritance are a fail-closed
+            // precondition: the EC may hold a partial foreign transaction
+            // whose state no one can prove.
+            return Err(
+                "refusing fan EC write: Access_EC was inherited abandoned; transaction state is unproven"
+                    .to_owned(),
+            );
+        }
+        let mut ports = PawnEcPorts {
+            device: &self.device,
+        };
+        ec_write_byte(&mut ports, register, value)
+            .map_err(|error| format!("EC write 0x{register:02X}: {error}"))
+    }
+}
+
+/// Production temperature input: MSR package therm status as the primary
+/// safety signal, exactly the dossier requirement. The EC temperature byte
+/// stays a diagnostic cross-check inside wire reporting, never the control
+/// input.
+struct MsrTempSource {
+    device: PawnIoDevice,
+}
+
+impl TempSource for MsrTempSource {
+    fn package_temperature_centic(&mut self) -> Result<i32, String> {
+        let target = self
+            .device
+            .read_msr(MSR_IA32_TEMPERATURE_TARGET)
+            .map_err(|error| format!("temperature target MSR: {error}"))?;
+        let status = self
+            .device
+            .read_msr(MSR_IA32_PACKAGE_THERM_STATUS)
+            .map_err(|error| format!("package therm status MSR: {error}"))?;
+        rapl::decode_package_temperature_centic(target, status)
+            .ok_or_else(|| "package therm status is not valid or TjMax undecodable".to_owned())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct EcRuntimeReadings {
     pwm_period: u8,
@@ -328,6 +411,8 @@ pub struct PawnIoBackend {
     access_ec_mutex_abandoned: Option<bool>,
     initial_ec_snapshot: Option<EcWhitelistSnapshot>,
     ec_qualification: Option<EcQualification>,
+    fan: Option<FanController<HwEcIo, MsrTempSource>>,
+    fan_controller_error: Option<String>,
     last_runtime_error: Option<String>,
     last_energy_sample: Option<(u32, i64)>,
 }
@@ -349,6 +434,8 @@ impl PawnIoBackend {
             access_ec_mutex_abandoned: None,
             initial_ec_snapshot: None,
             ec_qualification: None,
+            fan: None,
+            fan_controller_error: None,
             last_runtime_error: None,
             last_energy_sample: None,
         }
@@ -424,6 +511,63 @@ impl PawnIoBackend {
                 Err(error) => self.ec_snapshot_error = Some(error),
             }
         }
+
+        // Fan controller construction requires both modules: the EC device
+        // for control and the MSR device for the primary temperature input.
+        // Without the independent MSR signal the safety contract cannot be
+        // upheld and manual control must not exist — honest unavailability,
+        // not a degraded fallback onto the EC diagnostic byte.
+        if self.fan.is_none() && self.fan_controller_error.is_none() {
+            let ec_clone = self
+                .ec_device
+                .as_ref()
+                .map(|device| device.try_clone());
+            let msr_clone = self
+                .rapl
+                .as_mut()
+                .map(|controller| controller.msr_io().try_clone());
+            match (ec_clone, msr_clone) {
+                (Some(Ok(ec)), Some(Ok(msr))) => {
+                    let boot = crate::hwstate::boot_filetime().unwrap_or_else(|error| {
+                        crate::hwservice::service_log_line(&format!(
+                            "fan: boot identity unavailable ({error}); evidence records boot_filetime 0"
+                        ));
+                        0
+                    });
+                    let mut controller = match crate::hwstate::ensure_secure_hwstate_dir() {
+                        Ok(dir) => FanController::new(HwEcIo { device: ec }, MsrTempSource { device: msr }, dir, boot),
+                        Err(error) => {
+                            self.resync_events.push(format!(
+                                "fan control degraded to read-only: hardened state directory unavailable: {error}"
+                            ));
+                            FanController::read_only(HwEcIo { device: ec }, MsrTempSource { device: msr }, error, boot)
+                        }
+                    };
+                    controller.resync_on_start();
+                    for event in controller.drain_events() {
+                        crate::hwservice::service_log_line(&format!("fan resync: {event}"));
+                        self.resync_events.push(format!("fan resync: {event}"));
+                    }
+                    self.fan = Some(controller);
+                }
+                (ec_result, msr_result) => {
+                    let mut reasons = Vec::new();
+                    if self.ec_device.is_none() {
+                        reasons.push("EC module not loaded".to_owned());
+                    } else if let Some(Err(error)) = ec_result {
+                        reasons.push(format!("EC handle duplication failed: {error}"));
+                    }
+                    if self.rapl.is_none() {
+                        reasons.push("IntelMSR module not loaded".to_owned());
+                    } else if let Some(Err(error)) = msr_result {
+                        reasons.push(format!("MSR handle duplication failed: {error}"));
+                    }
+                    if !reasons.is_empty() {
+                        self.fan_controller_error = Some(reasons.join("; "));
+                    }
+                }
+            }
+        }
     }
 
     fn throttlestop_active() -> bool {
@@ -466,6 +610,28 @@ impl PawnIoBackend {
             ));
         }
         Ok(self.rapl.as_mut().expect("checked above"))
+    }
+
+    /// Route accumulated controller events into the service log. Ownership
+    /// evidence must never exist only in memory; every guard transition,
+    /// recovery action and foreign-interference detection lands here.
+    fn drain_fan_events(&mut self) {
+        if let Some(controller) = self.fan.as_mut() {
+            for event in controller.drain_events() {
+                crate::hwservice::service_log_line(&format!("fan: {event}"));
+            }
+        }
+    }
+
+    fn fan_controller_mut(&mut self) -> Result<&mut FanController<HwEcIo, MsrTempSource>, String> {
+        self.probe_once();
+        if self.fan.is_none() {
+            return Err(Self::unavailable_reason(
+                &self.fan_controller_error,
+                "fan controller is not available",
+            ));
+        }
+        Ok(self.fan.as_mut().expect("checked above"))
     }
 
     fn read_energy_power_mw(&mut self) -> Option<u32> {
@@ -612,15 +778,25 @@ impl HardwareBackend for PawnIoBackend {
                 )),
             )
         };
-        let fan_control = if self.ec_device.is_some() {
-            capability(
-                CapabilityState::Disabled,
-                "fan writes disabled until ownership, heartbeat, recovery and power-event validation complete",
-            )
+        let fan_control = if let Some(controller) = self.fan.as_ref() {
+            if controller.has_state_dir() {
+                capability(
+                    CapabilityState::Available,
+                    "fan control enabled: ownership marker before first write, readback-verified bounded ramping, independent MSR thermal supervision, fail-closed release; manual-mode writes remain inside the qualified U300 whitelist",
+                )
+            } else {
+                capability(
+                    CapabilityState::Disabled,
+                    "fan control disabled: hardened state directory unavailable; read-only telemetry remains",
+                )
+            }
         } else {
             capability(
                 CapabilityState::Unavailable,
-                "EC module unavailable; fan control impossible",
+                clip_detail(Self::unavailable_reason(
+                    &self.fan_controller_error,
+                    "fan controller not constructed",
+                )),
             )
         };
         let keyboard_backlight = capability(
@@ -726,10 +902,28 @@ impl HardwareBackend for PawnIoBackend {
     }
 
     fn release_on_shutdown(&mut self) {
+        // Fan first: its ownership is the more safety-critical evidence, and
+        // both releases share the serialized backend lock by construction —
+        // no independent concurrent hardware sequences exist.
+        if let Some(controller) = self.fan.as_mut() {
+            let detail = controller.release_on_shutdown();
+            crate::hwservice::service_log_line(&format!("fan {detail}"));
+        }
         if let Some(controller) = self.rapl.as_mut() {
             let detail = controller.release_on_shutdown();
             crate::hwservice::service_log_line(&format!("rapl {detail}"));
         }
+    }
+
+    fn prepare_for_power_transition(&mut self) {
+        // Prepared direct path with bounded work: a handful of verified
+        // register transactions, never a retry storm. Fan release precedes
+        // RAPL because fan ownership carries the stricter evidence contract.
+        if let Some(controller) = self.fan.as_mut() {
+            let detail = controller.prepare_for_power_transition();
+            crate::hwservice::service_log_line(&format!("fan {detail}"));
+        }
+        self.drain_fan_events();
     }
 
     fn resumed_from_power_transition(&mut self) {
@@ -738,9 +932,34 @@ impl HardwareBackend for PawnIoBackend {
             let detail = controller.reapply_after_resume(throttlestop_active);
             crate::hwservice::service_log_line(&format!("rapl {detail}"));
         }
+        if let Some(controller) = self.fan.as_mut() {
+            let detail = controller.resumed_from_power_transition();
+            crate::hwservice::service_log_line(&format!("fan {detail}"));
+        }
+        self.drain_fan_events();
+    }
+
+    fn tick(&mut self) {
+        self.probe_once();
+        if let Some(controller) = self.fan.as_mut() {
+            controller.tick();
+        }
+        self.drain_fan_events();
     }
 
     fn fan_state(&mut self) -> BackendResult<FanState> {
+        self.probe_once();
+        if self.fan.is_some() {
+            let state = self
+                .fan
+                .as_mut()
+                .expect("checked")
+                .wire_state();
+            self.drain_fan_events();
+            return Ok(state);
+        }
+        // Fallback read-only truth when the controller could not be built
+        // (missing modules or handles): telemetry still answers honestly.
         let outcome = self
             .read_runtime_ec()
             .map_err(BackendError::unavailable)?;
@@ -755,6 +974,10 @@ impl HardwareBackend for PawnIoBackend {
         } else {
             "EC automatic fan control; read-only telemetry".to_owned()
         };
+        detail.push_str(&format!(
+            "; fan control unavailable: {}",
+            Self::unavailable_reason(&self.fan_controller_error, "controller not constructed")
+        ));
         if self.access_ec_mutex_abandoned == Some(true) {
             detail.push_str(
                 "; Access_EC was inherited abandoned: a previous holder died mid-sequence, pre-read transaction state is unknown",
@@ -783,16 +1006,40 @@ impl HardwareBackend for PawnIoBackend {
         })
     }
 
-    fn set_fan_mode(&mut self, _mode: FanModeWire) -> BackendResult<String> {
-        Err(BackendError::disabled(
-            "fan writes are disabled until ownership, heartbeat, recovery and power-event validation complete",
-        ))
+    fn set_fan_mode(&mut self, mode: FanModeWire) -> BackendResult<String> {
+        let result = self
+            .fan_controller_mut()
+            .map_err(BackendError::unavailable)
+            .and_then(|controller| controller.set_mode(mode));
+        match &result {
+            Ok(detail) => crate::hwservice::service_log_line(&format!(
+                "fan set_mode {mode:?}: {detail}"
+            )),
+            Err(error) => crate::hwservice::service_log_line(&format!(
+                "fan set_mode {mode:?} refused/failed: {}",
+                error.detail
+            )),
+        }
+        self.drain_fan_events();
+        result
     }
 
     fn supervised_fan_recovery(&mut self) -> BackendResult<String> {
-        Err(BackendError::disabled(
-            "supervised fan recovery is not implemented; no ownership marker is written or cleared",
-        ))
+        let result = self
+            .fan_controller_mut()
+            .map_err(BackendError::unavailable)
+            .and_then(|controller| controller.supervised_recovery());
+        match &result {
+            Ok(detail) => crate::hwservice::service_log_line(&format!(
+                "fan supervised recovery: {detail}"
+            )),
+            Err(error) => crate::hwservice::service_log_line(&format!(
+                "fan supervised recovery failed: {}",
+                error.detail
+            )),
+        }
+        self.drain_fan_events();
+        result
     }
 }
 
