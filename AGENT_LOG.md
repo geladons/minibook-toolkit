@@ -810,3 +810,11 @@ Two important environmental facts were measured incidentally:
 2. The hibernate probe was started while on battery. `RTCWAKE` on this machine is `ac=1, dc=0`; the +45 s wake deadline expired while the machine remained hibernated for roughly ten minutes. The eventual Power-Troubleshooter event had `WakeSourceType=0` and no wake-timer owner. This is direct confirmation that battery wake timers are currently blocked by policy and that guardian escalation cannot work on battery without explicit backup/restore management of the RTCWAKE DC setting.
 
 The dev instance was stopped after validation; the production instance was not touched.
+
+## Round 8 — validation-harness fact: pre-armed timer did not wake S4
+
+The first end-to-end escalation rehearsal used a separate safety process whose waitable timer was armed minutes **before** hibernation and never re-armed inside `PBT_APMSUSPEND`. The machine entered real hibernate (`TargetState=5`, `EffectiveState=5`) before the safety deadline, yet the deadline passed with no wake; the process observed its timer only after a later manual resume. The event had `WakeSourceType=0` and no timer owner.
+
+This contrasts with the validated probe shape in which the timer is re-armed synchronously inside the suspend broadcast. It does not disprove the documented pre-arming model, but on this machine the conservative engineering rule is now explicit: any wake timer that matters must be armed/re-armed inside `PBT_APMSUSPEND`. The guardian already follows that rule. The safety harness was changed to do the same and to survive multiple suspend cycles.
+
+The same rehearsal also showed why exact supply-state telemetry matters: the new session endpoint reported AC=true, so the default AC=never policy correctly did not arm guardian escalation. No guardian timer action occurred; this was policy-correct behavior, not a monitor failure.
