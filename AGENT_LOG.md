@@ -1014,3 +1014,7 @@ Final pre-flight pass before asking for the elevated round, all unprivileged:
 - The harness broker path was switched to the release binary so the hardware-writing component is validated in its deployment shape; probes remain debug examples (pure IPC clients where optimization is irrelevant).
 
 Everything is now one UAC approval away. The round is bounded (~2 minutes), self-releasing, and leaves zero persistent state except evidence files in target/hwqual-results.
+
+## UAC WAIT MARKER (2026-12-23)
+
+The agent is now waiting for the user to approve ONE consolidated elevated round (scripts/live-round-r2.ps1). No elevation has been requested yet in this round; the user is being asked first, per protocol. ThrottleStop is currently running on the machine — the user has been told that closing it before the round enables the real RAPL write validation, while leaving it running validates the conflict-refusal path instead.
