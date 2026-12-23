@@ -25,6 +25,7 @@ pub enum Section {
     Modes,
     PowerButton,
     SleepBattery,
+    Hardware,
     AgentDisplay,
     Widget,
     ThrottleStop,
@@ -199,6 +200,7 @@ impl PowerModeApp {
             (Section::Modes, strings.settings_section_modes),
             (Section::PowerButton, strings.settings_section_power_button),
             (Section::SleepBattery, strings.settings_section_sleep),
+            (Section::Hardware, strings.settings_section_hardware),
             (Section::AgentDisplay, strings.settings_section_agent),
             (Section::Widget, strings.settings_section_widget),
             (Section::ThrottleStop, strings.settings_section_throttlestop),
@@ -268,6 +270,7 @@ impl PowerModeApp {
                     Section::Modes => self.render_settings_modes(ui),
                     Section::PowerButton => self.render_settings_power_button(ui),
                     Section::SleepBattery => self.render_settings_sleep(ui),
+                    Section::Hardware => self.render_settings_hardware(ui),
                     Section::AgentDisplay => self.render_settings_agent(ui),
                     Section::Widget => self.render_settings_widget(ui),
                     Section::ThrottleStop => self.render_settings_throttlestop(ui),
@@ -1188,7 +1191,7 @@ impl PowerModeApp {
                 .color(theme::text_primary()),
         );
         ui.add_space(4.0);
-        let rows: [(bool, &'static str); 9] = [
+        let rows: [(bool, &'static str); 10] = [
             (
                 self.store.config.display.battery_percent,
                 strings.settings_display_battery_percent,
@@ -1225,6 +1228,10 @@ impl PowerModeApp {
                 self.store.config.display.effective_state,
                 strings.settings_display_effective_state,
             ),
+            (
+                self.store.config.display.hardware_telemetry,
+                strings.settings_display_hardware,
+            ),
         ];
         let mut changed = false;
         // Fixed-order rows: the index IS the field identity, no matching needed.
@@ -1241,7 +1248,8 @@ impl PowerModeApp {
                     5 => display.battery_details = v,
                     6 => display.gpu = v,
                     7 => display.memory = v,
-                    _ => display.effective_state = v,
+                    8 => display.effective_state = v,
+                    _ => display.hardware_telemetry = v,
                 }
                 changed = true;
             }
@@ -1251,6 +1259,210 @@ impl PowerModeApp {
         }
         ui.add_space(4.0);
         caption(ui, strings.settings_display_watts_note);
+    }
+
+    fn render_settings_hardware(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_hardware);
+        caption(ui, strings.settings_hw_intro);
+        ui.add_space(6.0);
+
+        // First visit triggers exactly one snapshot query; afterwards either
+        // data or an honest error exists, so this never becomes a poll.
+        let needs_initial_query = self.hw_snapshot.is_none()
+            && self.hw_snapshot_error.is_none()
+            && !self.hw_snapshot_loading;
+        if needs_initial_query {
+            self.settings_actions.push(SettingsAction::RequestHwSnapshot);
+        }
+
+        // --- service reachability -----------------------------------------
+        let reachable = self.hw_snapshot.is_some();
+        let status_text = if reachable {
+            strings.settings_hw_service_present.to_owned()
+        } else if let Some(error) = &self.hw_snapshot_error {
+            format!("{} ({error})", strings.settings_hw_service_unreachable)
+        } else {
+            strings.settings_hw_service_unreachable.to_owned()
+        };
+        ui.label(
+            egui::RichText::new(status_text)
+                .size(11.0)
+                .color(if reachable {
+                    Color32::from_rgb(126, 200, 132)
+                } else {
+                    theme::text_secondary()
+                }),
+        );
+        if ui.button("↻").clicked() {
+            self.settings_actions.push(SettingsAction::RequestHwSnapshot);
+        }
+        ui.add_space(8.0);
+
+        // --- fan control ----------------------------------------------------
+        subheading(ui, strings.settings_hw_fan_header);
+        let fan_modes = [
+            (crate::config::FanModeConfig::Auto, strings.fan_mode_auto),
+            (crate::config::FanModeConfig::Quiet, strings.fan_mode_quiet),
+            (crate::config::FanModeConfig::Balanced, strings.fan_mode_balanced),
+            (crate::config::FanModeConfig::Performance, strings.fan_mode_performance),
+        ];
+        let current = self.store.config.hardware.fan_mode;
+        ui.horizontal(|ui| {
+            for (mode, label) in fan_modes {
+                if ui.selectable_label(current == mode, label).clicked() && current != mode {
+                    self.settings_actions.push(SettingsAction::SetFanMode(mode));
+                }
+            }
+        });
+        // Apply outcome reporting: verified detail or honest failure, never
+        // silent either way.
+        if self.hw_fan_apply_in_progress {
+            caption(ui, strings.settings_hw_fan_applying);
+        } else if let Some((mode, result)) = &self.hw_fan_apply_result {
+            let text = match result {
+                Ok(detail) => format!("{mode:?}: {} — {detail}", strings.settings_hw_fan_applied),
+                Err(error) => format!("{mode:?}: {} — {error}", strings.settings_hw_fan_failed),
+            };
+            let color = if result.is_ok() {
+                theme::text_secondary()
+            } else {
+                Color32::from_rgb(235, 120, 90)
+            };
+            ui.label(egui::RichText::new(ellipsize_str(&text, 110)).size(10.5).color(color));
+        }
+        // Live fan state from the snapshot: duty, rpm, control state detail.
+        if let Some(snapshot) = &self.hw_snapshot {
+            let fan = &snapshot.fan;
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(duty) = fan.duty_raw {
+                parts.push(format!("duty {duty}"));
+            }
+            if let Some(rpm) = fan.rpm {
+                parts.push(format!("{rpm} {}", strings.unit_rpm));
+            }
+            if let Some(centic) = fan.temperature_centic {
+                parts.push(format!("{:.0}°C", centic as f32 / 100.0));
+            }
+            if !parts.is_empty() {
+                ui.label(
+                    egui::RichText::new(parts.join(" · "))
+                        .size(11.0)
+                        .color(theme::text_primary()),
+                );
+            }
+            ui.label(
+                egui::RichText::new(ellipsize_str(&fan.detail, 130))
+                    .size(10.0)
+                    .color(theme::text_secondary()),
+            );
+
+            // Supervised recovery: visible only when foreign/unknown manual
+            // ownership actually exists — a permanent button for a rare
+            // recovery path would be clutter that invites curiosity clicks.
+            if fan.control_state == crate::hwproto::FanControlState::ForeignOrUnknownManual
+                || fan.control_state == crate::hwproto::FanControlState::RecoveryPending
+            {
+                ui.add_space(4.0);
+                caption(ui, strings.settings_hw_recovery_confirm_hint);
+                let armed = self
+                    .hw_recovery_armed_until
+                    .is_some_and(|until| std::time::Instant::now() < until);
+                let label = if armed {
+                    strings.settings_hw_recovery_armed
+                } else {
+                    strings.settings_hw_recovery_button
+                };
+                if ui.button(label).clicked() {
+                    self.settings_actions.push(SettingsAction::ClickSupervisedRecovery);
+                }
+                if let Some(result) = &self.hw_recovery_result {
+                    let text = match result {
+                        Ok(detail) => format!("{}: {detail}", strings.settings_hw_recovery_done),
+                        Err(error) => format!("{}: {error}", strings.settings_hw_fan_failed),
+                    };
+                    ui.label(
+                        egui::RichText::new(ellipsize_str(&text, 110))
+                            .size(10.5)
+                            .color(theme::text_secondary()),
+                    );
+                }
+            }
+        }
+        ui.add_space(10.0);
+
+        // --- RAPL power limits ------------------------------------------------
+        subheading(ui, strings.settings_hw_rapl_header);
+        let mut rapl_enabled = self.store.config.hardware.rapl_control_enabled;
+        if ui
+            .checkbox(&mut rapl_enabled, strings.settings_hw_rapl_enable)
+            .changed()
+        {
+            self.settings_actions
+                .push(SettingsAction::SetRaplControlEnabled(rapl_enabled));
+        }
+        caption(ui, strings.settings_hw_rapl_note);
+        ui.add_space(4.0);
+
+        for mode in Mode::ALL {
+            let mode_name = match mode {
+                Mode::Eco => strings.mode_eco,
+                Mode::Normal => strings.mode_normal,
+                Mode::Max => strings.mode_max,
+            };
+            ui.label(
+                egui::RichText::new(mode_name)
+                    .size(11.5)
+                    .color(theme::text_secondary()),
+            );
+            let mut profile = self.store.config.hardware.profile_for(mode);
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(strings.settings_hw_rapl_pl1).size(10.5).color(theme::text_faint()));
+                // UI edits in whole watts; config persists milliwatts. The
+                // ranges mirror the IPC validation bounds exactly, so an
+                // edited profile can never fail service-side validation.
+                let mut pl1_w = profile.pl1_mw / 1000;
+                if ui.add(egui::DragValue::new(&mut pl1_w).range(1..=45).speed(0.5)).changed() {
+                    profile.pl1_mw = pl1_w * 1000;
+                    changed = true;
+                }
+                ui.label(egui::RichText::new(strings.settings_hw_unit_watt).size(10.5).color(theme::text_faint()));
+                ui.label(egui::RichText::new(strings.settings_hw_rapl_pl2).size(10.5).color(theme::text_faint()));
+                let mut pl2_w = profile.pl2_mw / 1000;
+                if ui.add(egui::DragValue::new(&mut pl2_w).range(1..=60).speed(0.5)).changed() {
+                    profile.pl2_mw = pl2_w * 1000;
+                    changed = true;
+                }
+                ui.label(egui::RichText::new(strings.settings_hw_unit_watt).size(10.5).color(theme::text_faint()));
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(strings.settings_hw_rapl_tau1).size(10.5).color(theme::text_faint()));
+                let mut tau1 = profile.pl1_tau_ms;
+                if ui.add(egui::DragValue::new(&mut tau1).range(1..=120000).speed(100.0)).changed() {
+                    profile.pl1_tau_ms = tau1;
+                    changed = true;
+                }
+                ui.label(egui::RichText::new(strings.settings_hw_unit_ms).size(10.5).color(theme::text_faint()));
+                ui.label(egui::RichText::new(strings.settings_hw_rapl_tau2).size(10.5).color(theme::text_faint()));
+                let mut tau2 = profile.pl2_tau_ms;
+                if ui.add(egui::DragValue::new(&mut tau2).range(1..=120000).speed(10.0)).changed() {
+                    profile.pl2_tau_ms = tau2;
+                    changed = true;
+                }
+                ui.label(egui::RichText::new(strings.settings_hw_unit_ms).size(10.5).color(theme::text_faint()));
+            });
+            if changed {
+                // PL1 must never exceed PL2 — clamp the smaller side up in
+                // the user's favor rather than rejecting the edit.
+                if profile.pl1_mw > profile.pl2_mw {
+                    profile.pl2_mw = profile.pl1_mw;
+                }
+                self.settings_actions
+                    .push(SettingsAction::SetRaplProfile(mode, profile));
+            }
+            ui.add_space(4.0);
+        }
     }
 
     fn render_settings_throttlestop(&mut self, ui: &mut egui::Ui) {
@@ -1354,6 +1566,14 @@ impl PowerModeApp {
 /// touches windows, workers or tray state outside the settings viewport.
 #[derive(Debug, Clone)]
 pub enum SettingsAction {
+    SetFanMode(crate::config::FanModeConfig),
+    SetRaplControlEnabled(bool),
+    SetRaplProfile(Mode, crate::config::RaplProfileConfig),
+    /// Explicit hardware-service snapshot refresh trigger (section visit,
+    /// manual refresh button). Never a periodic poll.
+    RequestHwSnapshot,
+    /// One click of the two-click supervised recovery confirmation flow.
+    ClickSupervisedRecovery,
     SetLanguage(crate::config::Language),
     SetEsPreference(Mode, EnergySaverPreference),
     SetBrightness(Mode, Option<u32>),
@@ -1461,6 +1681,18 @@ fn subheading(ui: &mut egui::Ui, text: &str) {
             .color(theme::text_primary()),
     );
     ui.add_space(4.0);
+}
+
+/// Bounded one-line text for dynamic service/hardware detail strings: the
+/// settings document must never let a long error escape the layout.
+fn ellipsize_str(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {

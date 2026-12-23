@@ -53,6 +53,7 @@ pub struct StatusLineVisibility {
     pub cpu: bool,
     pub gpu: bool,
     pub memory: bool,
+    pub hardware: bool,
 }
 
 impl StatusLineVisibility {
@@ -62,6 +63,7 @@ impl StatusLineVisibility {
             + self.cpu as u32
             + self.gpu as u32
             + self.memory as u32
+            + self.hardware as u32
     }
 }
 
@@ -210,6 +212,27 @@ pub const PANEL_VIEWPORT_ID: &str = "panel";
 /// One complete local telemetry sample produced by the panel-visible worker.
 /// Everything in it is read-only operating-system telemetry; no hardware
 /// driver, EC, MSR, SMBus or power-transition operation is involved.
+/// Hardware-service telemetry subset rendered in the panel. Everything in
+/// it arrives over the unprivileged ACL'd IPC client; the row is absent
+/// (not errored) when the service is unreachable, because permanent
+/// "unavailable" clutter would be noise rather than honesty.
+#[derive(Debug, Clone, Copy)]
+pub struct HwPanelSample {
+    pub cpu_package_centic: Option<i32>,
+    pub package_power_mw: Option<u32>,
+    pub fan_rpm: Option<u32>,
+    pub fan_duty_raw: Option<u8>,
+}
+
+impl HwPanelSample {
+    pub fn any_data(self) -> bool {
+        self.cpu_package_centic.is_some()
+            || self.package_power_mw.is_some()
+            || self.fan_rpm.is_some()
+            || self.fan_duty_raw.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PanelTelemetry {
     pub cpu_percent: Option<f32>,
@@ -218,6 +241,7 @@ pub struct PanelTelemetry {
     pub battery_wmi: Option<BatteryWmiDetails>,
     pub memory: Option<MemoryStatus>,
     pub gpu: GpuStatus,
+    pub hw: Option<HwPanelSample>,
 }
 
 fn sleep_interruptible(stop: &AtomicBool, duration: Duration) -> bool {
@@ -271,6 +295,20 @@ fn spawn_panel_telemetry() -> (mpsc::Receiver<PanelTelemetry>, Arc<AtomicBool>) 
                 } else {
                     last_battery_wmi
                 };
+                // Hardware-service telemetry: one strict versioned IPC
+                // roundtrip per second while the panel is open. Connection
+                // failure when the service is absent is fast (the pipe does
+                // not exist) and simply yields no row — never a stall, never
+                // an error surface in a HUD.
+                let hw = crate::hwclient::telemetry()
+                    .ok()
+                    .map(|telemetry| HwPanelSample {
+                        cpu_package_centic: telemetry.cpu_package_centic,
+                        package_power_mw: telemetry.package_power_mw,
+                        fan_rpm: telemetry.fan_rpm,
+                        fan_duty_raw: telemetry.fan_duty_raw,
+                    })
+                    .filter(|sample| sample.any_data());
                 let sample = PanelTelemetry {
                     cpu_percent: cpu.sample(),
                     cpu_mhz: crate::sysmon::read_cpu_mhz(),
@@ -278,6 +316,7 @@ fn spawn_panel_telemetry() -> (mpsc::Receiver<PanelTelemetry>, Arc<AtomicBool>) 
                     battery_wmi,
                     memory: crate::sysmon::read_memory_status(),
                     gpu: gpu.sample(),
+                    hw,
                 };
                 match tx.try_send(sample) {
                     Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
@@ -319,6 +358,7 @@ pub struct PanelState {
     pub battery_wmi: Option<BatteryWmiDetails>,
     pub memory: Option<MemoryStatus>,
     pub gpu: GpuStatus,
+    pub hw: Option<HwPanelSample>,
 }
 
 impl PanelState {
@@ -333,6 +373,7 @@ impl PanelState {
             focus_lost_since: None,
             telemetry_rx,
             telemetry_stop,
+            hw: None,
             cpu_percent: None,
             cpu_mhz: None,
             battery: None,
@@ -398,12 +439,18 @@ impl PowerModeApp {
             .as_ref()
             .and_then(|panel| panel.battery)
             .is_some_and(|battery| battery.present);
+        let hardware_present = self
+            .panel
+            .as_ref()
+            .and_then(|panel| panel.hw)
+            .is_some_and(|sample| sample.any_data());
         StatusLineVisibility {
             battery: battery_present && items.any_battery_item(),
             battery_details: battery_present && items.battery_details,
             cpu: items.any_cpu_item(),
             gpu: items.gpu,
             memory: items.memory,
+            hardware: items.hardware_telemetry && hardware_present,
         }
     }
 
@@ -906,6 +953,7 @@ impl PowerModeApp {
             panel.battery_wmi = sample.battery_wmi;
             panel.memory = sample.memory;
             panel.gpu = sample.gpu;
+            panel.hw = sample.hw;
         }
     }
 
@@ -1201,6 +1249,22 @@ impl PowerModeApp {
             );
         }
 
+        // Hardware-service row: package temperature/power and fan telemetry
+        // from the privileged broker. Absent entirely when the service is
+        // unreachable or reports nothing — an empty row would be noise.
+        if lines.hardware {
+            if let Some(hw) = panel.and_then(|panel| panel.hw) {
+                let hw_y = next_y();
+                ui.painter().text(
+                    Pos2::new(rect.min.x + 16.0, hw_y),
+                    Align2::LEFT_CENTER,
+                    ellipsize(&hw_text(hw, strings), 62),
+                    FontId::proportional(10.5),
+                    theme::text_primary(),
+                );
+            }
+        }
+
         // Energy-saver-forced-efficiency honesty note (D9): visible exactly
         // when the effective state can surprise the user.
         if self.es_effective == Some(true) && self.effective_mode != Some(Mode::Eco) {
@@ -1216,6 +1280,36 @@ impl PowerModeApp {
         }
     }
 
+}
+
+/// Compact hardware-service telemetry line. Every field degrades
+/// independently: the broker may know the fan but not yet the energy
+/// counter, and partial truth is still truth. Units are always explicit.
+fn hw_text(hw: HwPanelSample, strings: &crate::i18n::Strings) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(centic) = hw.cpu_package_centic {
+        parts.push(format!(
+            "{} {:.0}°C",
+            strings.panel_hw_cpu_package,
+            centic as f32 / 100.0
+        ));
+    }
+    if let Some(mw) = hw.package_power_mw {
+        parts.push(format!("{:.1} W", mw as f32 / 1000.0));
+    }
+    match (hw.fan_rpm, hw.fan_duty_raw) {
+        (Some(rpm), Some(duty)) => parts.push(format!(
+            "{} {rpm} {} · {duty}",
+            strings.panel_hw_fan_label, strings.unit_rpm
+        )),
+        (Some(rpm), None) => parts.push(format!(
+            "{} {rpm} {}",
+            strings.panel_hw_fan_label, strings.unit_rpm
+        )),
+        (None, Some(duty)) => parts.push(format!("{} {duty}", strings.panel_hw_fan_label)),
+        (None, None) => {}
+    }
+    parts.join(" · ")
 }
 
 fn paint_load_bar(

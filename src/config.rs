@@ -196,6 +196,34 @@ impl RaplProfileConfig {
 /// 40000 mW — captured while ThrottleStop was running, so possibly
 /// ThrottleStop-applied rather than factory firmware; they are starting
 /// points, not truths).
+/// User-facing fan intent. Mirrors the wire protocol's named policy classes
+/// exactly; raw duty is deliberately not representable in the user config,
+/// the IPC schema or anywhere above the controller itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FanModeConfig {
+    Auto,
+    Quiet,
+    Balanced,
+    Performance,
+}
+
+impl Default for FanModeConfig {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl FanModeConfig {
+    pub fn to_wire(self) -> crate::hwproto::FanModeWire {
+        match self {
+            Self::Auto => crate::hwproto::FanModeWire::Auto,
+            Self::Quiet => crate::hwproto::FanModeWire::Quiet,
+            Self::Balanced => crate::hwproto::FanModeWire::Balanced,
+            Self::Performance => crate::hwproto::FanModeWire::Performance,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HardwareConfig {
@@ -203,6 +231,12 @@ pub struct HardwareConfig {
     pub rapl_eco: RaplProfileConfig,
     pub rapl_normal: RaplProfileConfig,
     pub rapl_max: RaplProfileConfig,
+    /// Persisted fan intent, re-asserted at application startup exactly like
+    /// the RAPL enforcement: the service does not remember user intent across
+    /// restarts by design, so the UI-side owner re-applies it. `Auto` means
+    /// no fan IPC is sent at all — firmware automatic is already the safe
+    /// end state and there is nothing to enforce.
+    pub fan_mode: FanModeConfig,
 }
 
 impl Default for HardwareConfig {
@@ -227,6 +261,7 @@ impl Default for HardwareConfig {
                 pl1_tau_ms: 28_000,
                 pl2_tau_ms: 10,
             },
+            fan_mode: FanModeConfig::Auto,
         }
     }
 }
@@ -281,6 +316,11 @@ pub struct DisplayItems {
     /// Effective-state summary in the panel header (effective overlay plus
     /// energy-saver engagement).
     pub effective_state: bool,
+    /// Hardware-service telemetry row (package temperature/power, fan) in
+    /// the panel. The row renders only when the service is reachable and
+    /// actually reports data — an unreachable service hides the row rather
+    /// than showing permanent "unavailable" clutter.
+    pub hardware_telemetry: bool,
 }
 
 impl Default for DisplayItems {
@@ -295,6 +335,7 @@ impl Default for DisplayItems {
             gpu: true,
             memory: true,
             effective_state: true,
+            hardware_telemetry: true,
         }
     }
 }

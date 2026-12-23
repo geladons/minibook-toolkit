@@ -176,6 +176,30 @@ enum BackendEvent {
         result: Result<crate::throttlestop::ConfigureReport, String>,
         elapsed: Duration,
     },
+    /// Hardware-service UI snapshot query completed. Read-only IPC; spawned
+    /// on section visit, after control actions and on manual refresh — never
+    /// a periodic background poll while hidden.
+    HwSnapshotFinished {
+        result: Result<HwUiSnapshot, String>,
+    },
+    /// Fan mode apply completed: carries the verified service detail or the
+    /// honest refusal/failure text.
+    HwFanApplyFinished {
+        mode: crate::config::FanModeConfig,
+        result: Result<String, String>,
+    },
+    /// Supervised fan recovery completed.
+    HwRecoveryFinished {
+        result: Result<String, String>,
+    },
+}
+
+/// UI-facing hardware-service snapshot: capabilities plus live fan state.
+/// The snapshot is a point-in-time truth copy; rendering never re-queries.
+#[derive(Debug, Clone)]
+pub struct HwUiSnapshot {
+    pub capabilities: crate::hwproto::ServiceCapabilities,
+    pub fan: crate::hwproto::FanState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +266,20 @@ pub struct PowerModeApp {
     rtcwake_op_in_progress: bool,
     pub(crate) throttlestop_op_in_progress: bool,
     pub(crate) throttlestop_status: Option<String>,
+
+    // -- round-9 hardware service UI state ---------------------------------------
+    pub(crate) hw_snapshot: Option<HwUiSnapshot>,
+    pub(crate) hw_snapshot_error: Option<String>,
+    pub(crate) hw_snapshot_loading: bool,
+    pub(crate) hw_fan_apply_in_progress: bool,
+    pub(crate) hw_fan_apply_result: Option<(crate::config::FanModeConfig, Result<String, String>)>,
+    hw_recovery_in_progress: bool,
+    pub(crate) hw_recovery_result: Option<Result<String, String>>,
+    /// Two-click confirmation arming for supervised recovery: the first
+    /// click arms for five seconds, only the second click within the window
+    /// spawns the operation. This is the UI expression of the dossier's
+    /// explicit-user-confirmation requirement.
+    pub(crate) hw_recovery_armed_until: Option<Instant>,
 
     // -- round-8 sleep UI state --------------------------------------------------
     /// Latest immutable forensics snapshot. Loading is event-driven (window
@@ -407,7 +445,8 @@ impl PowerModeApp {
         }
 
         let config_file_stamp = config_stamp(store.path());
-        let rapl_startup_pending = store.config.hardware.rapl_control_enabled;
+        let rapl_startup_pending = store.config.hardware.rapl_control_enabled
+            || store.config.hardware.fan_mode != crate::config::FanModeConfig::Auto;
 
         let mut app = Self {
             widget: WidgetState::new(store.config.show_widget),
@@ -438,6 +477,14 @@ impl PowerModeApp {
             rtcwake_op_in_progress: false,
             throttlestop_op_in_progress: false,
             throttlestop_status: None,
+            hw_snapshot: None,
+            hw_snapshot_error: None,
+            hw_snapshot_loading: false,
+            hw_fan_apply_in_progress: false,
+            hw_fan_apply_result: None,
+            hw_recovery_in_progress: false,
+            hw_recovery_result: None,
+            hw_recovery_armed_until: None,
             sleep_snapshot: None,
             sleep_snapshot_error: None,
             sleep_snapshot_loading: false,
@@ -695,13 +742,120 @@ impl PowerModeApp {
         let spawn_result = thread::Builder::new()
             .name("power-mode-rapl-startup".to_owned())
             .spawn(move || {
+                let mut reported = false;
                 if let Some(result) = rapl_apply_task(mode, &hardware) {
                     let _ = tx.send(BackendEvent::RaplApplyFinished { mode, result });
+                    reported = true;
+                }
+                // Fan startup enforcement rides the same one-shot worker:
+                // the service deliberately does not remember user intent
+                // across restarts, so the UI-side owner re-asserts it. Auto
+                // needs no IPC — firmware automatic is already the end state.
+                if hardware.fan_mode != crate::config::FanModeConfig::Auto {
+                    let result = crate::hwclient::set_fan_mode(hardware.fan_mode.to_wire())
+                        .map_err(|error| error.to_string());
+                    let _ = tx.send(BackendEvent::HwFanApplyFinished {
+                        mode: hardware.fan_mode,
+                        result,
+                    });
+                    reported = true;
+                }
+                if reported {
                     egui_ctx.request_repaint();
                 }
             });
         if let Err(err) = spawn_result {
             crate::logging::log_line(&format!("rapl startup worker spawn failed: {err}"));
+        }
+    }
+
+    /// Query the hardware service snapshot for the settings UI. Guarded
+    /// single-flight: a service that is slow or absent must never stack
+    /// workers. Runs only on explicit triggers (section visit, post-action,
+    /// manual refresh) — there is no hidden periodic polling.
+    pub(crate) fn request_hw_snapshot(&mut self) {
+        if self.hw_snapshot_loading {
+            return;
+        }
+        self.hw_snapshot_loading = true;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-hw-snapshot".to_owned())
+            .spawn(move || {
+                let result = (|| {
+                    let capabilities = crate::hwclient::capabilities()
+                        .map_err(|error| error.to_string())?;
+                    let fan = crate::hwclient::fan_state().map_err(|error| error.to_string())?;
+                    Ok(HwUiSnapshot { capabilities, fan })
+                })();
+                let _ = tx.send(BackendEvent::HwSnapshotFinished { result });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.hw_snapshot_loading = false;
+            crate::logging::log_line(&format!("hw snapshot worker spawn failed: {err}"));
+        }
+    }
+
+    /// Apply a fan mode through the hardware service and persist the intent.
+    /// Persisting happens BEFORE the worker spawns: the intent is the user's
+    /// regardless of whether this particular machine accepts it right now,
+    /// and startup enforcement re-asserts it next session either way.
+    pub(crate) fn apply_fan_mode(&mut self, mode: crate::config::FanModeConfig) {
+        if self.hw_fan_apply_in_progress {
+            return;
+        }
+        self.store.config.hardware.fan_mode = mode;
+        self.save_config();
+        self.hw_fan_apply_in_progress = true;
+        self.hw_fan_apply_result = None;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-fan-apply".to_owned())
+            .spawn(move || {
+                let result = crate::hwclient::set_fan_mode(mode.to_wire())
+                    .map_err(|error| error.to_string());
+                let _ = tx.send(BackendEvent::HwFanApplyFinished { mode, result });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.hw_fan_apply_in_progress = false;
+            crate::logging::log_line(&format!("fan apply worker spawn failed: {err}"));
+        }
+    }
+
+    /// Two-click armed supervised recovery. Returns whether this click was
+    /// the confirming second one (used by the UI for honest labeling only).
+    pub(crate) fn click_supervised_recovery(&mut self) {
+        let now = Instant::now();
+        let armed = self
+            .hw_recovery_armed_until
+            .is_some_and(|until| now < until);
+        if !armed {
+            self.hw_recovery_armed_until = Some(now + Duration::from_secs(5));
+            return;
+        }
+        self.hw_recovery_armed_until = None;
+        if self.hw_recovery_in_progress {
+            return;
+        }
+        self.hw_recovery_in_progress = true;
+        self.hw_recovery_result = None;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-fan-recovery".to_owned())
+            .spawn(move || {
+                let result = crate::hwclient::supervised_fan_recovery()
+                    .map_err(|error| error.to_string());
+                let _ = tx.send(BackendEvent::HwRecoveryFinished { result });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.hw_recovery_in_progress = false;
+            crate::logging::log_line(&format!("fan recovery worker spawn failed: {err}"));
         }
     }
 
@@ -1611,6 +1765,47 @@ impl PowerModeApp {
                             Some(format!("ThrottleStop configuration failed: {err}"));
                     }
                 }
+            }
+            BackendEvent::HwSnapshotFinished { result } => {
+                self.hw_snapshot_loading = false;
+                match result {
+                    Ok(snapshot) => {
+                        self.hw_snapshot = Some(snapshot);
+                        self.hw_snapshot_error = None;
+                    }
+                    Err(error) => {
+                        self.hw_snapshot = None;
+                        self.hw_snapshot_error = Some(error);
+                    }
+                }
+            }
+            BackendEvent::HwFanApplyFinished { mode, result } => {
+                self.hw_fan_apply_in_progress = false;
+                match &result {
+                    Ok(detail) => crate::logging::log_line(&format!(
+                        "fan mode {mode:?} apply: {detail}"
+                    )),
+                    Err(error) => crate::logging::log_line(&format!(
+                        "fan mode {mode:?} apply failed/refused: {error}"
+                    )),
+                }
+                self.hw_fan_apply_result = Some((mode, result));
+                // The state the user sees must be post-action truth, not the
+                // pre-action snapshot: re-query after every apply.
+                self.request_hw_snapshot();
+            }
+            BackendEvent::HwRecoveryFinished { result } => {
+                self.hw_recovery_in_progress = false;
+                match &result {
+                    Ok(detail) => crate::logging::log_line(&format!(
+                        "fan supervised recovery: {detail}"
+                    )),
+                    Err(error) => crate::logging::log_line(&format!(
+                        "fan supervised recovery failed: {error}"
+                    )),
+                }
+                self.hw_recovery_result = Some(result);
+                self.request_hw_snapshot();
             }
         }
     }
@@ -2859,6 +3054,60 @@ impl PowerModeApp {
                     Mode::Max => hooks.on_max = command,
                 }
                 self.save_config();
+            }
+            SettingsAction::SetFanMode(mode) => {
+                self.apply_fan_mode(mode);
+            }
+            SettingsAction::SetRaplControlEnabled(enabled) => {
+                self.store.config.hardware.rapl_control_enabled = enabled;
+                self.save_config();
+                crate::logging::log_line(&format!(
+                    "rapl per-mode control {} via settings",
+                    if enabled { "enabled" } else { "disabled" }
+                ));
+                // Enabling takes effect at the next mode switch or startup;
+                // when a real product mode is currently effective, apply the
+                // profile now so the checkbox is not a dead promise.
+                if enabled {
+                    if let Some(mode) = self.effective_mode {
+                        if !self.switch_in_progress {
+                            let hardware = self.store.config.hardware;
+                            let tx = self.backend_tx.clone();
+                            let egui_ctx = self.egui_ctx.clone();
+                            let spawn_result = thread::Builder::new()
+                                .name("power-mode-rapl-reenable".to_owned())
+                                .spawn(move || {
+                                    if let Some(result) = rapl_apply_task(mode, &hardware) {
+                                        let _ = tx.send(BackendEvent::RaplApplyFinished { mode, result });
+                                        egui_ctx.request_repaint();
+                                    }
+                                });
+                            if let Err(err) = spawn_result {
+                                crate::logging::log_line(&format!(
+                                    "rapl re-enable worker spawn failed: {err}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            SettingsAction::SetRaplProfile(mode, profile) => {
+                *self.store.config.hardware.profile_mut(mode) = profile;
+                self.save_config();
+                crate::logging::log_line(&format!(
+                    "rapl profile for {} edited: pl1 {} mW/{} ms, pl2 {} mW/{} ms",
+                    mode.label(),
+                    profile.pl1_mw,
+                    profile.pl1_tau_ms,
+                    profile.pl2_mw,
+                    profile.pl2_tau_ms
+                ));
+            }
+            SettingsAction::RequestHwSnapshot => {
+                self.request_hw_snapshot();
+            }
+            SettingsAction::ClickSupervisedRecovery => {
+                self.click_supervised_recovery();
             }
         }
     }
