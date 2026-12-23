@@ -585,10 +585,31 @@ impl<E: EcIo, T: TempSource> FanController<E, T> {
     /// Idempotent — an already-automatic machine verifies clean immediately.
     /// The marker is deleted only after verified automatic state.
     pub fn release(&mut self, reason: &str) -> Result<String, String> {
-        self.release_internal(reason, false)
+        self.release_internal(reason, false, i64::MAX)
     }
 
-    fn release_internal(&mut self, reason: &str, preserve_intent: bool) -> Result<String, String> {
+    /// Deadline-bounded release variant for the power-event path. The
+    /// dossier's budget reality: a wedged EC must not consume the ~2 second
+    /// service power-event window with retry arithmetic — worst-case timeout
+    /// multiplication otherwise exceeds it exactly when the machine needs
+    /// the transition. Work is cut off at the deadline and the unfinished
+    /// release becomes `release_pending` evidence, which is precisely what
+    /// resume/restart recovery exists for.
+    fn release_deadline(
+        &mut self,
+        reason: &str,
+        preserve_intent: bool,
+        deadline_ms: i64,
+    ) -> Result<String, String> {
+        self.release_internal_impl(reason, preserve_intent, deadline_ms)
+    }
+
+    fn release_internal(&mut self, reason: &str, preserve_intent: bool, deadline_ms: i64) -> Result<String, String> {
+        self.release_internal_impl(reason, preserve_intent, deadline_ms)
+    }
+
+    fn release_internal_impl(&mut self, reason: &str, preserve_intent: bool, deadline_ms: i64) -> Result<String, String> {
+        let started_ms = unix_ms_now();
         let Some(state_dir) = self.state_dir.clone() else {
             return Err(format!(
                 "no state directory; release cannot manage marker evidence ({})",
@@ -597,6 +618,13 @@ impl<E: EcIo, T: TempSource> FanController<E, T> {
         };
         let mut last_error = String::new();
         for attempt in 1..=3_u32 {
+            if attempt > 1 && unix_ms_now() - started_ms > deadline_ms {
+                last_error = format!(
+                    "deadline {} ms exceeded before attempt {attempt}",
+                    deadline_ms
+                );
+                break;
+            }
             match self.write_manual_bit(false) {
                 Ok(()) => {
                     self.ownership = Ownership::Automatic;
@@ -980,7 +1008,7 @@ impl<E: EcIo, T: TempSource> FanController<E, T> {
         if self.ownership != Ownership::Owned {
             return "suspend: no owned fan state; firmware controls throughout sleep".to_owned();
         }
-        match self.release_internal("system suspending", true) {
+        match self.release_deadline("system suspending", true, 1_200) {
             Ok(detail) => format!("suspend release: {detail}"),
             Err(error) => format!(
                 "suspend release UNCONFIRMED: {error}; recovery is owed at resume/restart"

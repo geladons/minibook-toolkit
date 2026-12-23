@@ -399,6 +399,11 @@ pub fn default_module_directory() -> PathBuf {
 pub struct PawnIoBackend {
     module_dir: PathBuf,
     probe_attempted: bool,
+    /// When the last probe ran, for the bounded driver-late-start retry. A
+    /// demand-start or still-starting PawnIO driver must not become a
+    /// permanent ownership-recovery failure (dossier service contract);
+    /// module hash/signature failures are permanent and never retried.
+    probe_attempted_unix_ms: i64,
     driver_version: Option<u32>,
     driver_error: Option<String>,
     ec_device: Option<PawnIoDevice>,
@@ -422,6 +427,7 @@ impl PawnIoBackend {
         Self {
             module_dir,
             probe_attempted: false,
+            probe_attempted_unix_ms: 0,
             driver_version: None,
             driver_error: None,
             ec_device: None,
@@ -443,9 +449,26 @@ impl PawnIoBackend {
 
     fn probe_once(&mut self) {
         if self.probe_attempted {
-            return;
+            // Bounded retry of exactly one failure class: the driver device
+            // was not openable at all, which is what a late-starting
+            // demand-start driver looks like. Everything else — hash,
+            // signature, version, module load — is permanent evidence and
+            // re-probing it would be noise, not recovery.
+            let retryable = self.driver_version.is_none()
+                && self.driver_error.is_some()
+                && unix_ms_now() - self.probe_attempted_unix_ms > 30_000;
+            if !retryable {
+                return;
+            }
+            crate::hwservice::service_log_line(
+                "driver device re-probe after 30 s (late-start tolerance)",
+            );
+            self.driver_error = None;
+            self.ec_module_error = None;
+            self.msr_module_error = None;
         }
         self.probe_attempted = true;
+        self.probe_attempted_unix_ms = unix_ms_now();
 
         match open_driver_only() {
             Ok((_device, version)) => {

@@ -1301,6 +1301,15 @@ impl PowerModeApp {
 
         // --- fan control ----------------------------------------------------
         subheading(ui, strings.settings_hw_fan_header);
+        // Mandatory dossier warning: visible in the control surface itself,
+        // never hidden in a EULA. Rendered whenever manual modes exist —
+        // which is always, because the user can click one right here.
+        ui.label(
+            egui::RichText::new(strings.settings_hw_fan_warning)
+                .size(10.0)
+                .color(Color32::from_rgb(235, 175, 90)),
+        );
+        ui.add_space(4.0);
         let fan_modes = [
             (crate::config::FanModeConfig::Auto, strings.fan_mode_auto),
             (crate::config::FanModeConfig::Quiet, strings.fan_mode_quiet),
