@@ -424,9 +424,10 @@ pub fn validate_response(envelope: &HwResponseEnvelope) -> Result<(), ProtocolEr
                     return Err(ProtocolError::Validation("CPU temperature outside sanity bound"));
                 }
             }
-            if telemetry.fan_duty_raw.is_some_and(|duty| duty != 0 && !(32..=74).contains(&duty)) {
-                return Err(ProtocolError::Validation("fan duty outside documented whitelist"));
-            }
+            // fan_duty_raw is u8 feedback telemetry, not a write request.
+            // Firmware automatic duties below the validated manual minimum are
+            // possible and must be reported honestly rather than rejected as
+            // if telemetry itself were a bounded write value.
         }
         HwResponse::RaplState { state } => {
             if let Some(profile) = state.applied_profile {
@@ -435,9 +436,9 @@ pub fn validate_response(envelope: &HwResponseEnvelope) -> Result<(), ProtocolEr
             bounded_text(&state.conflict_detail)?;
         }
         HwResponse::FanState { state } => {
-            if state.duty_raw.is_some_and(|duty| duty != 0 && !(32..=74).contains(&duty)) {
-                return Err(ProtocolError::Validation("fan duty outside documented whitelist"));
-            }
+            // Raw duty feedback is u8 telemetry. The write whitelist is
+            // enforced in the backend's named control operations; automatic
+            // firmware feedback outside that write range must remain visible.
             bounded_text(&state.detail)?;
         }
         HwResponse::OperationOk { detail } | HwResponse::Error { detail, .. } => {
@@ -568,27 +569,26 @@ mod tests {
     }
 
     #[test]
-    fn fan_duty_whitelist_is_enforced_in_responses() {
-        let mut state = FanState {
-            control_state: FanControlState::OwnedManual,
-            requested_mode: FanModeWire::Quiet,
-            duty_raw: Some(31),
+    fn low_automatic_fan_duty_feedback_is_valid_telemetry_not_a_write() {
+        let state = FanState {
+            control_state: FanControlState::Automatic,
+            requested_mode: FanModeWire::Auto,
+            duty_raw: Some(20),
             rpm: None,
             temperature_centic: None,
             heartbeat_age_ms: None,
-            marker_present: true,
-            marker_is_ours: true,
+            marker_present: false,
+            marker_is_ours: false,
             detail: String::new(),
         };
-        let envelope = HwResponseEnvelope::new(HwResponse::FanState { state: state.clone() });
-        assert_eq!(
-            validate_response(&envelope),
-            Err(ProtocolError::Validation(
-                "fan duty outside documented whitelist"
-            ))
-        );
-        state.duty_raw = Some(32);
         let envelope = HwResponseEnvelope::new(HwResponse::FanState { state });
+        assert!(validate_response(&envelope).is_ok());
+
+        let telemetry = HardwareTelemetry {
+            fan_duty_raw: Some(20),
+            ..HardwareTelemetry::default()
+        };
+        let envelope = HwResponseEnvelope::new(HwResponse::Telemetry { telemetry });
         assert!(validate_response(&envelope).is_ok());
     }
 

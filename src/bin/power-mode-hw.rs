@@ -5,6 +5,7 @@
 //! a development transport harness and still uses the same whitelist backend;
 //! it is not a raw-hardware shell.
 
+#[cfg(windows)]
 fn print_usage() {
     eprintln!(
         "power-mode-hw <command>\n\

@@ -12,7 +12,7 @@
 //! * SCM stop/preshutdown/power events are real service events, not UI poll
 //!   inferences.
 
-use crate::hwcore::{HardwareBackend, UnavailableHardwareBackend, dispatch_request};
+use crate::hwcore::{HardwareBackend, dispatch_request};
 use crate::hwproto::{self, HwErrorCode, HwResponse, HwResponseEnvelope};
 use std::ffi::OsString;
 use std::io;
@@ -75,13 +75,11 @@ pub fn service_log_line(message: &str) {
     }
 }
 
-/// Construct the hardware backend. Later phases replace the unavailable shell
-/// with the qualified PawnIO backend; keeping construction centralized means
-/// transport validation can proceed before any driver access exists.
+/// Construct the hardware backend. The backend itself degrades truthfully
+/// when the driver, pinned modules, privileges or hardware qualification are
+/// absent; transport must remain usable in every one of those states.
 pub fn create_backend() -> Box<dyn HardwareBackend> {
-    Box::new(UnavailableHardwareBackend::new(
-        "PawnIO backend is not yet qualified/loaded",
-    ))
+    crate::hwbackend::create_backend()
 }
 
 pub type SharedBackend = Arc<Mutex<Box<dyn HardwareBackend>>>;

@@ -13,6 +13,8 @@ pub mod hwcore;
 pub mod hwproto;
 pub mod hwqual;
 #[cfg(windows)]
+pub mod hwbackend;
+#[cfg(windows)]
 pub mod hwservice;
 pub mod i18n;
 pub mod icon_render;

@@ -6,9 +6,9 @@
 //! still treated as an error boundary rather than as a reason to touch hardware
 //! from the UI process.
 
-use crate::hwproto::{
-    self, HwErrorCode, HwRequest, HwRequestEnvelope, HwResponse, HwResponseEnvelope,
-};
+use crate::hwproto::{self, HwErrorCode, HwRequest, HwResponse};
+#[cfg(windows)]
+use crate::hwproto::{HwRequestEnvelope, HwResponseEnvelope};
 use std::fmt;
 use std::io;
 
