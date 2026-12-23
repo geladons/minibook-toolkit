@@ -56,6 +56,15 @@ pub struct BatteryStatus {
     /// SYSTEM_BATTERY_STATE.Discharging flag, needed because the documented
     /// GetSystemPowerStatus battery-flag byte has no discharging bit.
     pub discharging: bool,
+    /// Kernel-reported remaining capacity in milliwatt-hours. Sleep-drain
+    /// measurement uses this rather than the integer percent surface: on the
+    /// validation machine one capacity step is exactly 1% (289 mWh), so an
+    /// integer-percent calculation would destroy all precision below it.
+    pub remaining_mwh: Option<u32>,
+    /// Kernel-reported maximum capacity in milliwatt-hours. This is the
+    /// current full-charge capacity scale of `remaining_mwh`, not necessarily
+    /// the factory design capacity.
+    pub max_mwh: Option<u32>,
 }
 
 /// Direction of battery power flow for the watts display. Taken from the
@@ -137,6 +146,8 @@ pub fn read_battery() -> Option<BatteryStatus> {
             present: false,
             rate_mw: None,
             discharging: false,
+            remaining_mwh: None,
+            max_mwh: None,
         });
     }
     let percent = if status.battery_life_percent <= 100 {
@@ -157,6 +168,8 @@ pub fn read_battery() -> Option<BatteryStatus> {
         present: true,
         rate_mw: kernel_battery.map(|state| state.rate),
         discharging: kernel_battery.is_some_and(|state| state.discharging),
+        remaining_mwh: kernel_battery.and_then(|state| state.remaining_mwh),
+        max_mwh: kernel_battery.and_then(|state| state.max_mwh),
     })
 }
 
@@ -168,6 +181,8 @@ pub fn read_battery() -> Option<BatteryStatus> {
 struct KernelBatteryState {
     rate: i32,
     discharging: bool,
+    remaining_mwh: Option<u32>,
+    max_mwh: Option<u32>,
 }
 
 /// `NtPowerInformation(SystemBatteryState)` readback. Level 5 is documented
@@ -197,10 +212,14 @@ fn read_system_battery_state() -> Option<KernelBatteryState> {
     if !present {
         return None;
     }
+    let max_mwh = u32::from_le_bytes(buffer[8..12].try_into().ok()?);
+    let remaining_mwh = u32::from_le_bytes(buffer[12..16].try_into().ok()?);
     let rate = i32::from_le_bytes(buffer[16..20].try_into().ok()?);
     Some(KernelBatteryState {
         rate,
         discharging: buffer[3] != 0,
+        remaining_mwh: Some(remaining_mwh),
+        max_mwh: (max_mwh != 0).then_some(max_mwh),
     })
 }
 
@@ -329,6 +348,8 @@ mod tests {
             present: true,
             rate_mw,
             discharging,
+            remaining_mwh: Some(22_000),
+            max_mwh: Some(28_880),
         }
     }
 
