@@ -2233,9 +2233,10 @@ impl PowerModeApp {
         }
     }
 
-    /// Explicit detailed-report button. SleepStudy is attempted only when the
-    /// capability snapshot says Modern Standby exists; Energy is generated on
-    /// Windows regardless. Everything is read-only diagnostics.
+    /// Explicit detailed-report button. SleepStudy is skipped only when the
+    /// capability snapshot positively proves that Modern Standby is absent;
+    /// an unknown probe still allows the read-only attempt. Energy is
+    /// generated on Windows regardless. Everything is read-only diagnostics.
     pub(crate) fn generate_detailed_sleep_report(&mut self) {
         if self.detailed_report_in_progress {
             self.status_message = Some(

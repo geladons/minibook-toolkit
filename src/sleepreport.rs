@@ -155,14 +155,14 @@ fn open_report(path: &Path) -> Result<(), String> {
 /// unexplained hang; powercfg still performs real kernel power diagnostics.
 /// This function never changes power settings.
 #[cfg_attr(not(windows), allow(unused_mut))]
-/// `sleepstudy_expected` is tri-state evidence rather than a bare boolean:
+/// `sleepstudy_support` is tri-state evidence rather than a bare boolean:
 /// `Some(true)` means Modern Standby was positively detected, `Some(false)`
 /// means it was positively absent, and `None` means detection itself is
 /// unknown. Unknown still attempts the read-only report instead of claiming
 /// the platform is unsupported.
 pub fn generate_detailed_reports(
     config_dir: &Path,
-    sleepstudy_expected: Option<bool>,
+    sleepstudy_support: Option<bool>,
 ) -> Result<DetailedReportResult, String> {
     let nonce = unix_time_ms();
     let output_dir = config_dir.join("reports");
@@ -170,7 +170,7 @@ pub fn generate_detailed_reports(
         .map_err(|err| format!("create {}: {err}", output_dir.display()))?;
     let (sleepstudy_path, energy_path) = report_paths(&output_dir, nonce);
 
-    let sleepstudy_attempted = sleepstudy_expected != Some(false);
+    let sleepstudy_attempted = sleepstudy_support != Some(false);
     let mut sleepstudy = if sleepstudy_attempted {
         match generate_one("/sleepstudy", &sleepstudy_path, &[]) {
             Ok(()) => ReportOutcome::Generated {
