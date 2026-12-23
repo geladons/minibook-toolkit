@@ -103,6 +103,33 @@ enum BackendEvent {
         vanished: Vec<String>,
         elapsed: Duration,
     },
+    /// Read-only journal/capability aggregation finished. Carrying the whole
+    /// immutable snapshot keeps rendering synchronous and worker-free.
+    SleepForensicsFinished {
+        result: Result<crate::sleepforensics::SleepForensicsSnapshot, String>,
+        elapsed: Duration,
+    },
+    /// Fresh unelevated prerequisite probe for one forward remediation. The
+    /// elevated write is spawned only after this event has been persisted as
+    /// rollback state.
+    SleepRemediationProbeFinished {
+        area: crate::sleepremediate::RemediationArea,
+        prepared: Result<crate::sleepremediate::PrepareOutcome, String>,
+    },
+    /// Elevated remediation helper finished. `rollback` means the operation
+    /// was the reverse write and successful completion may clear its backup.
+    SleepRemediationFinished {
+        area: crate::sleepremediate::RemediationArea,
+        operation: crate::sleepremediate::RemediationOperation,
+        rollback: bool,
+        result: Result<crate::sleepremediate::RemediationReport, String>,
+        elapsed: Duration,
+    },
+    /// Explicitly requested powercfg HTML diagnostics completed.
+    DetailedSleepReportFinished {
+        result: Result<crate::sleepreport::DetailedReportResult, String>,
+        elapsed: Duration,
+    },
     /// Elevated ThrottleStop helper completed (or failed before/during
     /// elevation). The operation is asynchronous because UAC consent and the
     /// stop/patch/restart protocol must never block UI input.
@@ -151,6 +178,22 @@ pub struct PowerModeApp {
     rtcwake_op_in_progress: bool,
     pub(crate) throttlestop_op_in_progress: bool,
     pub(crate) throttlestop_status: Option<String>,
+
+    // -- round-8 sleep UI state --------------------------------------------------
+    /// Latest immutable forensics snapshot. Loading is event-driven (window
+    /// opening plus durable sleep transitions), never a periodic background
+    /// probe while the app is hidden.
+    pub(crate) sleep_snapshot: Option<crate::sleepforensics::SleepForensicsSnapshot>,
+    pub(crate) sleep_snapshot_error: Option<String>,
+    sleep_snapshot_loading: bool,
+    /// Area currently waiting on probe, UAC or the elevated helper. Only one
+    /// remediation runs at a time: the writes are rare, serialized machine
+    /// state transitions, and a single lane makes backup ownership obvious.
+    pub(crate) sleep_remediation_in_progress: Option<crate::sleepremediate::RemediationArea>,
+    pub(crate) sleep_remediation_status: Option<String>,
+    pub(crate) detailed_report_in_progress: bool,
+    pub(crate) detailed_report_result:
+        Option<Result<crate::sleepreport::DetailedReportResult, String>>,
 
     // -- windows ----------------------------------------------------------------
     pub(crate) widget: WidgetState,
@@ -324,6 +367,13 @@ impl PowerModeApp {
             rtcwake_op_in_progress: false,
             throttlestop_op_in_progress: false,
             throttlestop_status: None,
+            sleep_snapshot: None,
+            sleep_snapshot_error: None,
+            sleep_snapshot_loading: false,
+            sleep_remediation_in_progress: None,
+            sleep_remediation_status: None,
+            detailed_report_in_progress: false,
+            detailed_report_result: None,
             panel: None,
             panel_anchor: None,
             settings: None,
@@ -1053,6 +1103,154 @@ impl PowerModeApp {
                     },
                 );
             }
+            BackendEvent::SleepForensicsFinished { result, elapsed } => {
+                self.sleep_snapshot_loading = false;
+                match result {
+                    Ok(snapshot) => {
+                        crate::logging::log_line(&format!(
+                            "sleep forensics snapshot loaded in {:.1} ms; sessions={} malformed_lines={}",
+                            elapsed.as_secs_f64() * 1000.0,
+                            snapshot.sessions_total,
+                            snapshot.malformed_lines
+                        ));
+                        self.sleep_snapshot = Some(snapshot);
+                        self.sleep_snapshot_error = None;
+                    }
+                    Err(err) => {
+                        crate::logging::log_line(&format!("sleep forensics load failed: {err}"));
+                        self.sleep_snapshot_error = Some(err);
+                    }
+                }
+            }
+            BackendEvent::SleepRemediationProbeFinished { area, prepared } => {
+                match prepared {
+                    Ok(crate::sleepremediate::PrepareOutcome::AlreadySatisfied) => {
+                        self.sleep_remediation_in_progress = None;
+                        self.sleep_remediation_status = Some(format!(
+                            "{}: already in desired state",
+                            area.stable_label()
+                        ));
+                        crate::logging::log_line(&format!(
+                            "sleep remediation {} unnecessary: desired state already present",
+                            area.stable_label()
+                        ));
+                        self.refresh_sleep_snapshot();
+                    }
+                    Ok(crate::sleepremediate::PrepareOutcome::WriteNeeded(original)) => {
+                        if self.persist_remediation_backup(area, original) {
+                            // Crash-safety boundary: the original is durable before
+                            // the UAC prompt/helper can exist. Never overwrite an
+                            // older backup inside this method.
+                            self.save_config();
+                            crate::logging::log_line(&format!(
+                                "sleep remediation {} original {original:?} persisted; starting elevated write {}",
+                                area.stable_label(),
+                                area.forward_operation().stable_label()
+                            ));
+                            self.spawn_sleep_remediation_execution(
+                                area,
+                                area.forward_operation(),
+                                false,
+                            );
+                        } else {
+                            self.sleep_remediation_in_progress = None;
+                            self.sleep_remediation_status = Some(format!(
+                                "{}: rollback backup type mismatch; write refused",
+                                area.stable_label()
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        self.sleep_remediation_in_progress = None;
+                        self.sleep_remediation_status =
+                            Some(format!("{}: probe failed: {err}", area.stable_label()));
+                        crate::logging::log_line(&format!(
+                            "sleep remediation {} probe failed: {err}",
+                            area.stable_label()
+                        ));
+                    }
+                }
+            }
+            BackendEvent::SleepRemediationFinished {
+                area,
+                operation,
+                rollback,
+                result,
+                elapsed,
+            } => {
+                self.sleep_remediation_in_progress = None;
+                match result {
+                    Ok(report) => {
+                        if report.operation != operation {
+                            crate::logging::log_line(&format!(
+                                "sleep remediation helper operation mismatch: expected {}, got {}",
+                                operation.stable_label(),
+                                report.operation.stable_label()
+                            ));
+                        }
+                        crate::logging::log_line(&format!(
+                            "sleep remediation {} ({}) finished in {:.1} ms; verified={} detail={}",
+                            area.stable_label(),
+                            operation.stable_label(),
+                            elapsed.as_secs_f64() * 1000.0,
+                            report.verified,
+                            report.detail
+                        ));
+                        self.sleep_remediation_status = Some(format!(
+                            "{}: {}",
+                            area.stable_label(),
+                            report.detail
+                        ));
+                        if rollback {
+                            // Helper verification is the boundary for clearing:
+                            // a failed rollback leaves the original backup in
+                            // the config so the next start can retry honestly.
+                            self.clear_remediation_backup(area);
+                            self.save_config();
+                        }
+                        self.status_message = Some(if rollback {
+                            "Sleep remediation rollback completed".to_owned()
+                        } else {
+                            "Sleep remediation completed".to_owned()
+                        });
+                    }
+                    Err(err) => {
+                        crate::logging::log_line(&format!(
+                            "sleep remediation {} ({}) failed after {:.1} ms: {err}",
+                            area.stable_label(),
+                            operation.stable_label(),
+                            elapsed.as_secs_f64() * 1000.0
+                        ));
+                        self.sleep_remediation_status =
+                            Some(format!("{}: {err}", area.stable_label()));
+                        self.status_message = Some(format!("Sleep remediation failed: {err}"));
+                    }
+                }
+                self.refresh_sleep_snapshot();
+            }
+            BackendEvent::DetailedSleepReportFinished { result, elapsed } => {
+                self.detailed_report_in_progress = false;
+                match &result {
+                    Ok(report) => {
+                        crate::logging::log_line(&format!(
+                            "detailed sleep report finished in {:.1} ms; sleepstudy={} energy={} opened={}",
+                            elapsed.as_secs_f64() * 1000.0,
+                            crate::sleepreport::outcome_summary(&report.sleepstudy),
+                            crate::sleepreport::outcome_summary(&report.energy),
+                            report.opened.len()
+                        ));
+                        self.status_message = Some("Detailed sleep report generated".to_owned());
+                    }
+                    Err(err) => {
+                        crate::logging::log_line(&format!(
+                            "detailed sleep report failed after {:.1} ms: {err}",
+                            elapsed.as_secs_f64() * 1000.0
+                        ));
+                        self.status_message = Some(format!("Detailed sleep report failed: {err}"));
+                    }
+                }
+                self.detailed_report_result = Some(result);
+            }
             BackendEvent::ThrottleStopConfigureFinished { result, elapsed } => {
                 self.throttlestop_op_in_progress = false;
                 match result {
@@ -1531,6 +1729,265 @@ impl PowerModeApp {
     pub(crate) fn reconfigure_sleep_guardian(&mut self) {
         self.save_config();
         self.start_rtcwake_op();
+    }
+
+    fn sleep_journal_path(&self) -> std::path::PathBuf {
+        self.store.path().with_file_name("sleep-journal.jsonl")
+    }
+
+    fn sleep_config_dir(&self) -> std::path::PathBuf {
+        self.store
+            .path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+    }
+
+    /// Event-driven refresh of the immutable sleep UI snapshot. The worker may
+    /// take hundreds of milliseconds because capability detection and wake
+    /// diagnostics use read-only powercfg subprocesses; egui only renders the
+    /// last completed snapshot and never blocks on those processes.
+    pub(crate) fn refresh_sleep_snapshot(&mut self) {
+        if self.sleep_snapshot_loading {
+            return;
+        }
+        self.sleep_snapshot_loading = true;
+        let journal_path = self.sleep_journal_path();
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-sleep-forensics".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let result = crate::sleepforensics::load_snapshot(journal_path);
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::SleepForensicsFinished { result, elapsed });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.sleep_snapshot_loading = false;
+            self.sleep_snapshot_error = Some(format!("sleep forensics worker could not start: {err}"));
+            crate::logging::log_line(&format!("sleep forensics worker spawn failed: {err}"));
+        }
+    }
+
+    /// Begin a forward one-click remediation. A fresh unelevated probe runs
+    /// first; the exact original it returns is persisted before the elevated
+    /// helper is launched. This ordering is the crash-safety invariant.
+    pub(crate) fn start_sleep_remediation_forward(
+        &mut self,
+        area: crate::sleepremediate::RemediationArea,
+    ) {
+        if self.sleep_remediation_in_progress.is_some() {
+            self.status_message = Some("Sleep remediation is already in progress".to_owned());
+            return;
+        }
+        self.sleep_remediation_in_progress = Some(area);
+        self.sleep_remediation_status = Some(format!("{}: probing current state", area.stable_label()));
+        crate::logging::log_line(&format!(
+            "sleep remediation {} requested; probing before elevation",
+            area.stable_label()
+        ));
+        let forward = area.forward_operation();
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-sleepfix-probe".to_owned())
+            .spawn(move || {
+                let caps = crate::sleepcap::probe();
+                let prepared = crate::sleepremediate::prepare_operation(&caps, forward);
+                let _ = tx.send(BackendEvent::SleepRemediationProbeFinished { area, prepared });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.sleep_remediation_in_progress = None;
+            crate::logging::log_line(&format!("sleep remediation probe worker spawn failed: {err}"));
+            self.status_message = Some(format!("Sleep remediation could not start: {err}"));
+        }
+    }
+
+    fn remediation_backup_original(
+        &self,
+        area: crate::sleepremediate::RemediationArea,
+    ) -> Option<crate::sleepremediate::RemediationOriginal> {
+        use crate::sleepremediate::{RemediationArea, RemediationOriginal};
+        match area {
+            RemediationArea::Hibernate => self
+                .store
+                .config
+                .windows
+                .remediation_hibernate_original_enabled
+                .map(RemediationOriginal::Boolean),
+            RemediationArea::FastStartup => self
+                .store
+                .config
+                .windows
+                .remediation_fast_startup_original_enabled
+                .map(RemediationOriginal::Boolean),
+            RemediationArea::AoAcOverride => self
+                .store
+                .config
+                .windows
+                .remediation_aoac_backup()
+                .map(RemediationOriginal::RegistryValue),
+        }
+    }
+
+    fn persist_remediation_backup(
+        &mut self,
+        area: crate::sleepremediate::RemediationArea,
+        original: crate::sleepremediate::RemediationOriginal,
+    ) -> bool {
+        use crate::sleepremediate::{RemediationArea, RemediationOriginal};
+        // Never overwrite: an older backup may describe the state before the
+        // first write and is more truthful than a capture taken after it.
+        match (area, original) {
+            (RemediationArea::Hibernate, RemediationOriginal::Boolean(value)) => {
+                if self.store.config.windows.remediation_hibernate_original_enabled.is_none() {
+                    self.store.config.windows.remediation_hibernate_original_enabled = Some(value);
+                }
+                true
+            }
+            (RemediationArea::FastStartup, RemediationOriginal::Boolean(value)) => {
+                if self.store.config.windows.remediation_fast_startup_original_enabled.is_none() {
+                    self.store.config.windows.remediation_fast_startup_original_enabled = Some(value);
+                }
+                true
+            }
+            (RemediationArea::AoAcOverride, RemediationOriginal::RegistryValue(value)) => {
+                if self.store.config.windows.remediation_aoac_backup().is_none() {
+                    self.store.config.windows.set_remediation_aoac_backup(value);
+                }
+                true
+            }
+            (area, original) => {
+                crate::logging::log_line(&format!(
+                    "sleep remediation backup type mismatch for {}: {original:?}; backup not written",
+                    area.stable_label()
+                ));
+                false
+            }
+        }
+    }
+
+    fn clear_remediation_backup(&mut self, area: crate::sleepremediate::RemediationArea) {
+        use crate::sleepremediate::RemediationArea;
+        match area {
+            RemediationArea::Hibernate => {
+                self.store.config.windows.remediation_hibernate_original_enabled = None
+            }
+            RemediationArea::FastStartup => {
+                self.store.config.windows.remediation_fast_startup_original_enabled = None
+            }
+            RemediationArea::AoAcOverride => self.store.config.windows.clear_remediation_aoac_backup(),
+        }
+    }
+
+    /// Begin rollback using only the persisted backup. Rollback deliberately
+    /// does not re-capture current state as the original — that would erase
+    /// the very knowledge it is supposed to restore.
+    pub(crate) fn start_sleep_remediation_rollback(
+        &mut self,
+        area: crate::sleepremediate::RemediationArea,
+    ) {
+        if self.sleep_remediation_in_progress.is_some() {
+            self.status_message = Some("Sleep remediation is already in progress".to_owned());
+            return;
+        }
+        let Some(original) = self.remediation_backup_original(area) else {
+            self.sleep_remediation_status = Some(format!("{}: no rollback backup", area.stable_label()));
+            return;
+        };
+        let forward = area.forward_operation();
+        let reverse = match crate::sleepremediate::rollback_operation(forward, original) {
+            Ok(operation) => operation,
+            Err(err) => {
+                self.sleep_remediation_status = Some(format!("{}: {err}", area.stable_label()));
+                crate::logging::log_line(&format!(
+                    "sleep remediation rollback construction failed for {}: {err}",
+                    area.stable_label()
+                ));
+                return;
+            }
+        };
+        self.sleep_remediation_in_progress = Some(area);
+        crate::logging::log_line(&format!(
+            "sleep remediation rollback for {} starts as {}",
+            area.stable_label(),
+            reverse.stable_label()
+        ));
+        self.spawn_sleep_remediation_execution(area, reverse, true);
+    }
+
+    fn spawn_sleep_remediation_execution(
+        &mut self,
+        area: crate::sleepremediate::RemediationArea,
+        operation: crate::sleepremediate::RemediationOperation,
+        rollback: bool,
+    ) {
+        self.sleep_remediation_in_progress = Some(area);
+        self.sleep_remediation_status = Some(format!(
+            "{}: approve elevation for {}",
+            area.stable_label(),
+            operation.stable_label()
+        ));
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-sleepfix".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let result = crate::sleepremediate::run_with_elevation(operation);
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::SleepRemediationFinished {
+                    area,
+                    operation,
+                    rollback,
+                    result,
+                    elapsed,
+                });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.sleep_remediation_in_progress = None;
+            crate::logging::log_line(&format!("sleep remediation worker spawn failed: {err}"));
+            self.status_message = Some(format!("Sleep remediation could not start: {err}"));
+        }
+    }
+
+    /// Explicit detailed-report button. SleepStudy is attempted only when the
+    /// capability snapshot says Modern Standby exists; Energy is generated on
+    /// Windows regardless. Everything is read-only diagnostics.
+    pub(crate) fn generate_detailed_sleep_report(&mut self) {
+        if self.detailed_report_in_progress {
+            self.status_message = Some("Detailed sleep report is already being generated".to_owned());
+            return;
+        }
+        self.detailed_report_in_progress = true;
+        self.detailed_report_result = None;
+        let sleepstudy_expected = self
+            .sleep_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.capabilities.sleepstudy_expected());
+        let output_dir = self.sleep_config_dir();
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-sleep-report".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let result = crate::sleepreport::generate_detailed_reports(
+                    &output_dir,
+                    sleepstudy_expected,
+                );
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::DetailedSleepReportFinished { result, elapsed });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.detailed_report_in_progress = false;
+            self.detailed_report_result = Some(Err(format!("report worker could not start: {err}")));
+        }
     }
 
     /// Start the PBUTTONACTION worker chain matching the current config intent.
@@ -2048,6 +2505,7 @@ impl PowerModeApp {
                 if self.lid_op_in_progress
                     || self.power_button_op_in_progress
                     || self.rtcwake_op_in_progress
+                    || self.sleep_remediation_in_progress.is_some()
                 {
                     self.pending_config_reload = Some(Instant::now() + Duration::from_secs(2));
                     return;
@@ -2226,12 +2684,17 @@ impl eframe::App for PowerModeApp {
         while let Ok(event) = self.lid_rx.try_recv() {
             self.process_lid_event(event);
         }
-        // Measurement notifications currently need no immediate UI action:
-        // records are already durable in the journal and warnings are already
-        // in the diagnostic log. Drain anyway so the unbounded channel cannot
-        // accumulate over months of suspend/resume cycles. The round-8 sleep
-        // UI will consume richer escalation/decision events here.
-        while self.sleepmonitor_rx.try_recv().is_ok() {}
+        // Sleep records are durable before these notifications arrive. Drain
+        // the channel regardless, and use any durable transition/decision as
+        // an event-driven invalidation of the immutable forensics snapshot.
+        // No transition means no powercfg probing and no hidden idle cost.
+        let mut sleep_state_changed = false;
+        while self.sleepmonitor_rx.try_recv().is_ok() {
+            sleep_state_changed = true;
+        }
+        if sleep_state_changed {
+            self.refresh_sleep_snapshot();
+        }
         while let Ok(command) = self.rx.try_recv() {
             self.process_command(ctx, command);
         }

@@ -93,6 +93,9 @@ impl PowerModeApp {
         state.initialize_brightness(&self.store.config.modes);
         state.lid_command_edit = self.store.config.lid_custom_command.clone();
         self.settings = Some(state);
+        // The Sleep section consumes the same immutable snapshot as the panel.
+        // Loading starts only because a window is actually open.
+        self.refresh_sleep_snapshot();
         // Honest ThrottleStop detection the moment the window opens: the
         // probe is a few in-process file-existence checks (no subprocess, no
         // elevation), so running it synchronously costs microseconds. A

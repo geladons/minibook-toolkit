@@ -46,6 +46,34 @@ pub enum RemediationOperation {
     AoAcOverrideRestore(Option<u32>),
 }
 
+/// Product-facing remediation areas. Keeping this separate from the closed
+/// helper operation prevents localized UI labels or rollback payloads from
+/// becoming control-flow identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RemediationArea {
+    Hibernate,
+    FastStartup,
+    AoAcOverride,
+}
+
+impl RemediationArea {
+    pub fn forward_operation(self) -> RemediationOperation {
+        match self {
+            Self::Hibernate => RemediationOperation::HibernateOn,
+            Self::FastStartup => RemediationOperation::FastStartupOff,
+            Self::AoAcOverride => RemediationOperation::AoAcOverrideApply,
+        }
+    }
+
+    pub fn stable_label(self) -> &'static str {
+        match self {
+            Self::Hibernate => "hibernate",
+            Self::FastStartup => "fast_startup",
+            Self::AoAcOverride => "aoac_override",
+        }
+    }
+}
+
 impl RemediationOperation {
     pub fn stable_label(self) -> &'static str {
         match self {

@@ -145,6 +145,10 @@ impl PowerModeApp {
 
     pub fn open_panel(&mut self, ctx: &egui::Context) {
         self.panel = Some(PanelState::new_open());
+        // Sleep data is refreshed on opening and on durable sleep transitions,
+        // never by a hidden periodic poller. The panel renders the immutable
+        // snapshot as soon as the worker completes.
+        self.refresh_sleep_snapshot();
         self.position_panel_viewport(ctx);
     }
 
