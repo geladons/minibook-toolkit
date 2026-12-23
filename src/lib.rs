@@ -7,6 +7,8 @@ pub mod energysaver;
 pub mod execstate;
 pub mod fonts;
 pub mod hooks;
+pub mod hwclient;
+pub mod hwproto;
 pub mod i18n;
 pub mod icon_render;
 pub mod lid;
