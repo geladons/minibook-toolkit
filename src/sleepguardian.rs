@@ -238,6 +238,70 @@ mod tests {
     }
 
     #[test]
+    fn exact_deadline_boundary_is_elapsed() {
+        let mut value = input();
+        value.resume_unix_ms = value.armed_due_unix_ms.unwrap();
+        assert_eq!(
+            decide_escalation(value),
+            EscalationDecision::Hibernate(HibernateReason::DeadlineElapsedUnattended)
+        );
+    }
+
+    #[test]
+    fn ac_nonzero_policy_can_hibernate_on_ac() {
+        let mut value = input();
+        value.current_on_ac = true;
+        value.thresholds.ac_minutes = 30;
+        assert_eq!(
+            decide_escalation(value),
+            EscalationDecision::Hibernate(HibernateReason::DeadlineElapsedUnattended)
+        );
+    }
+
+    #[test]
+    fn foreign_wake_after_deadline_still_reaches_the_configured_end_state() {
+        // Ownership is journaled for forensics, but after the deadline the
+        // desired state is already hibernate. Refusing merely because another
+        // source won the wake race would leave the machine awake precisely
+        // when the guardian should already have escalated it.
+        let mut value = input();
+        value.wake_evidence = WakeEvidence::Other;
+        assert_eq!(
+            decide_escalation(value),
+            EscalationDecision::Hibernate(HibernateReason::DeadlineElapsedUnattended)
+        );
+    }
+
+    #[test]
+    fn hibernate_unavailable_is_an_early_absolute_blocker() {
+        let mut value = input();
+        value.hibernate_usable = false;
+        value.user_present = true;
+        assert_eq!(
+            decide_escalation(value),
+            EscalationDecision::NoAction(NoActionReason::HibernateUnavailable)
+        );
+    }
+
+    #[test]
+    fn hibernate_preservation_applies_even_to_foreign_or_early_wake() {
+        // This surprising ordering is deliberate and was exercised in the S4
+        // rehearsal: once Windows has actually been in hibernate, any
+        // unattended wake would otherwise leave the machine on for hours.
+        // Supply-policy/deadline logic belongs to the initial sleep-to-
+        // hibernate escalation, not to preserving an already hibernated state.
+        let mut value = input();
+        value.previous_power_state = PreviousPowerState::Hibernate;
+        value.wake_evidence = WakeEvidence::Other;
+        value.resume_unix_ms = value.armed_due_unix_ms.unwrap() - 1;
+        value.current_on_ac = true; // AC policy is zero in the fixture.
+        assert_eq!(
+            decide_escalation(value),
+            EscalationDecision::Hibernate(HibernateReason::PreserveHibernateIntent)
+        );
+    }
+
+    #[test]
     fn no_armed_timer_is_absolute_no_action() {
         let mut value = input();
         value.armed_due_unix_ms = None;
@@ -348,6 +412,38 @@ mod tests {
     fn event_matching_rejects_wrong_session() {
         let events = vec![event(10, 900_000, 8_200_000)];
         assert!(matching_power_event(&events, 1_000_000, 8_200_000).is_none());
+    }
+
+    #[test]
+    fn event_matching_tolerance_boundary_is_exact() {
+        let inside = vec![event(
+            10,
+            1_000_000 - EVENT_ENDPOINT_MATCH_TOLERANCE_MS,
+            8_200_000 + EVENT_ENDPOINT_MATCH_TOLERANCE_MS,
+        )];
+        assert!(matching_power_event(&inside, 1_000_000, 8_200_000).is_some());
+
+        let outside = vec![event(
+            10,
+            1_000_000 - EVENT_ENDPOINT_MATCH_TOLERANCE_MS - 1,
+            8_200_000,
+        )];
+        assert!(matching_power_event(&outside, 1_000_000, 8_200_000).is_none());
+    }
+
+    #[test]
+    fn ambiguous_event_matches_choose_newest_record_id() {
+        let events = vec![
+            event(10, 1_000_000, 8_200_000),
+            event(12, 1_000_100, 8_200_100),
+            event(11, 1_000_000, 8_200_000),
+        ];
+        assert_eq!(
+            matching_power_event(&events, 1_000_000, 8_200_000)
+                .unwrap()
+                .event_record_id,
+            12
+        );
     }
 
     #[test]
