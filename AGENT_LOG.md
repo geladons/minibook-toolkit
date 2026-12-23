@@ -923,3 +923,13 @@ One sample on 2026-12-23, on battery, without launching or modifying the product
 Important firmware/WMI discrepancy: the opening PowerShell baseline recorded `BatteryStaticData` as a WMI generic failure, while this Rust raw query returned a row with `DesignedCapacity=28880` and therefore `failed_classes=0`. The implementation treats the new result as a sample-time fact, not proof that the earlier failure cannot recur; wear display remains conditional on design/full values being present and plausible. `cycle_count=0` is reported exactly as firmware data and is not reinterpreted.
 
 Validation at this point: Windows library tests **181/181 passed** and `cargo check --target x86_64-unknown-linux-gnu` completed with zero errors.
+
+## Round 9 — IPC scaffold compile and unprivileged live transport validation (2026-12-23)
+
+The first broker/service scaffold is transport-only and uses the truthful unavailable backend; it performs no PawnIO, EC, MSR, port or power-transition access. Validation facts on this machine:
+
+- Windows library tests after adding the schema/client/backend/service scaffold: **195/195 passed, 0 failed**.
+- `power-mode-hw.exe --console` started the same ACL'd named-pipe transport used by the service code. An unprivileged `examples/hwclient_probe.exe` process connected to `\.\pipe\power-mode-hw` and completed strict versioned roundtrips for identity, capabilities and telemetry. The broker reported protocol version 1, service version 0.8.0, hardware profile `unprobed`, all hardware capabilities `Unavailable` with the exact reason `PawnIO backend is not yet qualified/loaded`, and telemetry with all hardware fields absent. This is the intended honest degradation shape, not a hardware success claim.
+- The probe and broker were then terminated. No service installation, elevation/UAC prompt, driver load, module load or hardware write occurred. The production tray instance was not touched.
+
+Important transport caveat: this validation proves the ACL'd pipe and strict wire schema end-to-end in the development console shape. SCM install/start/stop still require a later user-approved elevated validation pass; that pending UAC-sensitive step is explicitly open and was not attempted.
