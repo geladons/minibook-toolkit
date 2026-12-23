@@ -972,6 +972,22 @@ mod imp {
     fn _size_probe() -> usize {
         size_of::<WNDCLASSW>()
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::filetime_at_unix_ms;
+
+        #[test]
+        fn wake_timer_filetime_epoch_conversion_is_exact() {
+            const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
+            assert_eq!(filetime_at_unix_ms(0), UNIX_EPOCH_FILETIME);
+            assert_eq!(filetime_at_unix_ms(1), UNIX_EPOCH_FILETIME + 10_000);
+            assert_eq!(filetime_at_unix_ms(1_000), UNIX_EPOCH_FILETIME + 10_000_000);
+            // Euclidean arithmetic must represent one millisecond before the
+            // epoch as exactly that, not as a truncation artifact.
+            assert_eq!(filetime_at_unix_ms(-1), UNIX_EPOCH_FILETIME - 10_000);
+        }
+    }
 }
 
 /// Request an awake-time hibernation capability reprobe. Used after the
