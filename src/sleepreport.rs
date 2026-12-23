@@ -192,6 +192,16 @@ pub fn generate_detailed_reports(
             sleepstudy_expected && matches!(sleepstudy, ReportOutcome::Failed { .. });
         let retry_energy = matches!(energy, ReportOutcome::Failed { .. });
         if retry_sleepstudy || retry_energy {
+            // A failed direct powercfg invocation can still leave a partial or
+            // empty HTML artifact. Do not mistake that artifact for elevated
+            // success; remove it before the helper regenerates the same
+            // nonce-derived path.
+            if retry_sleepstudy {
+                let _ = std::fs::remove_file(&sleepstudy_path);
+            }
+            if retry_energy {
+                let _ = std::fs::remove_file(&energy_path);
+            }
             match crate::sleepremediate::run_detailed_reports_with_elevation(
                 &output_dir,
                 retry_sleepstudy,
