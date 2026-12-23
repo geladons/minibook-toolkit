@@ -382,7 +382,7 @@ on_normal = ""
 on_max = "C:\\Tools\\cooling-profile.cmd high"
 ```
 
-Hooks are optional user-controlled shell commands executed after a successful mode switch. They are the extension point for OEM tools or advanced utilities; power-mode itself intentionally does not use drivers or undocumented hardware access. On Windows the hook shell is started with `CREATE_NO_WINDOW`, so a hook does not open a flashing console window.
+Hooks are optional user-controlled shell commands executed after a successful mode switch. They are the extension point for OEM tools or advanced utilities. On Windows the hook shell is started with `CREATE_NO_WINDOW`, so a hook does not open a flashing console window. (Hardware access in power-mode itself exists only through the separate, explicitly consent-gated round-9 hardware service described below — never through hooks, never unelevated, never silently.)
 
 Invalid TOML is not silently ignored: it is moved aside as `config.toml.bad` and defaults are used.
 
@@ -408,6 +408,26 @@ Notes:
 - This is only an example of process orchestration, not a recommended thermal or voltage profile.
 - Hooks run unelevated like power-mode itself. Starting or killing an elevated ThrottleStop from a hook is limited by Windows permissions; the companion's consented elevated helper exists precisely because of that boundary. For unattended elevation, use the official Task Scheduler instructions outside power-mode.
 
+## Hardware control service (round 9 — implemented, live validation pending)
+
+Round 9 adds an optional, strictly consent-gated hardware-control layer for the Chuwi MiniBook X (Intel U300). It exists as a separate privileged Windows service, architecturally isolated from the tray app:
+
+```
+unprivileged tray UI  →  ACL'd named pipe (strict versioned whitelist protocol)
+                      →  power-mode-hw service  →  signed PawnIO driver  →  EC / MSR
+```
+
+Security and safety properties, enforced in code rather than documentation:
+
+- **No arbitrary hardware access crosses the pipe.** The protocol is a fixed whitelist of versioned operations with length-bounded strict framing; the pipe DACL grants full access to SYSTEM/Administrators and read/write to authenticated local users, with remote clients rejected. Malformed input closes the connection.
+- **Only hash-pinned, signature-verified upstream PawnIO modules load.** Driver-enforced signature verification was negative-tested live: a one-bit-flipped module blob is rejected with `STATUS_INVALID_SIGNATURE (0xC000A000)`.
+- **RAPL power limits** (per-mode PL1/PL2/window, user-configurable) implement capture-once stock baseline before any write, readback verification of every write, foreign-write conflict refusal (writes are refused outright while ThrottleStop runs), verified restore-to-stock on reset/shutdown, and post-resume re-verification. Corrupt baseline evidence disables writes rather than being overwritten.
+- **Fan control** (Auto/Quiet/Balanced/Performance policy classes — raw duty is not representable anywhere above the controller) implements the full ownership architecture: a durable create-new ownership marker written before the first hardware write, read-modify-write of exactly one control bit, duty writes confined to the validated set (zero or 32–74), +2/−1 bounded ramping that never enters the untested low range, a thermal-emergency override driven by the independent MSR package temperature (never the EC byte alone), readback-verified writes, foreign-write detection that releases instead of fighting, fail-closed release on sensor loss or invariant violation, bounded idempotent release with `release_pending` evidence, startup reconciliation of orphaned state, and an explicitly user-confirmed supervised recovery flow for foreign ownership. Power transitions release before sleep within the power-event budget and re-verify after resume.
+- **Defense in depth below the controller:** the service-side EC write path whitelists exactly two registers no matter what any higher layer asks; the MSR write path whitelists exactly one.
+- **Keyboard backlight is an honest negative:** investigation established that control lives in I2EC internal memory validated only on the sibling N150 platform, that even read-only observation requires SuperIO configuration writes, and that the stock signed module permitting them is too wide for production. The capability reports `NotProbed` with cause rather than pretending support.
+
+**Validation status, honestly:** every rule above is proven by 277 synthetic unit tests including write-ordering, exact-write-set and zero-write-on-refusal proofs. What is NOT yet done is the consolidated on-hardware validation round (EC retry behavior under live contention, RAPL write/readback/restore, fan takeover/ramp/release) and the service install/uninstall cycle — both require interactive UAC consent on the validation machine and are tracked explicitly in `AGENT_LOG.md`. Until they complete, all hardware-control features should be treated as implemented-but-unproven on physical hardware, which is exactly what the capability surface reports.
+
 ## Limitations and known issues
 
 - Windows mode detection outside the three `PowerMode *` schemes is a presentation heuristic. Clicking a mode always performs an explicit switch.
@@ -426,6 +446,7 @@ Notes:
 - Sleep remediation writes are rare explicit actions, not continuous enforcement. Each requires interactive UAC consent; AoAc remediation also requires a reboot to take effect. Rollback restores the recorded pre-write state but cannot undo a reboot the user has already performed.
 - Battery drain while fully shut down and 12 V-only charging are hardware/platform boundaries, not software defects that power-mode can fix.
 - Round-8 validation is intentionally conservative: parsers, journal reconstruction, decisions, backup mapping and helper serialization are unit-tested, and earlier controlled experiments validated the wake/hibernate escalation evidence chain. A final user-approved controlled test of the finished UI-driven remediation/rollback flow is still pending; it is documented in `AGENT_LOG.md` rather than silently treated as complete.
+- The round-9 hardware service is Windows-only and machine-specific: it engages only on the EC-qualified Chuwi MiniBook X U300 profile and refuses — with the reason visible — anywhere else. Its consolidated live hardware validation and install/uninstall cycle are pending user-approved elevated rounds; see `AGENT_LOG.md`.
 - Linux has compile coverage but no runtime hardware validation in this workspace.
 - The autostart-after-relogin path is created and inspectable, but a full reboot/relogin validation was not part of the development-machine test unless explicitly noted in `AGENT_LOG.md`.
 - The floating widget uses an OpenGL (`glow`) window. Very old or broken OpenGL drivers may prevent it from opening; the tray remains the primary interface. On this Windows/winit combination the initial window size and position requested through the viewport builder are dropped at creation; power-mode re-asserts both after startup, which is verified empirically but may interact with unusual multi-monitor DPI setups.
