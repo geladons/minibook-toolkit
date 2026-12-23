@@ -206,6 +206,7 @@ pub struct FanController<E: EcIo, T: TempSource> {
     release_pending: bool,
     last_release_reason: Option<String>,
     ticks_since_marker_refresh: u32,
+    ticks_since_retake_attempt: u32,
     observation: TickObservation,
     /// Events accumulated for the service log and the conflict surface.
     /// Ownership evidence must never exist only in memory.
@@ -242,6 +243,7 @@ impl<E: EcIo, T: TempSource> FanController<E, T> {
             release_pending: false,
             last_release_reason: None,
             ticks_since_marker_refresh: 0,
+            ticks_since_retake_attempt: 0,
             observation: TickObservation::default(),
             events: Vec::new(),
         }
@@ -673,6 +675,27 @@ impl<E: EcIo, T: TempSource> FanController<E, T> {
                 }
                 if self.ownership != Ownership::Owned {
                     self.takeover(manual_mode)?;
+                } else if self.release_pending {
+                    // The user is re-asserting manual control over a session
+                    // whose earlier release never confirmed. The pending
+                    // release is stale intent now: cancel it and return the
+                    // durable evidence to the active state. Hardware truth
+                    // is re-established by the control loop's per-tick
+                    // readback verification either way.
+                    self.release_pending = false;
+                    if let Some(state_dir) = self.state_dir.clone() {
+                        if let Ok(Some(marker)) = load_fan_marker(&state_dir) {
+                            if marker.is_ours() && marker.recovery_state != "owned" {
+                                let mut updated = marker;
+                                updated.recovery_state = "owned".to_owned();
+                                updated.updated_unix_ms = unix_ms_now();
+                                let _ = replace_fan_marker(&state_dir, &updated);
+                            }
+                        }
+                    }
+                    self.events.push(
+                        "manual mode re-engaged over an unconfirmed release; pending release cancelled, evidence returned to active".to_owned(),
+                    );
                 }
                 self.mode_intent = manual_mode;
                 // Evidence accuracy: the marker records what the owner is
@@ -707,6 +730,33 @@ impl<E: EcIo, T: TempSource> FanController<E, T> {
             // A previous release could not be verified. Release is always
             // the safe direction, so every tick retries it bounded.
             let _ = self.release("retry after unconfirmed release");
+            return;
+        }
+        if self.ownership == Ownership::Automatic
+            && self.mode_intent != FanModeWire::Auto
+            && !self.release_pending
+        {
+            // Limbo convergence: the intent survived a power transition but
+            // ownership did not. Re-taking is the expressed user intent, and
+            // takeover re-runs the full baseline verification — this is not
+            // a blind continuation. The 30-tick throttle keeps a persistent
+            // failure from becoming an event storm.
+            self.ticks_since_retake_attempt = self.ticks_since_retake_attempt.wrapping_add(1);
+            if self.ticks_since_retake_attempt >= 30 {
+                self.ticks_since_retake_attempt = 0;
+                let mode = self.mode_intent;
+                match self.takeover(mode) {
+                    Ok(()) => self.events.push(format!(
+                        "re-took fan control for mode {} after ownership limbo",
+                        mode_name(mode)
+                    )),
+                    Err(error) => self.events.push(format!(
+                        "limbo re-takeover for mode {} failed ({}); retry in ~30 ticks",
+                        mode_name(mode),
+                        error.detail
+                    )),
+                }
+            }
             return;
         }
         if self.ownership != Ownership::Owned {
@@ -1539,6 +1589,74 @@ mod tests {
         let detail = ctl.release_on_shutdown();
         assert!(detail.contains("nothing to release"));
         assert!(ctl.ec_io().write_ops().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reengaging_manual_mode_cancels_a_stale_pending_release() {
+        let (mut ctl, dir) = controller("reengage", 5_000);
+        ctl.set_mode(FanModeWire::Quiet).unwrap();
+        // Simulate an unconfirmed release: force the flags register into a
+        // state where readback never verifies, then restore EC behavior.
+        ctl.release_pending = true;
+        if let Some(state_dir) = ctl.state_dir.clone() {
+            if let Ok(Some(marker)) = load_fan_marker(&state_dir) {
+                let mut pending = marker;
+                pending.recovery_state = "release_pending".to_owned();
+                let _ = replace_fan_marker(&state_dir, &pending);
+            }
+        }
+        ctl.set_mode(FanModeWire::Balanced).unwrap();
+        assert!(!ctl.release_pending);
+        // The next tick must NOT release: control loop proceeds normally.
+        ctl.tick();
+        let flags = ctl.ec_io().registers[&EC_REG_FAN_FLAGS];
+        assert_ne!(flags & EC_FAN_MANUAL_BIT, 0);
+        let marker = marker_in(&dir).unwrap();
+        assert_eq!(marker.recovery_state, "owned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limbo_retake_recovers_manual_intent_at_bounded_cadence() {
+        let (mut ctl, dir) = controller("limbo", 5_000);
+        ctl.set_mode(FanModeWire::Quiet).unwrap();
+        // Simulate the post-resume limbo: intent survived but ownership is
+        // automatic (as after a delayed release completion).
+        ctl.ownership = Ownership::Automatic;
+        ctl.last_confirmed_duty = None;
+        let flags = ctl.ec_io().registers[&EC_REG_FAN_FLAGS];
+        ctl.ec_io().set(EC_REG_FAN_FLAGS, flags & !EC_FAN_MANUAL_BIT);
+        // Real limbo only exists after a completed release, which deletes
+        // the marker; create-new takeover semantics correctly refuse to
+        // silently overwrite evidence, so the simulation must match.
+        let _ = delete_fan_marker(&dir);
+        // First 29 ticks: no takeover yet.
+        for _ in 0..29 {
+            ctl.tick();
+        }
+        assert!(!ctl.is_owned());
+        ctl.tick();
+        assert!(ctl.is_owned());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_closed_release_does_not_resurrect_control_via_limbo() {
+        let (mut ctl, dir) = controller("no-resurrect", 5_000);
+        ctl.set_mode(FanModeWire::Quiet).unwrap();
+        ctl.temp.centic = Err("msr dead".to_owned());
+        ctl.tick();
+        ctl.tick();
+        // Fail-closed release happened; intent was cleared.
+        assert!(!ctl.is_owned());
+        ctl.temp.centic = Ok(5_000);
+        for _ in 0..35 {
+            ctl.tick();
+        }
+        // Control must stay dead: fail-closed is a verdict, not a pause.
+        assert!(!ctl.is_owned());
+        assert!(marker_in(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
