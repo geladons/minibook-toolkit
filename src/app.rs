@@ -205,6 +205,11 @@ pub struct PowerModeApp {
     pub(crate) sleep_snapshot: Option<crate::sleepforensics::SleepForensicsSnapshot>,
     pub(crate) sleep_snapshot_error: Option<String>,
     sleep_snapshot_loading: bool,
+    /// A durable sleep/remediation transition arrived while the previous
+    /// immutable snapshot was still being assembled. Coalesce those
+    /// invalidations into exactly one follow-up load; dropping them would
+    /// leave the UI stale for an entire suspend/resume cycle.
+    sleep_snapshot_refresh_pending: bool,
     /// Area currently waiting on probe, UAC or the elevated helper. Only one
     /// remediation runs at a time: the writes are rare, serialized machine
     /// state transitions, and a single lane makes backup ownership obvious.
@@ -389,6 +394,7 @@ impl PowerModeApp {
             sleep_snapshot: None,
             sleep_snapshot_error: None,
             sleep_snapshot_loading: false,
+            sleep_snapshot_refresh_pending: false,
             sleep_remediation_in_progress: None,
             sleep_remediation_status: None,
             detailed_report_in_progress: false,
@@ -1160,6 +1166,9 @@ impl PowerModeApp {
                         self.sleep_snapshot_error = Some(err);
                     }
                 }
+                if self.sleep_snapshot_refresh_pending {
+                    self.refresh_sleep_snapshot();
+                }
             }
             BackendEvent::SleepRemediationProbeFinished {
                 area,
@@ -1292,7 +1301,7 @@ impl PowerModeApp {
                         ));
                     }
                 }
-                self.refresh_sleep_snapshot();
+                self.invalidate_sleep_snapshot();
             }
             BackendEvent::DetailedSleepReportFinished { result, elapsed } => {
                 self.detailed_report_in_progress = false;
@@ -1834,6 +1843,7 @@ impl PowerModeApp {
         if self.sleep_snapshot_loading {
             return;
         }
+        self.sleep_snapshot_refresh_pending = false;
         self.sleep_snapshot_loading = true;
         let journal_path = self.sleep_journal_path();
         let tx = self.backend_tx.clone();
@@ -1851,6 +1861,18 @@ impl PowerModeApp {
             self.sleep_snapshot_loading = false;
             self.sleep_snapshot_error = Some(format!("sleep forensics worker could not start: {err}"));
             crate::logging::log_line(&format!("sleep forensics worker spawn failed: {err}"));
+        }
+    }
+
+    /// Mark the immutable snapshot stale because durable sleep state or a
+    /// remediation result changed. If a load is already in flight it may have
+    /// started before that mutation, so the invalidation must survive worker
+    /// completion rather than being silently dropped.
+    pub(crate) fn invalidate_sleep_snapshot(&mut self) {
+        if self.sleep_snapshot_loading {
+            self.sleep_snapshot_refresh_pending = true;
+        } else {
+            self.refresh_sleep_snapshot();
         }
     }
 
@@ -2813,11 +2835,20 @@ impl eframe::App for PowerModeApp {
         // an event-driven invalidation of the immutable forensics snapshot.
         // No transition means no powercfg probing and no hidden idle cost.
         let mut sleep_state_changed = false;
-        while self.sleepmonitor_rx.try_recv().is_ok() {
-            sleep_state_changed = true;
+        while let Ok(event) = self.sleepmonitor_rx.try_recv() {
+            match event {
+                crate::sleepmonitor::SleepMonitorEvent::SuspendRecorded { .. }
+                | crate::sleepmonitor::SleepMonitorEvent::ResumeRecorded { .. }
+                | crate::sleepmonitor::SleepMonitorEvent::GuardianDecision { .. } => {
+                    sleep_state_changed = true;
+                }
+                // Warnings are already written to the diagnostic log. They do
+                // not mutate the journal and must not trigger powercfg work.
+                crate::sleepmonitor::SleepMonitorEvent::Warning(_) => {}
+            }
         }
         if sleep_state_changed {
-            self.refresh_sleep_snapshot();
+            self.invalidate_sleep_snapshot();
         }
         while let Ok(command) = self.rx.try_recv() {
             self.process_command(ctx, command);
