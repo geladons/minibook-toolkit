@@ -269,9 +269,10 @@ struct EventObservation {
 }
 
 /// Reconstruct complete sessions from append-only records. Corrupt or
-/// incomplete live entries are ignored rather than paired speculatively;
-/// duplicate event-record IDs keep the first occurrence, matching append-only
-/// importer behavior.
+/// incomplete live entries are ignored rather than paired speculatively.
+/// Event dedupe uses the same composite `(EventRecordID, sleep, wake)` key as
+/// the importer: IDs can restart after the user clears the System log, so the
+/// numeric id alone must not discard a different real session.
 pub fn rebuild_sessions(records: &[SleepJournalRecord]) -> Vec<SleepSession> {
     #[derive(Default)]
     struct LiveParts {
@@ -280,7 +281,7 @@ pub fn rebuild_sessions(records: &[SleepJournalRecord]) -> Vec<SleepSession> {
     }
 
     let mut live_parts: BTreeMap<String, LiveParts> = BTreeMap::new();
-    let mut event_ids = BTreeSet::new();
+    let mut event_keys = BTreeSet::new();
     let mut events = Vec::new();
 
     for record in records {
@@ -322,7 +323,7 @@ pub fn rebuild_sessions(records: &[SleepJournalRecord]) -> Vec<SleepSession> {
                 wake_timer_context,
                 ..
             } => {
-                if event_ids.insert(*event_record_id) {
+                if event_keys.insert((*event_record_id, *sleep_unix_ms, *wake_unix_ms)) {
                     events.push(EventObservation {
                         event_record_id: *event_record_id,
                         sleep_ms: *sleep_unix_ms,
@@ -817,6 +818,25 @@ mod tests {
         assert!(sessions
             .iter()
             .any(|session| session.provenance == SessionProvenance::EventLog));
+    }
+
+    #[test]
+    fn same_event_record_id_after_log_clear_does_not_discard_distinct_session() {
+        let records = vec![
+            event_record(7, 1_000, 2_000),
+            event_record(7, 10_000, 20_000),
+            // Exact composite duplicates are still importer/rebuilder noise and
+            // must collapse to one session.
+            event_record(7, 10_000, 20_000),
+        ];
+        let sessions = rebuild_sessions(&records);
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions
+            .iter()
+            .any(|session| session.sleep_unix_ms == 1_000 && session.wake_unix_ms == 2_000));
+        assert!(sessions
+            .iter()
+            .any(|session| session.sleep_unix_ms == 10_000 && session.wake_unix_ms == 20_000));
     }
 
     #[test]
