@@ -201,11 +201,9 @@ impl SleepCapabilities {
         self.hibernation == HibernationStatus::Enabled
     }
 
-    /// Requirements for automatic hibernation escalation. The UI builds its
-    /// enabled/disabled state from this list instead of hiding failure behind
-    /// a dead toggle. Wake timers are intentionally not part of this static
-    /// capability check: power-mode can manage RTCWAKE through its own
-    /// backup/restore path once the user enables the guardian.
+    /// Intrinsic requirements for automatic hibernation escalation. This
+    /// method deliberately excludes RTCWAKE because power-mode manages that
+    /// power-setting state through its backup/restore convergence path.
     pub fn auto_hibernate_blockers(&self) -> Vec<AutoHibernateBlocker> {
         let mut blockers = Vec::new();
         if !self.windows_platform {
@@ -226,6 +224,38 @@ impl SleepCapabilities {
             Some(true) => {}
             Some(false) => blockers.push(AutoHibernateBlocker::NoBattery),
             None => blockers.push(AutoHibernateBlocker::BatteryUnknown),
+        }
+        blockers
+    }
+
+    /// Operational blockers for the user's actual threshold policy. In
+    /// addition to intrinsic capabilities, a nonzero AC/DC threshold requires
+    /// the **current** scheme's matching RTCWAKE branch to be exactly 1:
+    /// Windows treats 0 as disabled and 2 as important-timers-only, while the
+    /// guardian uses an ordinary process timer. power-mode normally converges
+    /// that value automatically; surfacing a wrong/unknown value here is the
+    /// honest failure signal when convergence or a foreign-scheme change
+    /// prevents it.
+    pub fn operational_auto_hibernate_blockers(
+        &self,
+        thresholds: crate::sleepguardian::GuardianThresholds,
+    ) -> Vec<AutoHibernateBlocker> {
+        let mut blockers = self.auto_hibernate_blockers();
+        if self.windows_platform {
+            if thresholds.ac_minutes != 0 {
+                match self.wake_timers.allows_ordinary_timers(true) {
+                    Some(true) => {}
+                    Some(false) => blockers.push(AutoHibernateBlocker::WakeTimerAcBlocked),
+                    None => blockers.push(AutoHibernateBlocker::WakeTimerAcUnknown),
+                }
+            }
+            if thresholds.dc_minutes != 0 {
+                match self.wake_timers.allows_ordinary_timers(false) {
+                    Some(true) => {}
+                    Some(false) => blockers.push(AutoHibernateBlocker::WakeTimerDcBlocked),
+                    None => blockers.push(AutoHibernateBlocker::WakeTimerDcUnknown),
+                }
+            }
         }
         blockers
     }
@@ -256,6 +286,10 @@ pub enum AutoHibernateBlocker {
     HibernateUnknown,
     NoBattery,
     BatteryUnknown,
+    WakeTimerAcBlocked,
+    WakeTimerDcBlocked,
+    WakeTimerAcUnknown,
+    WakeTimerDcUnknown,
 }
 
 fn leading_whitespace_count(line: &str) -> usize {
@@ -769,6 +803,64 @@ mod tests {
         assert_eq!(
             hibernation_status_with_policy(&states, Some(false)),
             HibernationStatus::Enabled
+        );
+    }
+
+    fn capable_caps() -> SleepCapabilities {
+        let mut states = SleepStates::default();
+        states.s3 = CapabilityState::Available;
+        SleepCapabilities {
+            states,
+            hibernation: HibernationStatus::Enabled,
+            fast_startup_enabled: Some(true),
+            aoac_override_present: Some(false),
+            aoac_override_value: None,
+            wake_timers: WakeTimerSettings {
+                ac: Some(1),
+                dc: Some(1),
+            },
+            active_scheme: Some("scheme".to_owned()),
+            active_actions: ActivePowerActions::default(),
+            battery_present: Some(true),
+            hardware: HardwareIdentity::default(),
+            probe_errors: Vec::new(),
+            windows_platform: true,
+        }
+    }
+
+    #[test]
+    fn operational_blockers_require_exact_ordinary_timer_policy_only_for_enabled_branches() {
+        let thresholds = crate::sleepguardian::GuardianThresholds {
+            ac_minutes: 0,
+            dc_minutes: 120,
+        };
+        let mut caps = capable_caps();
+        assert!(caps
+            .operational_auto_hibernate_blockers(thresholds)
+            .is_empty());
+
+        // Important-timers-only (2) is not sufficient for the guardian's
+        // ordinary process-local waitable timer.
+        caps.wake_timers.dc = Some(2);
+        assert_eq!(
+            caps.operational_auto_hibernate_blockers(thresholds),
+            vec![AutoHibernateBlocker::WakeTimerDcBlocked]
+        );
+
+        // A zero AC threshold means an unreadable AC value is irrelevant.
+        caps.wake_timers.ac = None;
+        caps.wake_timers.dc = Some(1);
+        assert!(caps
+            .operational_auto_hibernate_blockers(thresholds)
+            .is_empty());
+
+        let both = crate::sleepguardian::GuardianThresholds {
+            ac_minutes: 30,
+            dc_minutes: 120,
+        };
+        assert_eq!(
+            caps.operational_auto_hibernate_blockers(both),
+            vec![AutoHibernateBlocker::WakeTimerAcUnknown]
         );
     }
 

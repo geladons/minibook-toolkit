@@ -758,8 +758,16 @@ impl PowerModeApp {
             theme::text_primary(),
         );
 
-        let guardian_on = self.store.config.hibernate_after_sleep_minutes_ac != 0
-            || self.store.config.hibernate_after_sleep_minutes_dc != 0;
+        let thresholds = crate::sleepguardian::GuardianThresholds {
+            ac_minutes: self.store.config.hibernate_after_sleep_minutes_ac,
+            dc_minutes: self.store.config.hibernate_after_sleep_minutes_dc,
+        };
+        let guardian_on = thresholds.ac_minutes != 0 || thresholds.dc_minutes != 0;
+        let guardian_blocked = guardian_on
+            && !snapshot
+                .capabilities
+                .operational_auto_hibernate_blockers(thresholds)
+                .is_empty();
         let activations = snapshot.guardian.hibernate_requests + snapshot.guardian.rehibernate_requests;
         let savings = snapshot
             .guardian
@@ -770,10 +778,12 @@ impl PowerModeApp {
             &format!(
                 "{}: {} · ×{} · {}",
                 strings.panel_sleep_guardian_label,
-                if guardian_on {
-                    strings.panel_sleep_guardian_active
-                } else {
+                if !guardian_on {
                     strings.panel_sleep_guardian_off
+                } else if guardian_blocked {
+                    strings.panel_sleep_guardian_blocked
+                } else {
+                    strings.panel_sleep_guardian_active
                 },
                 activations,
                 savings

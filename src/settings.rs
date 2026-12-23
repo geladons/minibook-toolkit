@@ -691,7 +691,12 @@ impl PowerModeApp {
         }
         caption(ui, strings.settings_sleep_never_hint);
         if let Some(snapshot) = snapshot.as_ref() {
-            let blockers = snapshot.capabilities.auto_hibernate_blockers();
+            let blockers = snapshot
+                .capabilities
+                .operational_auto_hibernate_blockers(crate::sleepguardian::GuardianThresholds {
+                    ac_minutes: self.store.config.hibernate_after_sleep_minutes_ac,
+                    dc_minutes: self.store.config.hibernate_after_sleep_minutes_dc,
+                });
             if !blockers.is_empty() {
                 ui.add_space(4.0);
                 ui.label(
@@ -1337,6 +1342,10 @@ fn blocker_text(
         AutoHibernateBlocker::HibernateUnknown => strings.sleep_blocker_hibernate_unknown,
         AutoHibernateBlocker::NoBattery => strings.sleep_blocker_no_battery,
         AutoHibernateBlocker::BatteryUnknown => strings.sleep_blocker_battery_unknown,
+        AutoHibernateBlocker::WakeTimerAcBlocked => strings.sleep_blocker_rtcwake_ac_blocked,
+        AutoHibernateBlocker::WakeTimerDcBlocked => strings.sleep_blocker_rtcwake_dc_blocked,
+        AutoHibernateBlocker::WakeTimerAcUnknown => strings.sleep_blocker_rtcwake_ac_unknown,
+        AutoHibernateBlocker::WakeTimerDcUnknown => strings.sleep_blocker_rtcwake_dc_unknown,
     }
 }
 
