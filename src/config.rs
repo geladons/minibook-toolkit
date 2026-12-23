@@ -177,6 +177,15 @@ pub struct DisplayItems {
     pub cpu_load: bool,
     /// CPU frequency readback.
     pub cpu_freq: bool,
+    /// Detailed battery capacity/wear/cycle facts when the firmware exposes
+    /// them. This is read-only WMI/kernel telemetry, not charge control.
+    pub battery_details: bool,
+    /// GPU engine utilization and shared-memory usage through documented PDH
+    /// counters. GPU frequency is not shown because Windows exposes no
+    /// supported generic instantaneous clock counter on this machine class.
+    pub gpu: bool,
+    /// Physical memory usage.
+    pub memory: bool,
     /// Effective-state summary in the panel header (effective overlay plus
     /// energy-saver engagement).
     pub effective_state: bool,
@@ -190,14 +199,18 @@ impl Default for DisplayItems {
             time_remaining: true,
             cpu_load: true,
             cpu_freq: true,
+            battery_details: true,
+            gpu: true,
+            memory: true,
             effective_state: true,
         }
     }
 }
 
 impl DisplayItems {
-    /// True when at least one battery-line data item is enabled. The line
-    /// itself additionally requires a present battery at render time.
+    /// True when at least one battery-summary data item is enabled. Detailed
+    /// health/cycle facts are panel-only and deliberately do not force the
+    /// compact widget's battery segment to appear by themselves.
     pub fn any_battery_item(&self) -> bool {
         self.battery_percent || self.watts || self.time_remaining
     }
@@ -885,6 +898,9 @@ mod tests {
         assert!(cfg.display.time_remaining);
         assert!(cfg.display.cpu_load);
         assert!(cfg.display.cpu_freq);
+        assert!(cfg.display.battery_details);
+        assert!(cfg.display.gpu);
+        assert!(cfg.display.memory);
         assert!(cfg.display.effective_state);
         assert!(cfg.display.any_battery_item());
         assert!(cfg.display.any_cpu_item());

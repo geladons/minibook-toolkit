@@ -1188,7 +1188,7 @@ impl PowerModeApp {
                 .color(theme::text_primary()),
         );
         ui.add_space(4.0);
-        let rows: [(bool, &'static str); 6] = [
+        let rows: [(bool, &'static str); 9] = [
             (
                 self.store.config.display.battery_percent,
                 strings.settings_display_battery_percent,
@@ -1210,6 +1210,18 @@ impl PowerModeApp {
                 strings.settings_display_cpu_freq,
             ),
             (
+                self.store.config.display.battery_details,
+                strings.settings_display_battery_details,
+            ),
+            (
+                self.store.config.display.gpu,
+                strings.settings_display_gpu,
+            ),
+            (
+                self.store.config.display.memory,
+                strings.settings_display_memory,
+            ),
+            (
                 self.store.config.display.effective_state,
                 strings.settings_display_effective_state,
             ),
@@ -1226,6 +1238,9 @@ impl PowerModeApp {
                     2 => display.time_remaining = v,
                     3 => display.cpu_load = v,
                     4 => display.cpu_freq = v,
+                    5 => display.battery_details = v,
+                    6 => display.gpu = v,
+                    7 => display.memory = v,
                     _ => display.effective_state = v,
                 }
                 changed = true;

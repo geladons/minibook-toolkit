@@ -632,7 +632,7 @@ impl Default for GpuSampler {
 /// Compact GPU snapshot. `shared_memory_bytes` is a sum across adapters; it
 /// is explicitly usage, not total VRAM. Integrated GPUs often report zero
 /// dedicated usage and use shared system memory instead.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GpuStatus {
     pub utilization_percent: Option<f32>,
     pub shared_memory_bytes: Option<u64>,

@@ -900,3 +900,26 @@ All commands in this opening pass were read-only WMI/registry/service/file inspe
 ### Round-9 invariant reaffirmed
 
 The implementation boundary remains: unprivileged UI → ACL'd named pipe/versioned whitelist IPC → privileged service → signed PawnIO modules. No arbitrary EC/MSR/I2EC/SMBus operation will be exposed through IPC. Fan writes remain forbidden until ownership, heartbeat, recovery, power-event handling and fail-closed validation exist and the live baseline checks pass.
+
+## Round 9 — rich local telemetry integration and first read-only probe (2026-12-23)
+
+### Implementation facts
+
+- The panel now owns a per-open telemetry worker instead of sampling in the render pass. The worker is created only with `PanelState`, is stopped when that state drops, and uses a bounded four-slot channel; hidden/closed panels therefore retain the zero-idle invariant and a stalled UI cannot grow an unbounded telemetry queue.
+- The telemetry card is dynamic row-by-row and can show battery summary, battery health facts, CPU load/frequency, GPU utilization/shared memory, and memory usage. Each new row has an independent settings toggle in both Russian and English. GPU frequency is deliberately absent: no supported generic instantaneous GPU-clock source was found through PDH/DXGI on this machine class, so the implementation does not invent one.
+- `GpuStatus::utilization_percent` is a 0–100 percent value, unlike the CPU sampler's 0–1 fraction; the panel converts explicitly at the mini-bar boundary. This distinction is now covered by formatting tests.
+- A read-only `examples/telemetry_probe.rs` diagnostic exists. It exercises exactly the same documented OS telemetry and performs no driver/EC/MSR/port access.
+
+### Live read-only sample from the development probe
+
+One sample on 2026-12-23, on battery, without launching or modifying the production tray instance:
+
+- CPU: 43.1% at the one-second probe delta, kernel frequency readback 766 MHz.
+- Memory: 16,931,667,968 bytes total, 8,568,442,880 bytes available.
+- Kernel battery status: 66%, discharging, rate -4772 mW, remaining 19060/28880 mWh, estimated 14378 seconds remaining.
+- WMI battery detail: power_online=false, discharging=true, discharge_rate=4772 mW, voltage=7742 mV, full_charge_capacity=28880 mWh, design_capacity=28880 mWh, cycle_count=0, estimated_charge_remaining=65, `failed_classes=0`.
+- GPU PDH aggregate: utilization 0.10882844%, shared memory usage 535,945,216 bytes; frequency None by design.
+
+Important firmware/WMI discrepancy: the opening PowerShell baseline recorded `BatteryStaticData` as a WMI generic failure, while this Rust raw query returned a row with `DesignedCapacity=28880` and therefore `failed_classes=0`. The implementation treats the new result as a sample-time fact, not proof that the earlier failure cannot recur; wear display remains conditional on design/full values being present and plausible. `cycle_count=0` is reported exactly as firmware data and is not reinterpreted.
+
+Validation at this point: Windows library tests **181/181 passed** and `cargo check --target x86_64-unknown-linux-gnu` completed with zero errors.

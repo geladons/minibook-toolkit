@@ -14,9 +14,13 @@
 
 use crate::app::PowerModeApp;
 use crate::mode::Mode;
-use crate::sysmon::{CpuSampler};
+use crate::sysmon::{
+    BatteryStatus, BatteryWmiDetails, CpuSampler, GpuSampler, GpuStatus, MemoryStatus,
+};
 use crate::theme;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Vec2};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// Logical panel width at 100% zoom. Fits three description lines of both
@@ -24,13 +28,11 @@ use std::time::{Duration, Instant};
 /// collapses line by line when the user disables display items in settings
 /// (feature: customizable panel/widget info), so the window never shows a
 /// dead empty card. `PANEL_MAX_HEIGHT` is the full-content height.
-// Height fits the content exactly (measured against the render layout:
-// 18 inner top + 24 header + 156 cards + 6 + 70 status + 60 toggles + 4 +
-// 28 action row + 10 bottom padding + 6 plate margin = 382, rounded up) —
-// the original 446 left ~80 px of dead plate at the bottom, visibly
-// disconnected from the content in round-6 screenshots.
+// Height is exact arithmetic from the fixed chrome plus the optional cards;
+// round 9 adds GPU/memory/battery-health rows to the telemetry card, so the
+// full-content maximum is intentionally taller than the round-8 surface.
 pub const PANEL_WIDTH: f32 = 348.0;
-pub const PANEL_MAX_HEIGHT: f32 = 502.0;
+pub const PANEL_MAX_HEIGHT: f32 = 554.0;
 /// Height of the fixed panel content with both optional cards completely
 /// removed. The round-8 sleep card is always present in practice (even its
 /// empty state is useful), but the arithmetic keeps absence representable.
@@ -40,17 +42,37 @@ pub const PANEL_MIN_HEIGHT: f32 = 314.0;
 /// height comes from `PowerModeApp::panel_size`.
 pub const PANEL_SIZE: [f32; 2] = [PANEL_WIDTH, PANEL_MAX_HEIGHT];
 
-/// Height of the live-data status card including its 12 px trailing gap,
-/// for the two possible content lines. Two lines reproduce the round-6
-/// geometry exactly (58 + 12); one line collapses to a single-row card;
-/// zero lines remove the card and its gap from the layout entirely.
-/// Pure layout arithmetic, separated for unit testing.
-pub fn status_card_height(battery_line: bool, cpu_line: bool) -> f32 {
-    let lines = battery_line as u32 + cpu_line as u32;
-    match lines {
-        0 => 0.0,
-        1 => 33.0 + 12.0,
-        _ => 58.0 + 12.0,
+/// Which independent telemetry lines are visible. The battery detail line is
+/// separate from the summary because firmware may expose only a subset of
+/// capacity/wear/cycle facts; hiding partial data would make degradation
+/// invisible and therefore dishonest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusLineVisibility {
+    pub battery: bool,
+    pub battery_details: bool,
+    pub cpu: bool,
+    pub gpu: bool,
+    pub memory: bool,
+}
+
+impl StatusLineVisibility {
+    pub fn rows(self) -> u32 {
+        self.battery as u32
+            + self.battery_details as u32
+            + self.cpu as u32
+            + self.gpu as u32
+            + self.memory as u32
+    }
+}
+
+/// Height of the live-data status card including its 12 px trailing gap.
+/// Rows use a compact 20 px pitch; zero rows remove the card and its gap
+/// from the layout entirely. Pure layout arithmetic, separated for tests.
+pub fn status_card_height(rows: u32) -> f32 {
+    if rows == 0 {
+        0.0
+    } else {
+        rows as f32 * 20.0 + 10.0 + 12.0
     }
 }
 
@@ -74,32 +96,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_content_reproduces_round8_height() {
-        assert_eq!(status_card_height(true, true), 70.0);
+    fn full_content_reproduces_round9_height() {
+        assert_eq!(status_card_height(5), 122.0);
         assert_eq!(sleep_card_height(2), 118.0);
         assert_eq!(
-            panel_height_for(status_card_height(true, true), sleep_card_height(2)),
+            panel_height_for(status_card_height(5), sleep_card_height(2)),
             PANEL_MAX_HEIGHT
         );
     }
 
     #[test]
     fn empty_status_removes_only_its_own_card() {
-        assert_eq!(status_card_height(false, false), 0.0);
+        assert_eq!(status_card_height(0), 0.0);
         assert_eq!(
-            panel_height_for(status_card_height(false, false), sleep_card_height(1)),
+            panel_height_for(status_card_height(0), sleep_card_height(1)),
             PANEL_MIN_HEIGHT + sleep_card_height(1)
         );
     }
 
     #[test]
     fn single_line_status_is_shorter_than_full() {
-        let height = panel_height_for(status_card_height(true, false), sleep_card_height(2));
+        let height = panel_height_for(status_card_height(1), sleep_card_height(2));
         assert!(height < PANEL_MAX_HEIGHT);
-        assert_eq!(
-            height,
-            panel_height_for(status_card_height(false, true), sleep_card_height(2))
-        );
+        assert!(status_card_height(4) < status_card_height(5));
+    }
+
+    #[test]
+    fn telemetry_texts_are_honest_when_sources_are_absent() {
+        let strings = crate::i18n::strings(crate::i18n::Lang::En);
+        assert!(gpu_text(GpuStatus::default(), strings).contains("unavailable"));
+        assert!(memory_text(None, strings).contains("unavailable"));
+        assert!(battery_details_text(None, strings).contains("unavailable"));
+    }
+
+    #[test]
+    fn telemetry_texts_render_real_units_without_fake_gpu_frequency() {
+        let strings = crate::i18n::strings(crate::i18n::Lang::En);
+        let gpu = GpuStatus {
+            utilization_percent: Some(42.0),
+            shared_memory_bytes: Some(2_u64 << 30),
+            frequency_mhz: None,
+        };
+        let gpu_line = gpu_text(gpu, strings);
+        assert!(gpu_line.contains("GPU: 42%"), "{gpu_line}");
+        assert!(gpu_line.contains("shared 2.0 GB"), "{gpu_line}");
+        assert!(!gpu_line.contains("GHz"), "{gpu_line}");
+
+        let memory = MemoryStatus {
+            total_bytes: 16_u64 << 30,
+            available_bytes: 8_u64 << 30,
+        };
+        let memory_line = memory_text(Some(memory), strings);
+        assert!(memory_line.contains("8.0/16.0 GB"), "{memory_line}");
+        assert!(memory_line.contains("50%"), "{memory_line}");
+
+        let details = BatteryWmiDetails {
+            full_charge_capacity_mwh: Some(27_500),
+            design_capacity_mwh: Some(28_880),
+            cycle_count: Some(87),
+            ..BatteryWmiDetails::default()
+        };
+        let battery_line = battery_details_text(Some(details), strings);
+        assert!(battery_line.contains("27.5 Wh"), "{battery_line}");
+        assert!(battery_line.contains("wear"), "{battery_line}");
+        assert!(battery_line.contains("cycles: 87"), "{battery_line}");
     }
 
     fn measured_session(entry_mwh: u32, exit_mwh: u32) -> crate::sleepjournal::SleepSession {
@@ -147,8 +207,93 @@ mod tests {
 
 pub const PANEL_VIEWPORT_ID: &str = "panel";
 
+/// One complete local telemetry sample produced by the panel-visible worker.
+/// Everything in it is read-only operating-system telemetry; no hardware
+/// driver, EC, MSR, SMBus or power-transition operation is involved.
+#[derive(Debug, Clone, Copy)]
+pub struct PanelTelemetry {
+    pub cpu_percent: Option<f32>,
+    pub cpu_mhz: Option<u32>,
+    pub battery: Option<BatteryStatus>,
+    pub battery_wmi: Option<BatteryWmiDetails>,
+    pub memory: Option<MemoryStatus>,
+    pub gpu: GpuStatus,
+}
+
+fn sleep_interruptible(stop: &AtomicBool, duration: Duration) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < duration {
+        if stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    stop.load(Ordering::Relaxed)
+}
+
+/// Start the per-open telemetry worker. The zero-idle invariant is preserved
+/// by ownership rather than by a merely documented policy: the worker exists
+/// only inside `PanelState`, receives a stop flag when that state drops, and
+/// no global background sampler exists. WMI details are refreshed at a lower
+/// cadence because wear/cycle data is quasi-static and COM queries are not
+/// microsecond-cost like the kernel power/memory reads.
+fn spawn_panel_telemetry() -> (mpsc::Receiver<PanelTelemetry>, Arc<AtomicBool>) {
+    // Four slots are enough for a one-Hz producer and a normally 60+ fps UI
+    // drain. A stalled UI drops intermediate telemetry instead of growing an
+    // unbounded queue behind the user's back.
+    let (tx, rx) = mpsc::sync_channel(4);
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let _ = std::thread::Builder::new()
+        .name("power-mode-panel-telemetry".to_owned())
+        .spawn(move || {
+            let mut cpu = CpuSampler::default();
+            let mut gpu = GpuSampler::default();
+            // Prime delta-based counters, then give them a short first interval
+            // so the opening frame gets a meaningful CPU/GPU value quickly.
+            let _ = cpu.sample();
+            let _ = gpu.sample();
+            if sleep_interruptible(&worker_stop, Duration::from_millis(250)) {
+                return;
+            }
+            let mut last_battery_wmi = None;
+            let mut iteration = 0_u32;
+            loop {
+                if worker_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let battery_wmi = if iteration % 10 == 0 {
+                    let fresh = crate::sysmon::read_battery_wmi_details();
+                    if fresh.is_some() {
+                        last_battery_wmi = fresh;
+                    }
+                    fresh.or(last_battery_wmi)
+                } else {
+                    last_battery_wmi
+                };
+                let sample = PanelTelemetry {
+                    cpu_percent: cpu.sample(),
+                    cpu_mhz: crate::sysmon::read_cpu_mhz(),
+                    battery: crate::sysmon::read_battery(),
+                    battery_wmi,
+                    memory: crate::sysmon::read_memory_status(),
+                    gpu: gpu.sample(),
+                };
+                match tx.try_send(sample) {
+                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
+                }
+                iteration = iteration.wrapping_add(1);
+                if sleep_interruptible(&worker_stop, Duration::from_millis(1000)) {
+                    return;
+                }
+            }
+        });
+    (rx, stop)
+}
+
 /// Per-open panel transient state, owned by the app. Re-created on every
-/// open so animation always restarts and the CPU sampler re-baselines.
+/// open so animation always restarts and telemetry re-baselines.
 pub struct PanelState {
     pub visible: bool,
     pub opened_at: Instant,
@@ -166,28 +311,45 @@ pub struct PanelState {
     /// unfocused pass was observed. Reset whenever focus returns. See the
     /// gesture-ordering note in `render_panel`.
     pub focus_lost_since: Option<Instant>,
-    pub cpu: CpuSampler,
-    pub last_sample: Instant,
+    telemetry_rx: mpsc::Receiver<PanelTelemetry>,
+    telemetry_stop: Arc<AtomicBool>,
     pub cpu_percent: Option<f32>,
     pub cpu_mhz: Option<u32>,
-    pub battery: Option<crate::sysmon::BatteryStatus>,
+    pub battery: Option<BatteryStatus>,
+    pub battery_wmi: Option<BatteryWmiDetails>,
+    pub memory: Option<MemoryStatus>,
+    pub gpu: GpuStatus,
 }
 
 impl PanelState {
     pub fn new_open() -> Self {
         let now = Instant::now();
+        let (telemetry_rx, telemetry_stop) = spawn_panel_telemetry();
         Self {
             visible: true,
             opened_at: now,
             focus_grace_until: now + Duration::from_millis(600),
             focus_once_gained: false,
             focus_lost_since: None,
-            cpu: CpuSampler::default(),
-            last_sample: now - Duration::from_secs(2),
+            telemetry_rx,
+            telemetry_stop,
             cpu_percent: None,
             cpu_mhz: None,
             battery: None,
+            battery_wmi: None,
+            memory: None,
+            gpu: GpuStatus {
+                utilization_percent: None,
+                shared_memory_bytes: None,
+                frequency_mhz: None,
+            },
         }
+    }
+}
+
+impl Drop for PanelState {
+    fn drop(&mut self) {
+        self.telemetry_stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -229,16 +391,20 @@ impl PowerModeApp {
     /// only when at least one battery data item is enabled AND the machine
     /// has a battery; the CPU line exists when at least one CPU item is
     /// enabled. Pure inputs, unit-testable through `status_card_layout`.
-    fn status_line_visibility(&self) -> (bool, bool) {
+    fn status_line_visibility(&self) -> StatusLineVisibility {
         let items = self.store.config.display;
         let battery_present = self
             .panel
             .as_ref()
             .and_then(|panel| panel.battery)
             .is_some_and(|battery| battery.present);
-        let battery_line = battery_present && items.any_battery_item();
-        let cpu_line = items.any_cpu_item();
-        (battery_line, cpu_line)
+        StatusLineVisibility {
+            battery: battery_present && items.any_battery_item(),
+            battery_details: battery_present && items.battery_details,
+            cpu: items.any_cpu_item(),
+            gpu: items.gpu,
+            memory: items.memory,
+        }
     }
 
     /// Number of session rows the sleep card will render. Zero real sessions
@@ -256,11 +422,11 @@ impl PowerModeApp {
     /// the sleep card collapses to its empty/loading row when no sessions are
     /// measured. Width is constant.
     pub fn panel_size(&self) -> [f32; 2] {
-        let (battery_line, cpu_line) = self.status_line_visibility();
+        let lines = self.status_line_visibility();
         [
             PANEL_WIDTH,
             panel_height_for(
-                status_card_height(battery_line, cpu_line),
+                status_card_height(lines.rows()),
                 sleep_card_height(self.sleep_panel_row_count()),
             ),
         ]
@@ -427,7 +593,7 @@ impl PowerModeApp {
             Pos2::new(outer.max.x - 6.0, outer.max.y - 6.0 + slide),
         );
 
-        // Sample live data at 1 Hz strictly inside the visible pass.
+        // Drain one-Hz telemetry produced strictly by the panel-visible worker.
         self.panel_live_sample();
 
         ui.painter().rect_filled(
@@ -522,8 +688,8 @@ impl PowerModeApp {
         // Dynamic since round 7: hidden display items collapse the card line
         // by line; disabling everything removes the card entirely (and the
         // window shrinks accordingly — see `panel_size`).
-        let (battery_line, cpu_line) = self.status_line_visibility();
-        let card_height = status_card_height(battery_line, cpu_line);
+        let status_lines = self.status_line_visibility();
+        let card_height = status_card_height(status_lines.rows());
         if card_height > 0.0 {
             let card_body = card_height - 12.0;
             let status_rect = egui::Rect::from_min_size(
@@ -531,7 +697,7 @@ impl PowerModeApp {
                 Vec2::new(full_w, card_body),
             );
             ui.painter().rect_filled(status_rect, 8.0, theme::card_fill());
-            self.render_panel_status(ui, status_rect, strings, battery_line, cpu_line);
+            self.render_panel_status(ui, status_rect, strings, status_lines);
             cursor_y += card_height;
         }
 
@@ -722,20 +888,25 @@ impl PowerModeApp {
         }
     }
 
-    /// One live sample tick, rate-limited to 1 Hz. Called from the panel pass
-    /// only, so a hidden panel samples nothing.
+    /// Drain telemetry samples generated by the worker owned by the currently
+    /// open panel. Multiple queued samples collapse to the newest one, so UI
+    /// stalls can never create unbounded channel growth.
     fn panel_live_sample(&mut self) {
-        let now = Instant::now();
         let Some(panel) = self.panel.as_mut() else {
             return;
         };
-        if now.duration_since(panel.last_sample) < Duration::from_millis(950) {
-            return;
+        let mut latest = None;
+        for sample in panel.telemetry_rx.try_iter() {
+            latest = Some(sample);
         }
-        panel.last_sample = now;
-        panel.cpu_percent = panel.cpu.sample();
-        panel.cpu_mhz = crate::sysmon::read_cpu_mhz();
-        panel.battery = crate::sysmon::read_battery();
+        if let Some(sample) = latest {
+            panel.cpu_percent = sample.cpu_percent;
+            panel.cpu_mhz = sample.cpu_mhz;
+            panel.battery = sample.battery;
+            panel.battery_wmi = sample.battery_wmi;
+            panel.memory = sample.memory;
+            panel.gpu = sample.gpu;
+        }
     }
 
     /// The honest effective-state summary for the panel header (D9): what the
@@ -868,35 +1039,35 @@ impl PowerModeApp {
         ui: &mut egui::Ui,
         rect: egui::Rect,
         strings: &crate::i18n::Strings,
-        battery_line: bool,
-        cpu_line: bool,
+        lines: StatusLineVisibility,
     ) {
         let items = self.store.config.display;
         let panel = self.panel.as_ref();
         let battery = panel.and_then(|panel| panel.battery);
+        let battery_wmi = panel.and_then(|panel| panel.battery_wmi);
         let cpu_percent = panel.and_then(|panel| panel.cpu_percent);
         let cpu_mhz = panel.and_then(|panel| panel.cpu_mhz);
+        let memory = panel.and_then(|panel| panel.memory);
+        let gpu = panel.map(|panel| panel.gpu).unwrap_or(GpuStatus {
+            utilization_percent: None,
+            shared_memory_bytes: None,
+            frequency_mhz: None,
+        });
 
-        // Line centers: first line at +15, each following 25 px lower —
-        // matches the round-6 geometry in the two-line case while letting
-        // either line exist alone.
+        // Compact round-9 grid: first baseline at +12, every further row 20 px
+        // lower. Rows are independently allocated before painting so hidden
+        // items collapse without leaving holes.
         let mut line_index = 0.0;
-        let mut next_y = |offset: f32| {
-            let y = rect.min.y + offset + line_index * 25.0;
+        let mut next_y = || {
+            let y = rect.min.y + 12.0 + line_index * 20.0;
             line_index += 1.0;
             y
         };
 
-        // Battery line: icon plus the user-enabled subset of percent, watts
-        // and remaining time. When watts are unavailable (firmware reports
-        // nothing truthful) the plain charging/on-battery word is the honest
-        // fallback; when watts ARE shown the direction arrow already carries
-        // that meaning and the separate word would be redundant.
-        let battery_y = if battery_line {
-            Some(next_y(15.0))
-        } else {
-            None
-        };
+        // Battery summary: icon plus the user-enabled subset of percent,
+        // watts and remaining time. The direction arrow carries the charging
+        // meaning when watts are truthful; textual state is the fallback.
+        let battery_y = if lines.battery { Some(next_y()) } else { None };
         if let (Some(battery_y), Some(battery)) = (battery_y, battery.filter(|b| b.present)) {
             let fill = battery.percent.unwrap_or(0) as f32 / 100.0;
             let color = if battery.on_ac {
@@ -953,22 +1124,34 @@ impl PowerModeApp {
                 Pos2::new(rect.min.x + 32.0, battery_y),
                 Align2::LEFT_CENTER,
                 parts.join(" · "),
-                FontId::proportional(11.5),
+                FontId::proportional(11.0),
                 theme::text_primary(),
             );
         }
 
+        // Firmware/WMI battery facts are intentionally a separate small row:
+        // they are quasi-static health data, not another live power number.
+        if lines.battery_details {
+            let details_y = next_y();
+            ui.painter().text(
+                Pos2::new(rect.min.x + 16.0, details_y),
+                Align2::LEFT_CENTER,
+                ellipsize(&battery_details_text(battery_wmi, strings), 62),
+                FontId::proportional(9.7),
+                theme::text_secondary(),
+            );
+        }
+
         // CPU line: usage percent plus frequency when the kernel reports it,
-        // each independently toggleable. The "CPU" prefix is a section label
-        // and stays whenever the line itself exists.
-        if cpu_line {
-            let cpu_y = next_y(15.0);
+        // each independently toggleable.
+        if lines.cpu {
+            let cpu_y = next_y();
             let mut cpu_text = format!("{} ", strings.panel_cpu);
             let mut parts: Vec<String> = Vec::new();
             if items.cpu_load {
                 match cpu_percent {
                     Some(fraction) => parts.push(format!("{:.0}%", fraction * 100.0)),
-                    None => parts.push("—".to_owned()),
+                    None => parts.push(strings.panel_unavailable.to_owned()),
                 }
             }
             if items.cpu_freq {
@@ -981,32 +1164,41 @@ impl PowerModeApp {
                 Pos2::new(rect.min.x + 16.0, cpu_y),
                 Align2::LEFT_CENTER,
                 cpu_text,
-                FontId::proportional(11.5),
+                FontId::proportional(11.0),
                 theme::text_primary(),
             );
-
-            // CPU mini-bar on the right side of the status card.
             if items.cpu_load {
-                if let Some(fraction) = cpu_percent {
-                    let bar_rect = egui::Rect::from_min_size(
-                        Pos2::new(rect.max.x - 76.0, cpu_y - 3.0),
-                        Vec2::new(60.0, 6.0),
-                    );
-                    ui.painter().rect_filled(
-                        bar_rect,
-                        3.0,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                    );
-                    let fill_w = bar_rect.width() * fraction.clamp(0.0, 1.0);
-                    if fill_w > 1.0 {
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 6.0)),
-                            3.0,
-                            Color32::from_rgb(112, 170, 220),
-                        );
-                    }
-                }
+                paint_load_bar(ui, rect, cpu_y, cpu_percent, Color32::from_rgb(112, 170, 220));
             }
+        }
+
+        if lines.gpu {
+            let gpu_y = next_y();
+            ui.painter().text(
+                Pos2::new(rect.min.x + 16.0, gpu_y),
+                Align2::LEFT_CENTER,
+                ellipsize(&gpu_text(gpu, strings), 54),
+                FontId::proportional(10.5),
+                theme::text_primary(),
+            );
+            paint_load_bar(
+                ui,
+                rect,
+                gpu_y,
+                gpu.utilization_percent.map(|percent| percent / 100.0),
+                Color32::from_rgb(178, 142, 220),
+            );
+        }
+
+        if lines.memory {
+            let memory_y = next_y();
+            ui.painter().text(
+                Pos2::new(rect.min.x + 16.0, memory_y),
+                Align2::LEFT_CENTER,
+                ellipsize(&memory_text(memory, strings), 54),
+                FontId::proportional(10.5),
+                theme::text_primary(),
+            );
         }
 
         // Energy-saver-forced-efficiency honesty note (D9): visible exactly
@@ -1023,6 +1215,111 @@ impl PowerModeApp {
             }
         }
     }
+
+}
+
+fn paint_load_bar(
+    ui: &mut egui::Ui,
+    card_rect: egui::Rect,
+    y: f32,
+    fraction: Option<f32>,
+    color: Color32,
+) {
+    let Some(fraction) = fraction else {
+        return;
+    };
+    let bar_rect = egui::Rect::from_min_size(
+        Pos2::new(card_rect.max.x - 76.0, y - 3.0),
+        Vec2::new(60.0, 6.0),
+    );
+    ui.painter().rect_filled(
+        bar_rect,
+        3.0,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+    );
+    let fill_w = bar_rect.width() * fraction.clamp(0.0, 1.0);
+    if fill_w > 1.0 {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 6.0)),
+            3.0,
+            color,
+        );
+    }
+}
+
+fn gib(bytes: u64) -> f32 {
+    bytes as f32 / 1024.0 / 1024.0 / 1024.0
+}
+
+fn battery_details_text(
+    details: Option<BatteryWmiDetails>,
+    strings: &crate::i18n::Strings,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(details) = details {
+        if let Some(full_mwh) = details.full_charge_capacity_mwh {
+            parts.push(format!("{:.1} Wh", full_mwh as f32 / 1000.0));
+        }
+        if let Some(wear) = details.wear_percent() {
+            parts.push(format!("{} {:.1}%", strings.panel_wear_label, wear));
+        }
+        if let Some(cycles) = details.cycle_count {
+            parts.push(format!("{}: {cycles}", strings.panel_cycles_label));
+        }
+    }
+    if parts.is_empty() {
+        format!(
+            "{}: {}",
+            strings.panel_battery_health, strings.panel_unavailable
+        )
+    } else {
+        format!("{}: {}", strings.panel_battery_health, parts.join(" · "))
+    }
+}
+
+fn gpu_text(gpu: GpuStatus, strings: &crate::i18n::Strings) -> String {
+    let mut parts = Vec::new();
+    if let Some(utilization) = gpu.utilization_percent {
+        parts.push(format!("{utilization:.0}%"));
+    }
+    if let Some(shared) = gpu.shared_memory_bytes {
+        parts.push(format!(
+            "{} {:.1} {}",
+            strings.panel_shared_memory_label,
+            gib(shared),
+            strings.unit_gb
+        ));
+    }
+    // Currently always None on the generic Windows source. The field is
+    // rendered only if a future supported clock source exists; we never use
+    // a driver-specific or guessed clock as if it were generic telemetry.
+    if let Some(mhz) = gpu.frequency_mhz {
+        parts.push(format!("{:.1} GHz", mhz as f32 / 1000.0));
+    }
+    if parts.is_empty() {
+        format!("{}: {}", strings.panel_gpu, strings.panel_unavailable)
+    } else {
+        format!("{}: {}", strings.panel_gpu, parts.join(" · "))
+    }
+}
+
+fn memory_text(memory: Option<MemoryStatus>, strings: &crate::i18n::Strings) -> String {
+    let Some(memory) = memory else {
+        return format!("{}: {}", strings.panel_memory, strings.panel_unavailable);
+    };
+    let used = memory.total_bytes.saturating_sub(memory.available_bytes);
+    let percent = memory
+        .used_percent()
+        .map(|value| format!(" · {value:.0}%"))
+        .unwrap_or_default();
+    format!(
+        "{}: {:.1}/{:.1} {}{}",
+        strings.panel_memory,
+        gib(used),
+        gib(memory.total_bytes),
+        strings.unit_gb,
+        percent
+    )
 }
 
 fn ellipsize(text: &str, max_chars: usize) -> String {
