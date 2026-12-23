@@ -94,6 +94,21 @@ pub enum SleepJournalRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wake_timer_context: Option<String>,
     },
+    /// Durable audit trail for one guardian escalation decision. Strings are
+    /// stable machine-readable reason/evidence keys rather than localized UI
+    /// text; the UI translates them at render time. These records are not
+    /// sleep endpoints and are deliberately ignored by session reconstruction.
+    GuardianDecision {
+        v: u32,
+        session_id: String,
+        observed_unix_ms: i64,
+        action: String,
+        reason: String,
+        sleep_duration_ms: i64,
+        threshold_minutes: Option<u32>,
+        wake_evidence: String,
+        previous_power_state: String,
+    },
 }
 
 impl SleepJournalRecord {
@@ -148,6 +163,30 @@ impl SleepJournalRecord {
             wake_source_text,
             wake_timer_owner,
             wake_timer_context,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn guardian_decision(
+        session_id: impl Into<String>,
+        observed_unix_ms: i64,
+        action: impl Into<String>,
+        reason: impl Into<String>,
+        sleep_duration_ms: i64,
+        threshold_minutes: Option<u32>,
+        wake_evidence: impl Into<String>,
+        previous_power_state: impl Into<String>,
+    ) -> Self {
+        Self::GuardianDecision {
+            v: JOURNAL_VERSION,
+            session_id: session_id.into(),
+            observed_unix_ms,
+            action: action.into(),
+            reason: reason.into(),
+            sleep_duration_ms,
+            threshold_minutes,
+            wake_evidence: wake_evidence.into(),
+            previous_power_state: previous_power_state.into(),
         }
     }
 
@@ -296,6 +335,10 @@ pub fn rebuild_sessions(records: &[SleepJournalRecord]) -> Vec<SleepSession> {
                         wake_timer_context: wake_timer_context.clone(),
                     });
                 }
+            }
+            SleepJournalRecord::GuardianDecision { .. } => {
+                // Audit metadata only. It must never influence endpoint pairing
+                // or drain mathematics.
             }
         }
     }
@@ -719,6 +762,31 @@ mod tests {
         let (records, malformed) = parse_journal_text(&text);
         assert_eq!(records.len(), 1);
         assert_eq!(malformed, 2);
+    }
+
+    #[test]
+    fn guardian_decision_roundtrips_and_never_becomes_a_sleep_session() {
+        let decision = SleepJournalRecord::guardian_decision(
+            "live-a",
+            70_200,
+            "hibernate",
+            "deadline_elapsed_unattended",
+            60_000,
+            Some(120),
+            "our_timer",
+            "sleep",
+        );
+        let line = serde_json::to_string(&decision).unwrap();
+        assert!(line.contains("\"kind\":\"guardian_decision\""));
+        let parsed: SleepJournalRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed, decision);
+
+        let mut records = live_pair("live-a", 10_000, 70_000);
+        records.push(parsed);
+        let sessions = rebuild_sessions(&records);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].sleep_unix_ms, 10_000);
+        assert_eq!(sessions[0].wake_unix_ms, 70_000);
     }
 
     #[test]
