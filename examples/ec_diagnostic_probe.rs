@@ -1,31 +1,48 @@
 //! Elevated EC transaction diagnostic probe (read-only qualification).
 //!
-//! This probe exists to explain, with raw port-level facts, why ACPI EC read
+//! This probe explains, with raw port-level facts, why ACPI EC read
 //! transactions time out or succeed on this machine. It performs no EC RAM
 //! writes and no MSR writes: the only port writes are the standard read
-//! transaction command/address bytes, which are the unavoidable and
-//! documented read path. The data port is never read unless the EC itself
-//! raises OBF for our own transaction.
+//! transaction command/address bytes, which are the unavoidable documented
+//! read path. The data port is never read unless the EC itself raises OBF
+//! for our own transaction.
 //!
-//! Evidence captured:
-//! 1. twenty raw status-port samples 5 ms apart (flat zero / flat 0xFF /
-//!    live varying bits are decisively different hardware facts);
-//! 2. per-microstep transaction traces: every status byte actually observed
-//!    between writing the read command and the outcome, including whether
-//!    IBF ever sets (proof the EC firmware is processing) and whether OBF
-//!    ever rises.
+//! Bisection matrix captured in one run, per whitelist register:
+//!   A — inline transaction logic, no mutex
+//!   B — inline transaction logic, Global\Access_EC held
+//!   C — the exact ecproto state machine used by the broker, no mutex
+//! Any disagreement between the rows localizes the broker failure precisely.
 
 #[cfg(windows)]
 mod imp {
+    use power_mode::ecproto::{self, EcPortIo};
     use power_mode::pawnio::{LPC_ACPI_EC_MODULE, PawnIoDevice, read_validated_module};
     use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        CreateMutexW, ReleaseMutex, WaitForSingleObject, MUTEX_MODIFY_STATE,
+        SYNCHRONIZATION_SYNCHRONIZE,
+    };
+    use windows::core::PCWSTR;
+
+    const REGISTERS: [(u8, &str); 9] = [
+        (0x4A, "pwm_period"),
+        (0x4B, "fan_duty"),
+        (0x4F, "fan_flags"),
+        (0x70, "cpu_temp"),
+        (0x76, "fan_speed_hi"),
+        (0x77, "fan_speed_lo"),
+        (0x93, "battery_pct"),
+        (0xC0, "version_1"),
+        (0xC1, "version_2"),
+    ];
 
     pub struct Device {
         dev: PawnIoDevice,
     }
 
     impl Device {
-        fn read_port(&self, port: u16) -> Result<u8, String> {
+        fn raw_read(&self, port: u16) -> Result<u8, String> {
             let out = self
                 .dev
                 .execute("ioctl_pio_read", &[u64::from(port)], 1)
@@ -36,11 +53,123 @@ mod imp {
             Ok(out[0] as u8)
         }
 
-        fn write_port(&self, port: u16, value: u8) -> Result<(), String> {
+        fn raw_write(&self, port: u16, value: u8) -> Result<(), String> {
             self.dev
                 .execute("ioctl_pio_write", &[u64::from(port), u64::from(value)], 0)
                 .map_err(|error| error.to_string())?;
             Ok(())
+        }
+    }
+
+    struct Ports<'a> {
+        device: &'a Device,
+    }
+
+    impl EcPortIo for Ports<'_> {
+        fn read_port(&mut self, port: u16) -> Result<u8, String> {
+            self.device.raw_read(port)
+        }
+        fn write_port(&mut self, port: u16, value: u8) -> Result<(), String> {
+            self.device.raw_write(port, value)
+        }
+    }
+
+    /// One inline ACPI EC read transaction with per-stage outcome detail.
+    /// This is the same protocol shape as the state machine, open-coded so
+    /// the trace shows exactly where the firmware stops cooperating.
+    fn inline_read(device: &Device, register: u8) -> String {
+        let start = Instant::now();
+        let deadline = Duration::from_millis(500);
+        // Quiescent wait.
+        loop {
+            if start.elapsed() >= deadline {
+                return "timeout:never-quiescent".to_owned();
+            }
+            match device.raw_read(0x66) {
+                Ok(status) => {
+                    if status & 0x02 == 0 && status & 0x01 == 0 && status & 0x20 == 0 {
+                        break;
+                    }
+                }
+                Err(error) => return format!("io-error:{error}"),
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+        if let Err(error) = device.raw_write(0x66, 0x80) {
+            return format!("command-write-error:{error}");
+        }
+        // Wait IBF clear, write address.
+        loop {
+            if start.elapsed() >= deadline {
+                return "timeout:ibf-after-command".to_owned();
+            }
+            match device.raw_read(0x66) {
+                Ok(status) => {
+                    if status & 0x02 == 0 {
+                        break;
+                    }
+                }
+                Err(error) => return format!("io-error:{error}"),
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+        if let Err(error) = device.raw_write(0x62, register) {
+            return format!("address-write-error:{error}");
+        }
+        // Wait OBF, read exactly our byte.
+        loop {
+            if start.elapsed() >= deadline {
+                return "timeout:obf".to_owned();
+            }
+            match device.raw_read(0x66) {
+                Ok(status) => {
+                    if status & 0x01 != 0 {
+                        return match device.raw_read(0x62) {
+                            Ok(value) => format!("ok:0x{value:02X}"),
+                            Err(error) => format!("data-read-error:{error}"),
+                        };
+                    }
+                }
+                Err(error) => return format!("io-error:{error}"),
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+    }
+
+    struct MutexGuard(HANDLE);
+
+    impl MutexGuard {
+        fn acquire_global_access_ec() -> Result<Option<Self>, String> {
+            let wide: Vec<u16> = r"Global\Access_EC"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let handle = unsafe {
+                CreateMutexW(
+                    None,
+                    false,
+                    PCWSTR::from_raw(wide.as_ptr()),
+                )
+                .map_err(|error| format!("CreateMutexW: {error}"))?
+            };
+            let wait = unsafe { WaitForSingleObject(handle, 500) };
+            if wait == WAIT_OBJECT_0 {
+                Ok(Some(Self(handle)))
+            } else {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                Err(format!("mutex wait result 0x{:X}", wait.0))
+            }
+        }
+    }
+
+    impl Drop for MutexGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = ReleaseMutex(self.0);
+                let _ = CloseHandle(self.0);
+            }
         }
     }
 
@@ -53,97 +182,59 @@ mod imp {
         let device = Device { dev };
         let mut out = Vec::new();
 
-        // Phase 1: passive status observation, no writes at all.
-        out.push("phase1_passive_status_samples:".to_owned());
+        // Passive status baseline.
         let mut samples = Vec::new();
         for _ in 0..20 {
-            let value = device.read_port(0x66).map_err(|e| format!("status read: {e}"))?;
+            let value = device.raw_read(0x66).map_err(|e| format!("status read: {e}"))?;
             samples.push(format!("{value:02X}"));
             std::thread::sleep(Duration::from_millis(5));
         }
-        out.push(format!("  status x20 = {}", samples.join(" ")));
+        out.push(format!("passive_status_x20={}", samples.join(" ")));
 
-        // Phase 2: traced read transaction for EC offset 0x70 (documented
-        // PECI CPU temperature mirror in the U300 firmware model).
-        for attempt in 1..=2 {
-            out.push(format!("phase2_transaction_attempt_{attempt}:"));
-            let start = Instant::now();
-            let deadline = Duration::from_millis(500);
-            let mut trace: Vec<String> = Vec::new();
-            let mut last_status: Option<u8> = None;
-            let note = |trace: &mut Vec<String>, last: &mut Option<u8>, status: u8, stage: &str| {
-                if *last != Some(status) {
-                    trace.push(format!(
-                        "    +{:>4.1?} status={status:02X} {stage}",
-                        start.elapsed()
-                    ));
-                    *last = Some(status);
-                }
-            };
-
-            let mut result = String::from("incomplete");
-            // Wait for quiescent state.
-            let mut quiescent = false;
-            while start.elapsed() < deadline {
-                let status = device.read_port(0x66).map_err(|e| format!("status: {e}"))?;
-                note(&mut trace, &mut last_status, status, "pre-command");
-                if status & 0x02 == 0 && status & 0x01 == 0 && status & 0x20 == 0 {
-                    quiescent = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_micros(250));
-            }
-            if !quiescent {
-                result = "never-quiescent".to_owned();
-            } else {
-                trace.push(format!("    writing command 0x80 at {:?}", start.elapsed()));
-                if let Err(error) = device.write_port(0x66, 0x80) {
-                    result = format!("command-write-error {error}");
-                } else {
-                    // Wait for IBF clear then write address.
-                    let mut wrote_addr = false;
-                    while start.elapsed() < deadline {
-                        let status = device.read_port(0x66).map_err(|e| format!("status: {e}"))?;
-                        note(&mut trace, &mut last_status, status, "post-command");
-                        if status & 0x02 == 0 {
-                            trace.push(format!("    writing address 0x70 at {:?}", start.elapsed()));
-                            if let Err(error) = device.write_port(0x62, 0x70) {
-                                result = format!("address-write-error {error}");
-                            }
-                            wrote_addr = result.is_empty() || result == "incomplete";
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_micros(250));
-                    }
-                    if wrote_addr {
-                        // Wait for OBF and read exactly our byte.
-                        let mut done = false;
-                        while start.elapsed() < deadline {
-                            let status = device.read_port(0x66).map_err(|e| format!("status: {e}"))?;
-                            note(&mut trace, &mut last_status, status, "awaiting-obf");
-                            if status & 0x01 != 0 {
-                                match device.read_port(0x62) {
-                                    Ok(value) => {
-                                        result = format!("SUCCESS value=0x{value:02X}");
-                                    }
-                                    Err(error) => result = format!("data-read-error {error}"),
-                                }
-                                done = true;
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_micros(250));
-                        }
-                        if !done && result == "incomplete" {
-                            result = format!("timeout awaiting OBF after {:?}", start.elapsed());
-                        }
-                    } else if result == "incomplete" {
-                        result = "timeout waiting IBF clear after command".to_owned();
-                    }
-                }
-            }
-            out.extend(trace);
-            out.push(format!("  outcome: {result}"));
+        // Matrix A: inline, no mutex, per register.
+        for (register, name) in REGISTERS {
+            let result = inline_read(&device, register);
+            out.push(format!("A_inline_nomutex reg=0x{register:02X} ({name}): {result}"));
         }
+
+        // Matrix B: inline, mutex held, per register.
+        match MutexGuard::acquire_global_access_ec() {
+            Ok(Some(_guard)) => {
+                for (register, name) in REGISTERS {
+                    let result = inline_read(&device, register);
+                    out.push(format!("B_inline_mutex reg=0x{register:02X} ({name}): {result}"));
+                }
+            }
+            Ok(None) => out.push("B_inline_mutex: mutex not acquired".to_owned()),
+            Err(error) => out.push(format!("B_inline_mutex: mutex error {error}")),
+        }
+
+        // Matrix C: exact broker state machine, no mutex.
+        for (register, name) in REGISTERS {
+            let mut ports = Ports { device: &device };
+            let result = match ecproto::ec_read_byte(&mut ports, register) {
+                Ok(value) => format!("ok:0x{value:02X}"),
+                Err(error) => format!("{error}"),
+            };
+            out.push(format!("C_ecproto_nomutex reg=0x{register:02X} ({name}): {result}"));
+        }
+
+        // Matrix D: exact broker state machine, mutex held.
+        match MutexGuard::acquire_global_access_ec() {
+            Ok(Some(_guard)) => {
+                for (register, name) in REGISTERS {
+                    let mut ports = Ports { device: &device };
+                    let result = match ecproto::ec_read_byte(&mut ports, register) {
+                        Ok(value) => format!("ok:0x{value:02X}"),
+                        Err(error) => format!("{error}"),
+                    };
+                    out.push(format!("D_ecproto_mutex reg=0x{register:02X} ({name}): {result}"));
+                }
+            }
+            Ok(None) => out.push("D_ecproto_mutex: mutex not acquired".to_owned()),
+            Err(error) => out.push(format!("D_ecproto_mutex: mutex error {error}")),
+        }
+
         Ok(out.join("\n"))
     }
 }

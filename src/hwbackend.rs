@@ -202,7 +202,8 @@ fn read_ec_whitelist(
         if !READ_ONLY_EC_WHITELIST.contains(&register) {
             return Err(format!("internal error: EC read outside whitelist 0x{register:02X}"));
         }
-        ec_read_byte(&mut ports, register).map_err(|error| error.to_string())
+        ec_read_byte(&mut ports, register)
+            .map_err(|error| format!("EC register 0x{register:02X}: {error}"))
     };
 
     let runtime = EcRuntimeReadings {

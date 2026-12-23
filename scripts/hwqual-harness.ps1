@@ -23,13 +23,15 @@ Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $out 'harness-done.t
     Out-File -Encoding utf8 (Join-Path $out 'harness-log.txt')
 
 # 1. Negative/positive signature-enforcement probe (no hardware access).
-& (Join-Path $root 'target\debug\examples\pawnio_negative_probe.exe') `
-    *> (Join-Path $out 'negative-probe.txt')
+$negOut = Join-Path $out 'negative-probe.txt'
+$negExe = Join-Path $root 'target\debug\examples\pawnio_negative_probe.exe'
+cmd /c "`"$negExe`" > `"$negOut`" 2>&1"
 "negative probe exit=$LASTEXITCODE" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
 
 # 1b. Raw EC transaction diagnostic (before any broker traffic).
-& (Join-Path $root 'target\debug\examples\ec_diagnostic_probe.exe') `
-    *> (Join-Path $out 'ec-diagnostic.txt')
+$diagOut = Join-Path $out 'ec-diagnostic.txt'
+$diagExe = Join-Path $root 'target\debug\examples\ec_diagnostic_probe.exe'
+cmd /c "`"$diagExe`" > `"$diagOut`" 2>&1"
 "ec diagnostic exit=$LASTEXITCODE" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
 
 # 2. Start the console broker in this elevated session.
@@ -65,8 +67,9 @@ Start-Sleep -Seconds 75
 foreach ($round in 1..3) {
     "--- round $round utc=$((Get-Date).ToUniversalTime().ToString('o'))" |
         Out-File -Append -Encoding utf8 (Join-Path $out 'elevated-probes.txt')
-    & (Join-Path $root 'target\debug\examples\hwclient_probe.exe') `
-        *>> (Join-Path $out 'elevated-probes.txt')
+    $probeOut = Join-Path $out 'elevated-probes.txt'
+    $probeExe = Join-Path $root 'target\debug\examples\hwclient_probe.exe'
+    cmd /c "`"$probeExe`" >> `"$probeOut`" 2>&1"
     Start-Sleep -Seconds 1
 }
 
