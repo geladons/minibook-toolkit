@@ -1119,6 +1119,7 @@ impl PowerModeApp {
                 elapsed,
             } => {
                 self.rtcwake_op_in_progress = false;
+                let backup_before_update = self.store.config.windows.rtcwake_backup.clone();
                 for scheme in &vanished {
                     crate::logging::log_line(&format!(
                         "rtcwake restore: scheme {scheme} no longer exists; dropping backup entry"
@@ -1143,7 +1144,16 @@ impl PowerModeApp {
                         ));
                     }
                 }
-                self.save_config();
+                if !self.save_config() {
+                    // Same memory/disk coherence rule as the elevated rollback
+                    // backups: a failed clearing update means the pre-update
+                    // backup is still the durable truth. Keeping it may cause a
+                    // conservative idempotent retry; dropping it would be a lie.
+                    self.store.config.windows.rtcwake_backup = backup_before_update;
+                    crate::logging::log_line(
+                        "rtcwake backup update was not durable; pre-update backup retained in memory",
+                    );
+                }
                 self.continue_rtcwake_ops_if_needed(
                     crate::sleepguardian::GuardianThresholds {
                         ac_minutes: 0,
@@ -1357,8 +1367,22 @@ impl PowerModeApp {
                                 // Helper verification is the boundary for clearing:
                                 // a failed rollback leaves the original backup in
                                 // the config so the next start can retry honestly.
+                                // Keep memory coherent with the durable file: if
+                                // the clearing save itself fails, the old backup is
+                                // still on disk and must not disappear from the
+                                // running process merely because the helper write
+                                // succeeded.
+                                let backup_before_clear = self.remediation_backup_original(area);
                                 self.clear_remediation_backup(area);
-                                self.save_config();
+                                if !self.save_config() {
+                                    if let Some(original) = backup_before_clear {
+                                        self.restore_remediation_backup_in_memory(area, original);
+                                    }
+                                    crate::logging::log_line(&format!(
+                                        "sleep remediation {} rollback succeeded but backup-clear save failed; backup retained in memory",
+                                        area.stable_label()
+                                    ));
+                                }
                             }
                             let strings = crate::i18n::strings(self.lang);
                             self.status_message = Some(if rollback {
@@ -2095,6 +2119,31 @@ impl PowerModeApp {
                 self.store.config.windows.remediation_fast_startup_original_enabled = None
             }
             RemediationArea::AoAcOverride => self.store.config.windows.clear_remediation_aoac_backup(),
+        }
+    }
+
+    fn restore_remediation_backup_in_memory(
+        &mut self,
+        area: crate::sleepremediate::RemediationArea,
+        original: crate::sleepremediate::RemediationOriginal,
+    ) {
+        use crate::sleepremediate::{RemediationArea, RemediationOriginal};
+        match (area, original) {
+            (RemediationArea::Hibernate, RemediationOriginal::Boolean(value)) => {
+                self.store.config.windows.remediation_hibernate_original_enabled = Some(value);
+            }
+            (RemediationArea::FastStartup, RemediationOriginal::Boolean(value)) => {
+                self.store.config.windows.remediation_fast_startup_original_enabled = Some(value);
+            }
+            (RemediationArea::AoAcOverride, RemediationOriginal::RegistryValue(value)) => {
+                self.store.config.windows.set_remediation_aoac_backup(value);
+            }
+            (area, original) => {
+                crate::logging::log_line(&format!(
+                    "sleep remediation backup restore type mismatch for {}: {original:?}",
+                    area.stable_label()
+                ));
+            }
         }
     }
 
