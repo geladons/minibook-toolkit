@@ -18,6 +18,10 @@ const SUB_VIDEO: &str = "7516b95f-f776-4464-8c53-06167f40cc99";
 const VIDEO_IDLE_TIMEOUT: &str = "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e";
 const SUB_SLEEP: &str = "238c9fa8-0aad-41ed-83f4-97be242c8f20";
 const STANDBY_IDLE_TIMEOUT: &str = "29f6c1db-86da-48c5-9fdb-f2b67b1f44da";
+/// Allow wake timers (`RTCWAKE`). Index 0 = Disable, 1 = Enable,
+/// 2 = Important Wake Timers Only. The guardian needs ordinary process-local
+/// waitable timers, so index 1 is the only sufficient managed value.
+const RTCWAKE: &str = "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d";
 const SUB_DISK: &str = "0012ee47-9041-4b5d-9b77-535fba8b1442";
 const DISK_IDLE_TIMEOUT: &str = "6738e2c4-e8a5-4a42-b16a-e040e769756e";
 
@@ -427,6 +431,24 @@ pub fn write_power_button_action_ac(scheme: &str, ac: u32) -> Result<()> {
 pub fn write_power_button_action_dc(scheme: &str, dc: u32) -> Result<()> {
     run_powercfg(&["/setdcvalueindex", scheme, SUB_BUTTONS_ALIAS, PBUTTONACTION_ALIAS, &dc.to_string()])?;
     Ok(())
+}
+
+/// Read RTCWAKE (allow wake timers) AC/DC indices for one scheme. `/qh` is
+/// required for the same reason as the other hidden power settings.
+pub fn read_wake_timer_setting(scheme: &str) -> Result<(u32, u32)> {
+    let output = run_powercfg(&["/qh", scheme, SUB_SLEEP, RTCWAKE])?;
+    parse_power_setting_indices(&output).ok_or_else(|| {
+        BackendError::from(format!(
+            "could not parse RTCWAKE indices for scheme {scheme} from powercfg /qh output: {output:?}"
+        ))
+    })
+}
+
+/// Write both RTCWAKE branches for one scheme. Callers write exactly the
+/// converged mixed state (managed branch = 1, unmanaged branch = original)
+/// so partial AC/DC guardian policies remain representable with one backup.
+pub fn write_wake_timer_setting(scheme: &str, ac: u32, dc: u32) -> Result<()> {
+    set_ac_dc(scheme, SUB_SLEEP, RTCWAKE, ac, dc)
 }
 
 /// True when the scheme GUID is still present in `powercfg /list`. Restore

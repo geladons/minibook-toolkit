@@ -15,6 +15,7 @@ pub mod mode;
 pub mod panel;
 pub mod power_button;
 pub(crate) mod process;
+pub mod rtcwake;
 pub mod settings;
 pub mod sleepcap;
 pub mod sleepcontrol;

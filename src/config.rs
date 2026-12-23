@@ -373,6 +373,14 @@ pub struct WindowsConfig {
     /// idle sleep timeouts still visible in the schemes.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub agent_sleep_backup: std::collections::BTreeMap<String, [u32; 2]>,
+    /// Original RTCWAKE (allow wake timers) AC/DC values captured per scheme
+    /// before the sleep guardian first managed the setting. Entries are merged
+    /// before any write, never overwritten, and cleared only after a complete
+    /// restore — the same crash/interruption invariant as the other power
+    /// backups. A non-empty map with both guardian thresholds at zero means an
+    /// interrupted restore that startup convergence completes.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub rtcwake_backup: std::collections::BTreeMap<String, [u32; 2]>,
     /// Version marker of the power-scheme template content written by backend
     /// initialization. When the product improves the Eco/Max templates (for
     /// example the round-6 PCIe ASPM correction in Max), this version is
