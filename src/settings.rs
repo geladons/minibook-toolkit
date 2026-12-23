@@ -757,6 +757,24 @@ impl PowerModeApp {
             return;
         };
         let caps = &snapshot.capabilities;
+        if !caps.probe_errors.is_empty() {
+            ui.label(
+                egui::RichText::new(strings.settings_sleep_probe_errors)
+                    .size(10.5)
+                    .color(Color32::from_rgb(235, 170, 90)),
+            );
+            for error in caps.probe_errors.iter().take(4) {
+                ui.label(
+                    egui::RichText::new(error)
+                        .size(9.5)
+                        .color(theme::text_faint()),
+                );
+            }
+            if caps.probe_errors.len() > 4 {
+                caption(ui, "…");
+            }
+            ui.add_space(6.0);
+        }
 
         // Hibernation: one-click enable when disabled, exact rollback when a
         // power-mode backup exists. Disabling hibernation is never offered as
