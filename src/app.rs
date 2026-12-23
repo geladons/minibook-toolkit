@@ -13,6 +13,31 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+
+/// Apply the configured per-mode RAPL profile through the hardware service.
+/// Blocking IPC — must only run on background workers. Returns None when the
+/// feature is disabled; otherwise the service's verified detail or an honest
+/// error. Validation failures are local: nothing is sent to the service for
+/// a profile the IPC layer would reject anyway.
+fn rapl_apply_task(mode: Mode, hardware: &crate::config::HardwareConfig) -> Option<Result<String, String>> {
+    if !hardware.rapl_control_enabled {
+        return None;
+    }
+    let profile = hardware.profile_for(mode);
+    if let Err(error) = profile.validate() {
+        return Some(Err(format!(
+            "RAPL profile for {mode} is invalid in config ({error}); not applied — fix the wattage in settings"
+        )));
+    }
+    Some(
+        crate::hwclient::apply_rapl_profile(
+            crate::hwproto::HwMode::from_mode(mode),
+            profile.to_wire(),
+        )
+        .map_err(|error| error.to_string()),
+    )
+}
+
 enum BackendEvent {
     SwitchFinished {
         mode: Mode,
@@ -24,6 +49,19 @@ enum BackendEvent {
         /// power-service round trips instead of trailing them (validation
         /// defect D10 — measured desync was up to ~350 ms after the scheme).
         energy_saver: Option<crate::energysaver::ApplyReport>,
+        /// Round-9 RAPL per-mode apply, performed in the same worker right
+        /// after the scheme/overlay writes engaged. `None` means the feature
+        /// is disabled in config; `Some` carries the service's verified
+        /// detail or the honest failure. A RAPL failure never fails the mode
+        /// switch itself — the power scheme is the primary product behavior.
+        rapl: Option<Result<String, String>>,
+    },
+    /// Standalone RAPL apply outside a mode switch: the startup enforcement
+    /// that re-asserts the configured per-mode profile after a reboot or
+    /// service restart, plus future manual re-apply actions.
+    RaplApplyFinished {
+        mode: Mode,
+        result: Result<String, String>,
     },
     RefreshFinished {
         mode: Option<Mode>,
@@ -189,6 +227,13 @@ pub struct PowerModeApp {
     pub(crate) effective_overlay: Option<String>,
     /// Last active-scheme GUID seen, for exact-match derivation.
     active_scheme_guid: Option<String>,
+    /// Round-9: the startup RAPL enforcement has not run yet in this session.
+    /// It fires once, when the first refresh establishes the honest effective
+    /// mode and no user switch is in flight. After a reboot the firmware
+    /// limits are stock while the user's mode is unchanged; without this the
+    /// configured per-mode profile would not exist in hardware until the next
+    /// manual switch.
+    rapl_startup_pending: bool,
 
     // -- worker concurrency guards ---------------------------------------------
     lid_op_in_progress: bool,
@@ -362,6 +407,7 @@ impl PowerModeApp {
         }
 
         let config_file_stamp = config_stamp(store.path());
+        let rapl_startup_pending = store.config.hardware.rapl_control_enabled;
 
         let mut app = Self {
             widget: WidgetState::new(store.config.show_widget),
@@ -385,6 +431,7 @@ impl PowerModeApp {
             es_effective: None,
             effective_overlay: None,
             active_scheme_guid: None,
+            rapl_startup_pending,
             lid_op_in_progress: false,
             lid_resolver_op_in_progress: false,
             power_button_op_in_progress: false,
@@ -533,6 +580,9 @@ impl PowerModeApp {
         // receives the immutable decision. Applying the preference is part of
         // this one switch — never a continuous enforcement.
         let es_preference = self.store.config.modes.preference_for(mode);
+        // Captured now on the UI thread with the rest of the immutable switch
+        // decision: the worker never reads live config.
+        let hardware = self.store.config.hardware;
         let thread_name = format!("power-mode-switch-{mode}");
         let spawn_result = thread::Builder::new().name(thread_name).spawn(move || {
             let started = Instant::now();
@@ -551,6 +601,15 @@ impl PowerModeApp {
                 pref => Some(crate::energysaver::apply_preference(pref)),
             };
             let result = backend.set_mode(mode).map_err(|err| err.to_string());
+            // RAPL ownership rides the mode switch atomically from the user's
+            // perspective: one click, one worker, one completion report. It
+            // only runs when the scheme switch actually engaged — a failed
+            // switch must leave no hardware side effects behind anywhere.
+            let rapl = if result.is_ok() {
+                rapl_apply_task(mode, &hardware)
+            } else {
+                None
+            };
             let elapsed = started.elapsed();
             let energy_saver = match (result.is_ok(), early_report, es_preference) {
                 (true, report, _) => report,
@@ -571,6 +630,7 @@ impl PowerModeApp {
                 result,
                 elapsed,
                 energy_saver,
+                rapl,
             });
             egui_ctx.request_repaint();
         });
@@ -611,6 +671,37 @@ impl PowerModeApp {
         if let Err(err) = spawn_result {
             self.refresh_in_progress = false;
             crate::logging::log_line(&format!("refresh worker spawn failed: {err}"));
+        }
+    }
+
+    /// One-shot startup enforcement of the configured per-mode RAPL profile.
+    /// Runs exactly once per session, only when the refresh-established mode
+    /// is a real product mode (never for a foreign/custom scheme — guessing a
+    /// profile for a scheme the user manages elsewhere would be invention)
+    /// and only while no user switch is in flight. The apply itself is a
+    /// small blocking IPC, so it runs on a named worker like every other
+    /// backend operation.
+    fn maybe_spawn_startup_rapl(&mut self, refreshed_mode: Option<Mode>) {
+        if !self.rapl_startup_pending || self.switch_in_progress {
+            return;
+        }
+        let Some(mode) = refreshed_mode else {
+            return;
+        };
+        self.rapl_startup_pending = false;
+        let hardware = self.store.config.hardware;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-rapl-startup".to_owned())
+            .spawn(move || {
+                if let Some(result) = rapl_apply_task(mode, &hardware) {
+                    let _ = tx.send(BackendEvent::RaplApplyFinished { mode, result });
+                    egui_ctx.request_repaint();
+                }
+            });
+        if let Err(err) = spawn_result {
+            crate::logging::log_line(&format!("rapl startup worker spawn failed: {err}"));
         }
     }
 
@@ -677,6 +768,7 @@ impl PowerModeApp {
                 result,
                 elapsed,
                 energy_saver,
+                rapl,
             } => {
                 self.switch_in_progress = false;
                 if self.switching_to == Some(mode) && self.queued_mode.is_none() {
@@ -706,6 +798,21 @@ impl PowerModeApp {
                             message.push_str(&format!("; hook failed: {err}"));
                             crate::logging::log_line(&format!("hook failure: {err}"));
                         }
+                        if let Some(rapl_result) = rapl {
+                            match rapl_result {
+                                Ok(detail) => {
+                                    crate::logging::log_line(&format!(
+                                        "rapl per-mode apply for {mode}: {detail}"
+                                    ));
+                                }
+                                Err(error) => {
+                                    crate::logging::log_line(&format!(
+                                        "rapl per-mode apply for {mode} failed: {error}"
+                                    ));
+                                    message.push_str(&format!("; RAPL: {error}"));
+                                }
+                            }
+                        }
                         crate::logging::log_line(&format!(
                             "switched to {} mode; backend set_mode+es elapsed {:.1} ms",
                             mode,
@@ -726,6 +833,21 @@ impl PowerModeApp {
                     self.start_mode_switch(next);
                 }
             }
+            BackendEvent::RaplApplyFinished { mode, result } => {
+                match result {
+                    Ok(detail) => {
+                        crate::logging::log_line(&format!(
+                            "rapl startup enforcement for {mode}: {detail}"
+                        ));
+                    }
+                    Err(error) => {
+                        crate::logging::log_line(&format!(
+                            "rapl startup enforcement for {mode} failed: {error}"
+                        ));
+                        self.status_message = Some(format!("RAPL startup apply: {error}"));
+                    }
+                }
+            }
             BackendEvent::RefreshFinished {
                 mode,
                 scheme_guid,
@@ -741,6 +863,7 @@ impl PowerModeApp {
                 if let Some(guid) = scheme_guid {
                     self.active_scheme_guid = Some(guid);
                 }
+                self.maybe_spawn_startup_rapl(mode);
                 if mode != self.effective_mode {
                     self.effective_mode = mode;
                 }

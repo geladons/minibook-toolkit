@@ -124,6 +124,23 @@ pub fn fan_state() -> Result<crate::hwproto::FanState, HwClientError> {
     }
 }
 
+pub fn apply_rapl_profile(
+    mode: crate::hwproto::HwMode,
+    profile: crate::hwproto::RaplProfileWire,
+) -> Result<String, HwClientError> {
+    match request(HwRequest::ApplyRaplProfile { mode, profile })? {
+        HwResponse::OperationOk { detail } => Ok(detail),
+        _ => Err(HwClientError::UnexpectedResponse),
+    }
+}
+
+pub fn reset_rapl_to_stock() -> Result<String, HwClientError> {
+    match request(HwRequest::ResetRaplToStock)? {
+        HwResponse::OperationOk { detail } => Ok(detail),
+        _ => Err(HwClientError::UnexpectedResponse),
+    }
+}
+
 /// Cheap reachability probe. It still uses the strict versioned protocol;
 /// there is no unversioned side channel even for ping-like behavior.
 pub fn reachable() -> bool {

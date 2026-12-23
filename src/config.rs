@@ -157,6 +157,98 @@ impl ModePreferences {
     }
 }
 
+/// User-tunable RAPL power-limit profile for one mode, in plain integer
+/// units. Validation happens at the use site against the exact IPC bounds:
+/// a hand-edited out-of-range value must disable that mode's apply with a
+/// visible explanation rather than be silently clamped into a hardware write
+/// the user never asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RaplProfileConfig {
+    pub pl1_mw: u32,
+    pub pl2_mw: u32,
+    pub pl1_tau_ms: u32,
+    pub pl2_tau_ms: u32,
+}
+
+impl RaplProfileConfig {
+    pub fn to_wire(&self) -> crate::hwproto::RaplProfileWire {
+        crate::hwproto::RaplProfileWire {
+            pl1_mw: self.pl1_mw,
+            pl2_mw: self.pl2_mw,
+            pl1_tau_ms: self.pl1_tau_ms,
+            pl2_tau_ms: self.pl2_tau_ms,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.to_wire()
+            .validate()
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Hardware-control configuration. The master enable is deliberately
+/// default-off: the first write to machine silicon must be a deliberate
+/// user decision, and the controlled live validation on the MiniBook is
+/// performed with this flag flipped explicitly. Per-mode defaults derive
+/// from the phase-1 live measurement (PL1 20000 mW tau ~1750 ms, PL2
+/// 40000 mW — captured while ThrottleStop was running, so possibly
+/// ThrottleStop-applied rather than factory firmware; they are starting
+/// points, not truths).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HardwareConfig {
+    pub rapl_control_enabled: bool,
+    pub rapl_eco: RaplProfileConfig,
+    pub rapl_normal: RaplProfileConfig,
+    pub rapl_max: RaplProfileConfig,
+}
+
+impl Default for HardwareConfig {
+    fn default() -> Self {
+        Self {
+            rapl_control_enabled: false,
+            rapl_eco: RaplProfileConfig {
+                pl1_mw: 8_000,
+                pl2_mw: 15_000,
+                pl1_tau_ms: 28_000,
+                pl2_tau_ms: 10,
+            },
+            rapl_normal: RaplProfileConfig {
+                pl1_mw: 20_000,
+                pl2_mw: 40_000,
+                pl1_tau_ms: 1_750,
+                pl2_tau_ms: 10,
+            },
+            rapl_max: RaplProfileConfig {
+                pl1_mw: 25_000,
+                pl2_mw: 45_000,
+                pl1_tau_ms: 28_000,
+                pl2_tau_ms: 10,
+            },
+        }
+    }
+}
+
+impl HardwareConfig {
+    pub fn profile_for(&self, mode: Mode) -> RaplProfileConfig {
+        match mode {
+            Mode::Eco => self.rapl_eco,
+            Mode::Normal => self.rapl_normal,
+            Mode::Max => self.rapl_max,
+        }
+    }
+
+    pub fn profile_mut(&mut self, mode: Mode) -> &mut RaplProfileConfig {
+        match mode {
+            Mode::Eco => &mut self.rapl_eco,
+            Mode::Normal => &mut self.rapl_normal,
+            Mode::Max => &mut self.rapl_max,
+        }
+    }
+}
+
 /// Which live-data items the panel and widget render. Every item defaults
 /// to true (the round-6 behavior); users disable clutter, not features.
 /// Applied at render time on every frame, so settings changes are live
@@ -270,6 +362,10 @@ pub struct Config {
     /// the same console-less `cmd /C` path as mode hooks.
     pub lid_custom_command: String,
     pub modes: ModePreferences,
+    /// Hardware control (round-9): RAPL per-mode power limits with the
+    /// master enable default-off. Applied atomically with mode switches
+    /// through the privileged hardware service when enabled.
+    pub hardware: HardwareConfig,
     pub windows: WindowsConfig,
     pub hooks: Hooks,
     /// UI language: auto / ru / en. Auto resolves against the OS display
@@ -300,8 +396,11 @@ pub struct Config {
 /// with product defaults, no data migration beyond the version marker is
 /// required. Version 4 adds the sleep-remediation backup slots; they are
 /// additive optional values, so loading a round-8 schema-3 file needs no data
-/// migration beyond the marker.
-pub const SCHEMA_VERSION: u32 = 4;
+/// migration beyond the marker. Version 5 adds the round-9 hardware-control
+/// section; it is additive with product defaults (`rapl_control_enabled`
+/// defaults false), so loading a schema-4 file needs no data migration
+/// beyond the marker.
+pub const SCHEMA_VERSION: u32 = 5;
 
 impl Default for Config {
     fn default() -> Self {
@@ -323,6 +422,7 @@ impl Default for Config {
             lid_custom_mode: "normal".to_owned(),
             lid_custom_command: String::new(),
             modes: ModePreferences::default(),
+            hardware: HardwareConfig::default(),
             windows: WindowsConfig::default(),
             hooks: Hooks::default(),
             language: Language::Auto,
@@ -642,6 +742,69 @@ mod tests {
         assert!(cfg.autostart);
         assert!(!cfg.widget_always_on_top);
         assert!(cfg.windows.eco_scheme.is_none());
+    }
+
+    #[test]
+    fn hardware_control_is_default_off_with_measured_starting_points() {
+        let cfg = Config::default();
+        assert!(!cfg.hardware.rapl_control_enabled);
+        // Defaults derive from the phase-1 live measurement; provenance is
+        // documented on the struct, values here pin them against drift.
+        assert_eq!(cfg.hardware.rapl_normal.pl1_mw, 20_000);
+        assert_eq!(cfg.hardware.rapl_normal.pl2_mw, 40_000);
+        assert_eq!(cfg.hardware.rapl_eco.pl1_mw, 8_000);
+        assert_eq!(cfg.hardware.rapl_max.pl2_mw, 45_000);
+        for mode in [Mode::Eco, Mode::Normal, Mode::Max] {
+            assert!(cfg.hardware.profile_for(mode).validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn schema4_file_without_hardware_section_loads_with_feature_disabled() {
+        // The additive schema-5 section must not break existing installs and
+        // must never silently enable hardware writes on upgrade.
+        let cfg: Config = toml::from_str("schema_version = 4
+show_widget = true
+").unwrap();
+        assert!(!cfg.hardware.rapl_control_enabled);
+        assert_eq!(cfg.hardware.rapl_normal.pl1_mw, 20_000);
+    }
+
+    #[test]
+    fn partial_hardware_section_fills_missing_profiles_with_defaults() {
+        let text = "schema_version = 5
+[hardware]
+rapl_control_enabled = true
+[hardware.rapl_eco]
+pl1_mw = 6000
+pl2_mw = 12000
+pl1_tau_ms = 28000
+pl2_tau_ms = 10
+";
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert!(cfg.hardware.rapl_control_enabled);
+        assert_eq!(cfg.hardware.rapl_eco.pl1_mw, 6_000);
+        assert_eq!(cfg.hardware.rapl_normal.pl1_mw, 20_000);
+    }
+
+    #[test]
+    fn invalid_profile_values_are_validation_errors_not_silent_clamps() {
+        let mut cfg = Config::default();
+        let profile = cfg.hardware.profile_mut(Mode::Eco);
+        profile.pl1_mw = 500; // below the 1000 mW IPC floor
+        assert!(cfg.hardware.profile_for(Mode::Eco).validate().is_err());
+        let profile = cfg.hardware.profile_mut(Mode::Max);
+        profile.pl1_mw = 50_000;
+        profile.pl2_mw = 40_000; // inverted: PL1 must not exceed PL2
+        assert!(cfg.hardware.profile_for(Mode::Max).validate().is_err());
+    }
+
+    #[test]
+    fn hardware_config_roundtrips_exactly_through_toml() {
+        let cfg = Config::default();
+        let text = toml::to_string(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.hardware, cfg.hardware);
     }
 
     #[test]
