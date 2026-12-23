@@ -1,7 +1,8 @@
 # Releasing power-mode
 
-Checklist used for the 0.7.0 release preparation. Everything is user-level; no
-step requires administrator rights. Commands are PowerShell 5.1.
+Release-preparation checklist introduced during 0.7.0 and kept current for
+subsequent releases. Everything is user-level; no step requires administrator
+rights. Commands are PowerShell 5.1.
 
 ## 1. Prerequisites
 

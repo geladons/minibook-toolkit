@@ -8,7 +8,7 @@ A lightweight, user-level Windows and Linux tray utility for switching between t
 
 ## Status
 
-Clean-room implementation (`0.7.0`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
+Clean-room implementation (`0.8.0`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
 
 ## Screenshots
 
@@ -51,7 +51,7 @@ The settings window — power button and lid close actions with independent plug
 
 ## Download and install (Windows)
 
-Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `power-mode-0.7.0-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
+Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `power-mode-0.8.0-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
 
 - files into `%LOCALAPPDATA%\Programs\power-mode`,
 - a Start Menu shortcut in `Programs\power-mode`,
@@ -61,13 +61,13 @@ The installer intentionally does **not** create an autostart entry: power-mode m
 
 **SmartScreen notice.** The binaries are not code-signed (no certificate — this is a zero-budget clean-room project), so Windows SmartScreen and some browsers show a warning on first download/run ("Windows protected your PC" / "unknown publisher"). This is expected for unsigned software, not a sign of tampering: verify the SHA-256 published with the release if you want assurance, or build from source — the build needs only rustup and MinGW binutils, see below. Signing may be revisited if the project ever obtains a certificate.
 
-Silent automation is supported with the standard Inno Setup switches (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`). If power-mode is running when you install, update or uninstall, the installer force-terminates exactly the processes of its own installation first — a graceful close is impossible because the app redefines window close as back-to-tray, and termination is safe because every persistent write in power-mode is crash-atomic by design. A second copy of power-mode elsewhere on the machine is never touched. Uninstalling asks whether to remove the configuration too; the default (No) keeps `%APPDATA%\power-mode\config.toml` including the crash-recovery backups of your original power settings.
+Silent automation is supported with the standard Inno Setup switches (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`). If power-mode is running when you install, update or uninstall, the installer force-terminates exactly the processes of its own installation first — a graceful close is impossible because the app redefines window close as back-to-tray, and termination is safe because application file writes are atomic/flushed and interrupted power-setting sequences are recoverable through their persisted backups. A second copy of power-mode elsewhere on the machine is never touched. Uninstalling asks whether to remove the configuration too; the default (No) keeps `%APPDATA%\power-mode\config.toml` including the crash-recovery backups of your original power settings. For a fully restored system before uninstalling, turn the persistent features off inside power-mode first — in particular set both Sleep Guardian thresholds to zero so the RTCWAKE backup is restored; the uninstaller cannot perform those application-level convergence steps after removing the program.
 
 ## How the modes work
 
 ### Windows
 
-No driver, service, MSR access or administrator rights are used. On first startup the app idempotently duplicates the stock Balanced power scheme three times:
+Mode switching uses no driver, service, MSR access or administrator rights. (The separate, explicitly user-initiated sleep-remediation and diagnostic-retry paths can request one normal UAC consent; ordinary mode switching never does.) On first startup the app idempotently duplicates the stock Balanced power scheme three times:
 
 - `PowerMode Eco`
 - `PowerMode Normal`
@@ -139,11 +139,11 @@ Round 8 adds a detection-driven sleep-drain feature. It probes platform capabili
 
 **Escalation.** `hibernate_after_sleep_minutes_ac` and `hibernate_after_sleep_minutes_dc` are configurable independently; zero means never. Defaults are 0 on AC and 120 minutes on battery. When power-mode is running and observes `PBT_APMSUSPEND`, it synchronously arms a one-shot process-local wake timer for the configured deadline, then writes the durable journal entry. After resume it waits a short grace window, correlates the Power-Troubleshooter event, uses direct waiter-thread evidence when available, and hibernates only when the deadline has elapsed unattended. Any user-resume broadcast or keyboard/mouse input near/after resume cancels escalation. A wake from hibernate without user input is re-hibernated as `preserve_hibernate_intent` because user-mode cannot know whether S3 or S4 will be entered when the timer is armed; the guardian's own hibernation suppresses re-arming once, preventing the sleep→wake→hibernate→wake loop. Every decision is journaled with stable machine-readable action/reason keys.
 
-Windows only permits process wake timers according to the active scheme's `RTCWAKE` setting (`0` disabled, `1` enabled, `2` important timers only; ordinary application timers need `1`). When the guardian is enabled, power-mode captures the original per-scheme AC/DC values first, writes the needed values, and converges crashed/interrupted sequences at startup. When it is disabled, the backup is restored and cleared only after success; backups are never overwritten by newer power-mode-owned state.
+Windows only permits process wake timers according to the active scheme's `RTCWAKE` setting (`0` disabled, `1` enabled, `2` important timers only; ordinary application timers need `1`). When the guardian is enabled, power-mode captures the original per-scheme AC/DC values first, writes the needed values, and converges crashed/interrupted sequences at startup. When it is fully disabled (both thresholds zero), the backup is restored and cleared only after success; backups are never overwritten by newer power-mode-owned state.
 
 **Active-work boundary.** There is no documented unelevated Windows API that enumerates other applications' power availability requests. `powercfg /requests` required administrator privileges on the validation machine, and parsing its localized text would be brittle; the undocumented native alternatives are inappropriate for a safety-critical user-level decision. The guardian therefore deliberately uses user presence as its only automatic veto rather than pretending to know whether a download or background job is important. Hibernation preserves the application session, but network transfers and computations do not continue while the machine is hibernated; users who need unattended tasks should keep the corresponding threshold at zero. This tradeoff is explicit rather than hidden behind a fake activity detector.
 
-**Forensics and reports.** The flyout summarizes average drain, guardian state/activation count and explicitly counterfactual estimated savings; settings shows recent sessions plus raw `powercfg /lastwake`, `/waketimers` and `/devicequery wake_armed` diagnostic text labeled as Windows output. The detailed-report button first tries `powercfg /sleepstudy` (only when Modern Standby is advertised) and a five-second `powercfg /energy` trace without elevation. If report generation fails for lack of privilege, power-mode asks through a normal UAC prompt and retries through a closed helper operation in the same executable. Report output paths are fixed under the config `reports` directory rather than caller-controlled, successful HTML files are opened in the default browser, and unsupported Sleep Study is reported as unsupported rather than faked.
+**Forensics and reports.** The flyout summarizes average drain, guardian state/activation count and explicitly counterfactual estimated savings; settings shows recent sessions plus raw `powercfg /lastwake`, `/waketimers` and `/devicequery wake_armed` diagnostic text labeled as Windows output. The detailed-report button first tries `powercfg /sleepstudy` and a five-second `powercfg /energy` trace without elevation. Sleep Study is skipped only when capability probing positively proves that S0 Low Power Idle is unavailable; an unknown probe is not relabeled as unsupported, so the read-only report is still attempted. If report generation fails, power-mode asks through a normal UAC prompt and retries through a closed helper operation in the same executable. Report output paths are fixed under the config `reports` directory rather than caller-controlled, successful HTML files are opened in the default browser, and unsupported Sleep Study is reported as unsupported rather than faked.
 
 **One-click remediation.** Hibernation can be enabled if it is disabled; Fast Startup can be toggled in either direction; `PlatformAoAcOverride=0` is offered only on machines with S0 Low Power Idle and no classic S3. Every state-changing remediation reads the original state, persists it in the config, asks for one interactive UAC consent, performs a closed operation in a short-lived copy of the same executable, and reads the result back. Rollback restores the exact original — including original absence of the AoAc registry value — and never recaptures power-mode's own write as the user's original. Power-mode itself otherwise remains unelevated.
 
@@ -191,7 +191,7 @@ The runtime dependency is `power-profiles-daemon` / `powerprofilesctl`.
 - `tray-icon` / `muda` for the cross-platform tray
 - `eframe` / `egui` with the `glow` renderer for the floating widget
 - `dirs` and `toml` for platform configuration
-- `winreg` on Windows only for the per-user Run key
+- `winreg` on Windows only for the per-user Run key and read-only/remediation registry access
 - runtime-bound Win32 `powrprof` FFI on Windows for power-scheme and overlay activation; implemented with `std`/`core` FFI and no extra crate
 
 The release profile uses `opt-level = "z"`, thin LTO, one codegen unit, `panic = "abort"` and symbol stripping. Size is prioritized over peak UI rendering speed because the application is event-driven and computationally trivial.
