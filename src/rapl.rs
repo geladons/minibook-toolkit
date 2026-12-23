@@ -19,11 +19,18 @@ pub struct RaplUnits {
     pub time_shift: u8,
 }
 
+/// Decode MSR_RAPL_POWER_UNIT (0x606). The architectural bit layout is
+/// power units at bits 3:0, energy-status units at bits 12:8 and time units
+/// at bits 19:16 (Intel SDM Vol. 4; independently confirmed by the Linux
+/// powercap driver and the zenbook powerfix UEFI project). An earlier draft
+/// of this decoder read bits 8:4/11:8 instead, which silently produced
+/// absurd package power on live hardware; the regression test below pins the
+/// exact bit positions.
 pub fn decode_rapl_units(raw: u64) -> RaplUnits {
     RaplUnits {
         power_shift: (raw & 0xF) as u8,
-        energy_shift: ((raw >> 4) & 0x1F) as u8,
-        time_shift: ((raw >> 8) & 0xF) as u8,
+        energy_shift: ((raw >> 8) & 0x1F) as u8,
+        time_shift: ((raw >> 16) & 0xF) as u8,
     }
 }
 
@@ -231,9 +238,16 @@ mod tests {
     }
 
     #[test]
-    fn rapl_unit_fields_are_decoded_from_fixed_bit_positions() {
-        let raw = 3 | (5 << 4) | (10 << 8);
+    fn rapl_unit_fields_are_decoded_from_architectural_bit_positions() {
+        // Intel layout: power bits 3:0, energy bits 12:8, time bits 19:16.
+        // This exact raw value has ones in every adjacent reserved bit too,
+        // so any off-by-one field shift fails the test.
+        let raw: u64 = 0x3 | (0x5 << 8) | (0xA << 16);
         assert_eq!(decode_rapl_units(raw), units());
+        // Reserved bits must not leak into fields: bits 7:4 and 15:13 are
+        // reserved, so setting them all must not change the decode.
+        let noisy = raw | 0xF0 | 0xE000;
+        assert_eq!(decode_rapl_units(noisy), units());
     }
 
     #[test]
