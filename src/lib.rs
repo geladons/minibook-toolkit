@@ -17,6 +17,7 @@ pub mod power_button;
 pub(crate) mod process;
 pub mod settings;
 pub mod sleepcap;
+pub mod sleepjournal;
 pub mod sysmon;
 pub mod theme;
 pub mod throttlestop;
