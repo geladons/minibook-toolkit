@@ -1045,6 +1045,7 @@ impl PowerModeApp {
                 for err in &captured.errors {
                     crate::logging::log_line(&format!("rtcwake capture: {err}"));
                 }
+                let backup_before_merge = self.store.config.windows.rtcwake_backup.clone();
                 let inserted = crate::agent::merge_backup(
                     &mut self.store.config.windows.rtcwake_backup,
                     &captured.values,
@@ -1061,6 +1062,10 @@ impl PowerModeApp {
                 // crash afterwards would otherwise leave no truthful restore.
                 let backup_durable = self.save_config();
                 if !backup_durable {
+                    // Do not leave a phantom in-memory backup for a write that
+                    // was refused. Otherwise a later disable could "restore"
+                    // values power-mode never actually changed.
+                    self.store.config.windows.rtcwake_backup = backup_before_merge;
                     self.rtcwake_op_in_progress = false;
                     let strings = crate::i18n::strings(self.lang);
                     let message = strings
@@ -1203,6 +1208,7 @@ impl PowerModeApp {
                         self.refresh_sleep_snapshot();
                     }
                     Ok(crate::sleepremediate::PrepareOutcome::WriteNeeded(original)) => {
+                        let windows_before_backup = self.store.config.windows.clone();
                         if self.persist_remediation_backup(area, original) {
                             // Crash-safety boundary: the original is durable before
                             // the UAC prompt/helper can exist. Never overwrite an
@@ -1217,6 +1223,11 @@ impl PowerModeApp {
                                 ));
                                 self.spawn_sleep_remediation_execution(area, operation, false);
                             } else {
+                                // Roll back the in-memory backup as well as
+                                // refusing the write. A phantom backup would
+                                // otherwise expose a rollback button for a
+                                // change power-mode never made.
+                                self.store.config.windows = windows_before_backup;
                                 self.sleep_remediation_in_progress = None;
                                 let detail = crate::i18n::strings(self.lang)
                                     .status_sleep_remediation_backup_save_failed
