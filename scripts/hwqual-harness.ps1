@@ -27,6 +27,11 @@ Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $out 'harness-done.t
     *> (Join-Path $out 'negative-probe.txt')
 "negative probe exit=$LASTEXITCODE" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
 
+# 1b. Raw EC transaction diagnostic (before any broker traffic).
+& (Join-Path $root 'target\debug\examples\ec_diagnostic_probe.exe') `
+    *> (Join-Path $out 'ec-diagnostic.txt')
+"ec diagnostic exit=$LASTEXITCODE" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
+
 # 2. Start the console broker in this elevated session.
 $broker = Start-Process -PassThru -NoNewWindow `
     -FilePath (Join-Path $root 'target\debug\power-mode-hw.exe') `
