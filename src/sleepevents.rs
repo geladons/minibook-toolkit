@@ -366,6 +366,21 @@ fn run_wevtutil(count: u32) -> Result<String, String> {
     }
 }
 
+/// Read and parse the newest Power-Troubleshooter sleep events without
+/// writing anything to the journal. The guardian decision worker uses this
+/// read-only path after resume; malformed foreign fragments are ignored there
+/// because one bad event must not erase evidence from the valid newest event.
+#[cfg(windows)]
+pub fn read_recent_sessions(count: u32) -> Result<Vec<PowerSleepEvent>, String> {
+    let xml = run_wevtutil(count)?;
+    Ok(parse_power_troubleshooter_xml(&xml).events)
+}
+
+#[cfg(not(windows))]
+pub fn read_recent_sessions(_count: u32) -> Result<Vec<PowerSleepEvent>, String> {
+    Err("Power-Troubleshooter event reading is implemented only on Windows".to_owned())
+}
+
 /// Import the newest Power-Troubleshooter sessions into the append-only
 /// journal. Composite dedupe (record id + endpoints) makes repeated invocations
 /// idempotent without losing same-id events after a manual log clear.

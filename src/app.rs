@@ -212,6 +212,7 @@ impl PowerModeApp {
         let sleep_journal_path = store.path().with_file_name("sleep-journal.jsonl");
         crate::sleepmonitor::spawn(
             sleep_journal_path,
+            store.path().to_path_buf(),
             sleepmonitor_tx,
             cc.egui_ctx.clone(),
         );
