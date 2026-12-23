@@ -30,8 +30,10 @@ use std::time::{Duration, Instant};
 // the original 446 left ~80 px of dead plate at the bottom, visibly
 // disconnected from the content in round-6 screenshots.
 pub const PANEL_WIDTH: f32 = 348.0;
-pub const PANEL_MAX_HEIGHT: f32 = 384.0;
-/// Height of the panel with the live-data card completely removed.
+pub const PANEL_MAX_HEIGHT: f32 = 502.0;
+/// Height of the fixed panel content with both optional cards completely
+/// removed. The round-8 sleep card is always present in practice (even its
+/// empty state is useful), but the arithmetic keeps absence representable.
 pub const PANEL_MIN_HEIGHT: f32 = 314.0;
 
 /// Backwards-compatible constant for the anchoring fallback math; the live
@@ -52,11 +54,19 @@ pub fn status_card_height(battery_line: bool, cpu_line: bool) -> f32 {
     }
 }
 
-/// Total panel window height for a given status-card height. The fixed
+/// Sleep-card height including its trailing 12 px gap. `session_rows` is the
+/// number of rendered session/empty-state rows; the card itself contains a
+/// title, drain summary and guardian status even when no sessions exist.
+/// Pure layout arithmetic, separated for unit testing.
+pub fn sleep_card_height(session_rows: u32) -> f32 {
+    72.0 + session_rows as f32 * 17.0 + 12.0
+}
+
+/// Total panel window height for given optional-card heights. The fixed
 /// content (header, mode cards, toggles, action row, plate margins) is
-/// exactly `PANEL_MIN_HEIGHT` tall; the card adds its own height on top.
-pub fn panel_height_for(card_height_with_gap: f32) -> f32 {
-    PANEL_MIN_HEIGHT + card_height_with_gap
+/// exactly `PANEL_MIN_HEIGHT` tall; each card adds its own height on top.
+pub fn panel_height_for(status_height_with_gap: f32, sleep_height_with_gap: f32) -> f32 {
+    PANEL_MIN_HEIGHT + status_height_with_gap + sleep_height_with_gap
 }
 
 #[cfg(test)]
@@ -64,23 +74,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_content_reproduces_round6_height() {
+    fn full_content_reproduces_round8_height() {
         assert_eq!(status_card_height(true, true), 70.0);
-        assert_eq!(panel_height_for(status_card_height(true, true)), PANEL_MAX_HEIGHT);
+        assert_eq!(sleep_card_height(2), 118.0);
+        assert_eq!(
+            panel_height_for(status_card_height(true, true), sleep_card_height(2)),
+            PANEL_MAX_HEIGHT
+        );
     }
 
     #[test]
-    fn empty_status_removes_card_completely() {
+    fn empty_status_removes_only_its_own_card() {
         assert_eq!(status_card_height(false, false), 0.0);
-        assert_eq!(panel_height_for(status_card_height(false, false)), PANEL_MIN_HEIGHT);
+        assert_eq!(
+            panel_height_for(status_card_height(false, false), sleep_card_height(1)),
+            PANEL_MIN_HEIGHT + sleep_card_height(1)
+        );
     }
 
     #[test]
-    fn single_line_is_between_min_and_max() {
-        let height = panel_height_for(status_card_height(true, false));
-        assert!(height > PANEL_MIN_HEIGHT);
+    fn single_line_status_is_shorter_than_full() {
+        let height = panel_height_for(status_card_height(true, false), sleep_card_height(2));
         assert!(height < PANEL_MAX_HEIGHT);
-        assert_eq!(height, panel_height_for(status_card_height(false, true)));
+        assert_eq!(
+            height,
+            panel_height_for(status_card_height(false, true), sleep_card_height(2))
+        );
     }
 }
 
@@ -180,12 +199,29 @@ impl PowerModeApp {
         (battery_line, cpu_line)
     }
 
+    /// Number of session rows the sleep card will render. Zero real sessions
+    /// still needs one explanatory row; loading/error states do too.
+    fn sleep_panel_row_count(&self) -> u32 {
+        match self.sleep_snapshot.as_ref() {
+            Some(snapshot) if !snapshot.recent_sessions.is_empty() => {
+                snapshot.recent_sessions.len().min(2) as u32
+            }
+            _ => 1,
+        }
+    }
+
     /// Dynamic panel size: the live-data card collapses per hidden line and
-    /// disappears entirely when the user disabled every data item, so the
-    /// window never frames dead space. Width is constant.
+    /// the sleep card collapses to its empty/loading row when no sessions are
+    /// measured. Width is constant.
     pub fn panel_size(&self) -> [f32; 2] {
         let (battery_line, cpu_line) = self.status_line_visibility();
-        [PANEL_WIDTH, panel_height_for(status_card_height(battery_line, cpu_line))]
+        [
+            PANEL_WIDTH,
+            panel_height_for(
+                status_card_height(battery_line, cpu_line),
+                sleep_card_height(self.sleep_panel_row_count()),
+            ),
+        ]
     }
 
     /// Compute the anchored position and push it to the panel viewport.
@@ -457,6 +493,20 @@ impl PowerModeApp {
             cursor_y += card_height;
         }
 
+        // --- sleep/battery guardian -------------------------------------------
+        // Round 8 product surface: concise drain statistics, guardian status
+        // and the two newest sessions. The detailed diagnostics/remediation
+        // live in Settings; this card is the glanceable honest summary.
+        let sleep_rows = self.sleep_panel_row_count();
+        let sleep_height = sleep_card_height(sleep_rows);
+        let sleep_rect = egui::Rect::from_min_size(
+            Pos2::new(inner.min.x, cursor_y),
+            Vec2::new(full_w, sleep_height - 12.0),
+        );
+        ui.painter().rect_filled(sleep_rect, 8.0, theme::card_fill());
+        self.render_panel_sleep(ui, sleep_rect, strings);
+        cursor_y += sleep_height;
+
         // --- toggles ---------------------------------------------------------
         let toggle_rows = [
             (
@@ -665,6 +715,102 @@ impl PowerModeApp {
         parts.join(" · ")
     }
 
+    fn render_panel_sleep(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        strings: &crate::i18n::Strings,
+    ) {
+        ui.painter().text(
+            Pos2::new(rect.min.x + 12.0, rect.min.y + 13.0),
+            Align2::LEFT_CENTER,
+            strings.panel_sleep_title,
+            FontId::proportional(11.5),
+            theme::text_faint(),
+        );
+
+        let Some(snapshot) = self.sleep_snapshot.as_ref() else {
+            let text = if let Some(error) = self.sleep_snapshot_error.as_deref() {
+                ellipsize(error, 48)
+            } else {
+                strings.panel_sleep_loading.to_owned()
+            };
+            ui.painter().text(
+                Pos2::new(rect.min.x + 12.0, rect.min.y + 35.0),
+                Align2::LEFT_CENTER,
+                text,
+                FontId::proportional(10.0),
+                theme::text_secondary(),
+            );
+            return;
+        };
+
+        let average = snapshot
+            .stats
+            .weighted_percent_per_hour
+            .map(|value| format!("{value:.2}%/h"))
+            .unwrap_or_else(|| strings.panel_sleep_average_unknown.to_owned());
+        ui.painter().text(
+            Pos2::new(rect.min.x + 12.0, rect.min.y + 31.0),
+            Align2::LEFT_CENTER,
+            format!("{}: {average}", strings.panel_sleep_average_label),
+            FontId::proportional(10.0),
+            theme::text_primary(),
+        );
+
+        let guardian_on = self.store.config.hibernate_after_sleep_minutes_ac != 0
+            || self.store.config.hibernate_after_sleep_minutes_dc != 0;
+        let activations = snapshot.guardian.hibernate_requests + snapshot.guardian.rehibernate_requests;
+        let savings = snapshot
+            .guardian
+            .estimated_saved_percent_points
+            .map(|value| format!("{} ≈{value:.1}%", strings.panel_sleep_saved_estimate))
+            .unwrap_or_else(|| strings.panel_sleep_estimate_unknown.to_owned());
+        let guardian_text = ellipsize(
+            &format!(
+                "{}: {} · ×{} · {}",
+                strings.panel_sleep_guardian_label,
+                if guardian_on {
+                    strings.panel_sleep_guardian_active
+                } else {
+                    strings.panel_sleep_guardian_off
+                },
+                activations,
+                savings
+            ),
+            62,
+        );
+        ui.painter().text(
+            Pos2::new(rect.min.x + 12.0, rect.min.y + 48.0),
+            Align2::LEFT_CENTER,
+            guardian_text,
+            FontId::proportional(9.5),
+            theme::text_secondary(),
+        );
+
+        if snapshot.recent_sessions.is_empty() {
+            ui.painter().text(
+                Pos2::new(rect.min.x + 12.0, rect.min.y + 67.0),
+                Align2::LEFT_CENTER,
+                strings.panel_sleep_no_sessions,
+                FontId::proportional(9.5),
+                theme::text_faint(),
+            );
+            return;
+        }
+
+        for (index, session) in snapshot.recent_sessions.iter().take(2).enumerate() {
+            let y = rect.min.y + 67.0 + index as f32 * 17.0;
+            ui.painter().text(
+                Pos2::new(rect.min.x + 12.0, y),
+                Align2::LEFT_CENTER,
+                sleep_session_line(session, strings),
+                FontId::proportional(9.3),
+                theme::text_secondary(),
+            );
+        }
+    }
+
     fn render_panel_status(
         &mut self,
         ui: &mut egui::Ui,
@@ -825,4 +971,78 @@ impl PowerModeApp {
             }
         }
     }
+}
+
+fn ellipsize(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let mut truncated: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    truncated.push('…');
+    truncated
+}
+
+fn utc_clock(unix_ms: i64) -> String {
+    let minute_of_day = unix_ms.div_euclid(60_000).rem_euclid(1_440);
+    format!("{:02}:{:02}Z", minute_of_day / 60, minute_of_day % 60)
+}
+
+fn sleep_duration_text(duration_ms: i64, strings: &crate::i18n::Strings) -> String {
+    let (hours, minutes) = crate::sleepforensics::duration_hours_minutes(duration_ms);
+    if hours > 0 {
+        format!(
+            "{hours} {} {minutes} {}",
+            strings.time_h_short, strings.time_min_short
+        )
+    } else {
+        format!("{minutes} {}", strings.time_min_short)
+    }
+}
+
+fn wake_source_text(
+    session: &crate::sleepjournal::SleepSession,
+    strings: &crate::i18n::Strings,
+) -> String {
+    // The executable identity is power-mode itself, not a device-specific
+    // hardcoding. Owner/path evidence comes from the Power-Troubleshooter log.
+    let summary = crate::sleepforensics::summarize_wake_source(session, "power-mode.exe");
+    match summary.kind {
+        crate::sleepforensics::WakeSourceKind::OurTimer => {
+            strings.panel_sleep_wake_power_mode.to_owned()
+        }
+        crate::sleepforensics::WakeSourceKind::OtherTimerOrSource => summary
+            .object_name
+            .as_deref()
+            .map(|name| ellipsize(name, 18))
+            .unwrap_or_else(|| strings.panel_sleep_wake_unknown.to_owned()),
+        crate::sleepforensics::WakeSourceKind::Unknown => {
+            strings.panel_sleep_wake_unknown.to_owned()
+        }
+    }
+}
+
+fn sleep_session_line(
+    session: &crate::sleepjournal::SleepSession,
+    strings: &crate::i18n::Strings,
+) -> String {
+    let mut parts = vec![
+        utc_clock(session.sleep_unix_ms),
+        sleep_duration_text(session.duration_ms(), strings),
+    ];
+    if let Some(measurement) = crate::sleepjournal::assess_drain(session) {
+        // Signed percentage points: a negative loss is an honest measurement
+        // of charge gained during the session, not something to clamp away.
+        parts.push(format!(
+            "{} {:+.1}%",
+            strings.panel_sleep_lost, measurement.percent_points
+        ));
+    } else {
+        parts.push(format!("{} —", strings.panel_sleep_lost));
+    }
+    parts.push(wake_source_text(session, strings));
+    if crate::sleepforensics::is_hibernate_session(session) {
+        parts.push(strings.panel_sleep_hibernate.to_owned());
+    }
+    ellipsize(&parts.join(" · "), 66)
 }
