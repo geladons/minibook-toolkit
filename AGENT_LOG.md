@@ -723,3 +723,30 @@ Important parser trap: the event's `SleepDuration` field read `2271` for a 77 s 
 - Wake-source forensics are strong: the event log identifies both timer wake and the exact owning executable path without administrator rights.
 - Battery capacity quantization measured: remaining capacity moves in approximately 289 mWh steps on this 28,880 mWh battery (exactly 1%). The 77 s S3 session showed no capacity change (`22526/28880` before and after), while ordinary awake compile/load minutes later moved the register to `22237/28880`. Short-session drain must therefore be displayed as low-confidence/no measurable change rather than a fake precise number.
 - The scheduled-task rescue arm in the ad-hoc harness failed to register (harness diagnostic message itself was malformed, so there is no root-cause evidence). This is immaterial to the product verdict because the waitable-timer path succeeded and is architecturally preferable; no claim is made about Task Scheduler wake behavior.
+
+## Round 8 — detection layer `sleepcap` implemented and live-validated
+
+### Implementation facts
+
+- `src/sleepcap.rs` is now the single capability-detection foundation for the guardian. It probes capabilities, never product behavior by device name: hardware manufacturer/model are retained only as diagnostic telemetry. This is a hard architectural rule for the community-support direction.
+- Fixtures are tracked at `tests/fixtures/powercfg-a-s3-minibook.txt` (real output captured on this machine) and `tests/fixtures/powercfg-a-s0ix-synthetic.txt` (inverse Modern Standby landscape). Tests cover both landscapes plus malformed/missing RTCWAKE output, hibernate-disabled vs hibernate-unsupported reasoning, and exact wake-timer index semantics.
+- `powercfg /a` parser design: it does not rely on English section headers. It uses the stable two-section shape of the command output and four-column state-entry indentation; S1/S2/S3/S0 Low Power Idle are classified by technical tokens that survive localization. Human names for Hibernate/Fast Startup/Hybrid Sleep have limited multilingual recognition, but unknown localization degrades to Unknown rather than a guessed capability.
+- Real output indentation trap measured and fixed: `powercfg /a` state entries begin with exactly four spaces, while reason lines begin with a single tab. A naive "more than four whitespace characters" parser never captures reasons. Tests now assert that the real fixture's firmware reason is retained.
+- RTCWAKE probing queries the exact setting GUID `bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d` under SUB_SLEEP `238c9fa8-0aad-41ed-83f4-97be242c8f20`. Querying the whole subgroup with `/qh` produced output but exit code 1 on this machine; querying the exact setting exits 0. The probe therefore follows the existing backend's exact-setting pattern.
+
+### Live probe result on this machine (`cargo run --example sleepcap_probe`)
+
+- Hardware telemetry identity: manufacturer `CHUWI Innovation And Technology(ShenZhen)co.,Ltd`, model `MiniBook X`.
+- States parsed exactly as measured manually: S3/Hibernate/Fast Startup available; S1/S2/S0 Low Power Idle/Hybrid Sleep unavailable, with firmware/hypervisor reasons retained.
+- Hibernation status `Enabled`; `HiberbootEnabled` reads true; battery present; active scheme `05923c5a-bfc7-4f71-baf5-387e5a00c534` (PowerMode Eco).
+- Active actions read through existing crash-safe backend helpers: lid AC/DC `0/0`; power button AC/DC `4/1`.
+- RTCWAKE active values AC=1, DC=0. Ordinary process wake timers are therefore not currently permitted on battery; the future guardian must manage this explicitly with backup/restore when enabled.
+- `sleepstudy_expected=false` and `aoac_override_relevant=false`, correctly reflecting that this is an S3 machine. Auto-hibernate capability blockers are empty on the static capability check (hibernate + S3 + battery + Windows all present).
+- Probe error list is empty. Partial failures are designed to be recorded rather than collapsing the whole capability report.
+- During review, two correctness details were tightened before commit: Unicode state names now use Unicode lowercase conversion (ASCII-only lowercasing would miss Russian localized labels), and an unknown battery probe is a conservative auto-hibernate blocker distinct from a proven missing battery.
+
+### Validation and process notes
+
+- Focused sleepcap tests: **9/9 passed**. Full Windows suite after the addition: **89/89 passed**. Linux `cargo check --target x86_64-unknown-linux-gnu`: **clean** after gating a Windows-only GUID constant; this check was run immediately as required by the round-7 regression lesson.
+- `examples/sleepcap_probe.rs` is read-only and tracked intentionally as support tooling: it prints structured capabilities plus probe errors for diagnostics.
+- Process trap encountered: running repository-wide `cargo fmt` reformatted many inherited round-7 files because the installed rustfmt version formats them differently. The unrelated churn was fully reverted; round-8 formatting is applied only to newly touched files with direct `rustfmt` invocations. Do not commit repository-wide formatting noise in feature rounds.

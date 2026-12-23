@@ -1,0 +1,727 @@
+//! Sleep capability detection — the feature-detection foundation for the
+//! community-support direction.
+//!
+//! This module deliberately probes **capabilities**, never device names. The
+//! hardware identity is collected only as diagnostic telemetry for support
+//! reports; no behavior branches on "MiniBook" or any other model string.
+//! Every feature consumes the structured capability report and degrades
+//! honestly when a capability is absent or unknown.
+//!
+//! Empirical constraints baked into the design:
+//!
+//! * `powercfg /a` has no machine-readable mode. The parser therefore uses
+//!   the stable two-section shape of the output plus technical tokens (`S3`,
+//!   `S0 Low Power Idle`) rather than assuming English section headers.
+//!   Human-facing state names are recognized for several languages, but an
+//!   unrecognized localization is reported as Unknown instead of being
+//!   guessed.
+//! * Hibernate has three distinct meanings that must not be conflated:
+//!   firmware/platform support, Windows enablement, and current usability.
+//!   `powercfg /a` reports usability; the reason text distinguishes
+//!   "disabled" from "unsupported" on canonical English systems.
+//! * Fast Startup capability comes from `/a`, while its effective on/off
+//!   state is the HKLM `HiberbootEnabled` DWORD. That value is read-only
+//!   here; changing it belongs to the consented elevated remediation path.
+//! * RTCWAKE (Allow wake timers) is part of capabilities because an
+//!   auto-hibernate guardian is impossible when the active power scheme
+//!   forbids wake timers on the current supply branch.
+
+use std::collections::BTreeMap;
+
+/// GUIDs are language-independent and stable across Windows versions. They
+/// are therefore preferred over localized powercfg aliases in machine logic.
+#[cfg(windows)]
+const SUB_SLEEP_GUID: &str = "238c9fa8-0aad-41ed-83f4-97be242c8f20";
+const RTCWAKE_GUID: &str = "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d";
+
+/// Tri-state capability result. Unknown is deliberately distinct from
+/// unsupported: detection failure must never trigger risky remediation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CapabilityState {
+    Available,
+    Unavailable,
+    Unknown,
+}
+
+impl CapabilityState {
+    pub fn is_available(self) -> bool {
+        self == Self::Available
+    }
+}
+
+/// Sleep states whose availability matters to power-mode. S1/S2 are tracked
+/// for completeness because `powercfg /a` reports them, but product logic
+/// cares about S3 vs S0 Low Power Idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SleepStateKind {
+    S1,
+    S2,
+    S3,
+    S0LowPowerIdle,
+    Hibernate,
+    FastStartup,
+    HybridSleep,
+}
+
+/// Parsed `powercfg /a` report. Reasons are keyed by state and preserved in
+/// English/localized form for diagnostics only; logic never parses them
+/// except for the canonical hibernate-disabled phrase documented below.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SleepStates {
+    pub s1: CapabilityState,
+    pub s2: CapabilityState,
+    pub s3: CapabilityState,
+    pub s0_low_power_idle: CapabilityState,
+    pub hibernate: CapabilityState,
+    pub fast_startup: CapabilityState,
+    pub hybrid_sleep: CapabilityState,
+    pub unavailable_reasons: BTreeMap<SleepStateKind, String>,
+}
+
+impl Default for SleepStates {
+    fn default() -> Self {
+        Self {
+            s1: CapabilityState::Unknown,
+            s2: CapabilityState::Unknown,
+            s3: CapabilityState::Unknown,
+            s0_low_power_idle: CapabilityState::Unknown,
+            hibernate: CapabilityState::Unknown,
+            fast_startup: CapabilityState::Unknown,
+            hybrid_sleep: CapabilityState::Unknown,
+            unavailable_reasons: BTreeMap::new(),
+        }
+    }
+}
+
+impl SleepStates {
+    pub fn get(&self, kind: SleepStateKind) -> CapabilityState {
+        match kind {
+            SleepStateKind::S1 => self.s1,
+            SleepStateKind::S2 => self.s2,
+            SleepStateKind::S3 => self.s3,
+            SleepStateKind::S0LowPowerIdle => self.s0_low_power_idle,
+            SleepStateKind::Hibernate => self.hibernate,
+            SleepStateKind::FastStartup => self.fast_startup,
+            SleepStateKind::HybridSleep => self.hybrid_sleep,
+        }
+    }
+
+    fn set(&mut self, kind: SleepStateKind, state: CapabilityState) {
+        match kind {
+            SleepStateKind::S1 => self.s1 = state,
+            SleepStateKind::S2 => self.s2 = state,
+            SleepStateKind::S3 => self.s3 = state,
+            SleepStateKind::S0LowPowerIdle => self.s0_low_power_idle = state,
+            SleepStateKind::Hibernate => self.hibernate = state,
+            SleepStateKind::FastStartup => self.fast_startup = state,
+            SleepStateKind::HybridSleep => self.hybrid_sleep = state,
+        }
+    }
+
+    pub fn any_sleep_state(&self) -> bool {
+        self.s3.is_available() || self.s0_low_power_idle.is_available()
+    }
+}
+
+/// Windows hibernation usability. `Disabled` means the platform can usually
+/// hibernate but the OS feature is off; `Unsupported` means the platform or
+/// configuration reports it as unavailable for another reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HibernationStatus {
+    Enabled,
+    Disabled,
+    Unsupported,
+    Unknown,
+}
+
+/// Current power-action configuration of the active legacy scheme. These
+/// are raw Windows indices, not product enums, so detection remains truthful
+/// even when foreign values appear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ActivePowerActions {
+    pub lid_ac: Option<u32>,
+    pub lid_dc: Option<u32>,
+    pub power_button_ac: Option<u32>,
+    pub power_button_dc: Option<u32>,
+}
+
+/// RTCWAKE values of the active scheme: 0 disable, 1 enable, 2 important
+/// wake timers only. `None` means detection failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WakeTimerSettings {
+    pub ac: Option<u32>,
+    pub dc: Option<u32>,
+}
+
+impl WakeTimerSettings {
+    pub fn allows_ordinary_timers(&self, on_ac: bool) -> Option<bool> {
+        let value = if on_ac { self.ac } else { self.dc }?;
+        Some(value == 1)
+    }
+}
+
+/// Diagnostic hardware identity. This is telemetry, never a behavior key.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HardwareIdentity {
+    pub manufacturer: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Full sleep-related capability snapshot available to feature logic and UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SleepCapabilities {
+    pub states: SleepStates,
+    pub hibernation: HibernationStatus,
+    pub fast_startup_enabled: Option<bool>,
+    pub wake_timers: WakeTimerSettings,
+    pub active_scheme: Option<String>,
+    pub active_actions: ActivePowerActions,
+    pub battery_present: Option<bool>,
+    pub hardware: HardwareIdentity,
+    pub probe_errors: Vec<String>,
+    pub windows_platform: bool,
+}
+
+impl SleepCapabilities {
+    pub fn classic_s3(&self) -> bool {
+        self.states.s3.is_available()
+    }
+
+    pub fn modern_standby(&self) -> bool {
+        self.states.s0_low_power_idle.is_available()
+    }
+
+    pub fn hibernate_usable(&self) -> bool {
+        self.hibernation == HibernationStatus::Enabled
+    }
+
+    /// Requirements for automatic hibernation escalation. The UI builds its
+    /// enabled/disabled state from this list instead of hiding failure behind
+    /// a dead toggle. Wake timers are intentionally not part of this static
+    /// capability check: power-mode can manage RTCWAKE through its own
+    /// backup/restore path once the user enables the guardian.
+    pub fn auto_hibernate_blockers(&self) -> Vec<AutoHibernateBlocker> {
+        let mut blockers = Vec::new();
+        if !self.windows_platform {
+            blockers.push(AutoHibernateBlocker::WindowsOnly);
+        }
+        if !self.states.any_sleep_state() {
+            blockers.push(AutoHibernateBlocker::NoSleepState);
+        }
+        match self.hibernation {
+            HibernationStatus::Enabled => {}
+            HibernationStatus::Disabled => blockers.push(AutoHibernateBlocker::HibernateDisabled),
+            HibernationStatus::Unsupported => {
+                blockers.push(AutoHibernateBlocker::HibernateUnsupported)
+            }
+            HibernationStatus::Unknown => blockers.push(AutoHibernateBlocker::HibernateUnknown),
+        }
+        match self.battery_present {
+            Some(true) => {}
+            Some(false) => blockers.push(AutoHibernateBlocker::NoBattery),
+            None => blockers.push(AutoHibernateBlocker::BatteryUnknown),
+        }
+        blockers
+    }
+
+    /// `powercfg /sleepstudy` is a Modern Standby report. On classic S3-only
+    /// machines its absence is expected and must be explained, not treated as
+    /// a product failure.
+    pub fn sleepstudy_expected(&self) -> bool {
+        self.modern_standby()
+    }
+
+    /// The PlatformAoAcOverride remediation is relevant only on machines that
+    /// have S0 Low Power Idle but lack classic S3. On this round's S3 machine
+    /// the path exists in code but is correctly not offered.
+    pub fn aoac_override_relevant(&self) -> bool {
+        self.modern_standby() && !self.classic_s3()
+    }
+}
+
+/// Stable machine-facing blockers. UI strings translate these; tests assert
+/// exact combinations without depending on prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoHibernateBlocker {
+    WindowsOnly,
+    NoSleepState,
+    HibernateDisabled,
+    HibernateUnsupported,
+    HibernateUnknown,
+    NoBattery,
+    BatteryUnknown,
+}
+
+fn leading_whitespace_count(line: &str) -> usize {
+    line.chars()
+        .take_while(|ch| *ch == ' ' || *ch == '\t')
+        .count()
+}
+
+fn classify_sleep_line(line: &str) -> Option<SleepStateKind> {
+    let lower = line.trim().to_lowercase();
+    // Technical standby tokens are stable even in localized powercfg output.
+    // Order matters: S0/S3 must be checked before the generic word "standby".
+    if lower.contains("s0 low power idle") {
+        return Some(SleepStateKind::S0LowPowerIdle);
+    }
+    if lower.contains("(s1)") {
+        return Some(SleepStateKind::S1);
+    }
+    if lower.contains("(s2)") {
+        return Some(SleepStateKind::S2);
+    }
+    if lower.contains("(s3)") {
+        return Some(SleepStateKind::S3);
+    }
+
+    // Human-facing names are localized. Recognize the canonical English set
+    // and the most common community languages; unknown localizations remain
+    // Unknown rather than being guessed.
+    let hibernate_names = [
+        "hibernate",
+        "hibernation",
+        "гибернация",
+        "ruhezustand",
+        "veille prolongée",
+        "hibernación",
+    ];
+    if hibernate_names.iter().any(|name| lower.contains(name)) {
+        return Some(SleepStateKind::Hibernate);
+    }
+    let fast_startup_names = [
+        "fast startup",
+        "быстрый запуск",
+        "schnellstart",
+        "démarrage rapide",
+        "inicio rápido",
+    ];
+    if fast_startup_names.iter().any(|name| lower.contains(name)) {
+        return Some(SleepStateKind::FastStartup);
+    }
+    let hybrid_names = [
+        "hybrid sleep",
+        "гибридный сон",
+        "hybrider energiesparmodus",
+        "veille hybride",
+        "suspensión híbrida",
+    ];
+    if hybrid_names.iter().any(|name| lower.contains(name)) {
+        return Some(SleepStateKind::HybridSleep);
+    }
+    None
+}
+
+/// Parse `powercfg /a` without assuming localized section headers. The
+/// command's stable structure is: first a top-level available-states header,
+/// then a top-level unavailable-states header. State entries are indented by
+/// exactly four columns; reason lines are indented deeper. This structural
+/// parse keeps S3/S0 detection localization-independent for the technical
+/// tokens that matter most.
+pub fn parse_powercfg_a(text: &str) -> SleepStates {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Before,
+        Available,
+        Unavailable,
+    }
+
+    let mut states = SleepStates::default();
+    let mut section = Section::Before;
+    let mut current: Option<SleepStateKind> = None;
+    let mut saw_second_header = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = leading_whitespace_count(line);
+        if indent == 0 {
+            // The first top-level line opens the available section; the next
+            // one opens unavailable. This deliberately avoids matching the
+            // English sentence text.
+            if !saw_second_header {
+                if section == Section::Before {
+                    section = Section::Available;
+                } else {
+                    section = Section::Unavailable;
+                    saw_second_header = true;
+                }
+            }
+            current = None;
+            continue;
+        }
+
+        if line.starts_with("    ") && indent == 4 {
+            if let Some(kind) = classify_sleep_line(line) {
+                let state = match section {
+                    Section::Available => CapabilityState::Available,
+                    Section::Unavailable => CapabilityState::Unavailable,
+                    Section::Before => CapabilityState::Unknown,
+                };
+                states.set(kind, state);
+                current = Some(kind);
+            } else {
+                current = None;
+            }
+        } else if line.starts_with('\t') || indent > 4 {
+            if section == Section::Unavailable {
+                if let Some(kind) = current {
+                    let entry = states.unavailable_reasons.entry(kind).or_default();
+                    if !entry.is_empty() {
+                        entry.push(' ');
+                    }
+                    entry.push_str(trimmed);
+                }
+            }
+        }
+    }
+    states
+}
+
+/// Derive hibernation usability. The disabled/unsupported split uses the
+/// canonical English reason when present; without that evidence an
+/// unavailable hibernate is conservatively Unsupported rather than something
+/// remediation should blindly toggle.
+pub fn hibernation_status(states: &SleepStates) -> HibernationStatus {
+    match states.hibernate {
+        CapabilityState::Available => HibernationStatus::Enabled,
+        CapabilityState::Unavailable => {
+            let reason = states
+                .unavailable_reasons
+                .get(&SleepStateKind::Hibernate)
+                .map(|value| value.to_ascii_lowercase())
+                .unwrap_or_default();
+            if reason.contains("has not been enabled") || reason.contains("not been enabled") {
+                HibernationStatus::Disabled
+            } else {
+                HibernationStatus::Unsupported
+            }
+        }
+        CapabilityState::Unknown => HibernationStatus::Unknown,
+    }
+}
+
+/// Parse RTCWAKE AC/DC indices from `powercfg /qh <scheme> SUB_SLEEP` output.
+/// GUID matching is language-independent; the "Current AC/DC Power Setting
+/// Index" lines are canonical powercfg English on Windows systems and are
+/// already relied on by the existing backend parser.
+pub fn parse_wake_timer_qh(text: &str) -> Option<(u32, u32)> {
+    let lower = text.to_ascii_lowercase();
+    let start = lower.find(RTCWAKE_GUID)?;
+    let mut ac = None;
+    let mut dc = None;
+    for line in lower[start..].lines() {
+        if line.contains("power setting guid:")
+            && !line.contains(RTCWAKE_GUID)
+            && ac.is_some()
+            && dc.is_some()
+        {
+            break;
+        }
+        if let Some(pos) = line.find("current ac power setting index:") {
+            ac = parse_hex_index(&line[pos..]);
+        } else if let Some(pos) = line.find("current dc power setting index:") {
+            dc = parse_hex_index(&line[pos..]);
+        }
+    }
+    Some((ac?, dc?))
+}
+
+fn parse_hex_index(text: &str) -> Option<u32> {
+    let hex = text.split("0x").nth(1)?.get(..8)?;
+    u32::from_str_radix(hex, 16).ok()
+}
+
+#[cfg(windows)]
+fn run_powercfg(args: &[&str]) -> Result<String, String> {
+    let mut command = std::process::Command::new("powercfg.exe");
+    command.args(args);
+    crate::process::hide_console_window(&mut command);
+    let output = command
+        .output()
+        .map_err(|err| format!("spawn powercfg {:?}: {err}", args))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        Err(format!(
+            "powercfg {:?} exited with {}: {}{}",
+            args,
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn read_fast_startup_enabled(errors: &mut Vec<String>) -> Option<bool> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    match RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Power")
+        .and_then(|key| key.get_value::<u32, _>("HiberbootEnabled"))
+    {
+        Ok(value) => Some(value != 0),
+        Err(err) => {
+            errors.push(format!("read HiberbootEnabled: {err}"));
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_hardware_identity(errors: &mut Vec<String>) -> HardwareIdentity {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let key =
+        match RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"HARDWARE\DESCRIPTION\System\BIOS") {
+            Ok(key) => key,
+            Err(err) => {
+                errors.push(format!("open hardware BIOS identity key: {err}"));
+                return HardwareIdentity::default();
+            }
+        };
+    let manufacturer = key.get_value::<String, _>("SystemManufacturer").ok();
+    let model = key.get_value::<String, _>("SystemProductName").ok();
+    if manufacturer.is_none() && model.is_none() {
+        errors.push("hardware BIOS identity values absent".to_owned());
+    }
+    HardwareIdentity {
+        manufacturer,
+        model,
+    }
+}
+
+/// Probe the live Windows machine. Every subsystem failure is isolated into
+/// `probe_errors`: partial truth is more useful than no report, and unknown
+/// is safer than a false negative.
+#[cfg(windows)]
+pub fn probe() -> SleepCapabilities {
+    let mut errors = Vec::new();
+    let states = match run_powercfg(&["/a"]) {
+        Ok(output) => parse_powercfg_a(&output),
+        Err(err) => {
+            errors.push(format!("powercfg /a: {err}"));
+            SleepStates::default()
+        }
+    };
+    let hibernation = hibernation_status(&states);
+    let fast_startup_enabled = read_fast_startup_enabled(&mut errors);
+    let hardware = read_hardware_identity(&mut errors);
+    let active_scheme = crate::backend::windows::active_scheme_guid_string().ok();
+    if active_scheme.is_none() {
+        errors.push("active power scheme GUID unavailable".to_owned());
+    }
+
+    let mut active_actions = ActivePowerActions::default();
+    let mut wake_timers = WakeTimerSettings::default();
+    if let Some(scheme) = active_scheme.as_deref() {
+        match crate::backend::windows::read_lid_action(scheme) {
+            Ok((ac, dc)) => {
+                active_actions.lid_ac = Some(ac);
+                active_actions.lid_dc = Some(dc);
+            }
+            Err(err) => errors.push(format!("read active LIDACTION: {err}")),
+        }
+        match crate::backend::windows::read_power_button_action(scheme) {
+            Ok((ac, dc)) => {
+                active_actions.power_button_ac = Some(ac);
+                active_actions.power_button_dc = Some(dc);
+            }
+            Err(err) => errors.push(format!("read active PBUTTONACTION: {err}")),
+        }
+        match run_powercfg(&["/qh", scheme, SUB_SLEEP_GUID, RTCWAKE_GUID]) {
+            Ok(output) => match parse_wake_timer_qh(&output) {
+                Some((ac, dc)) => {
+                    wake_timers.ac = Some(ac);
+                    wake_timers.dc = Some(dc);
+                }
+                None => errors.push("RTCWAKE values not found in powercfg /qh output".to_owned()),
+            },
+            Err(err) => errors.push(format!("read RTCWAKE settings: {err}")),
+        }
+    }
+
+    let battery_present = crate::sysmon::read_battery().map(|battery| battery.present);
+
+    SleepCapabilities {
+        states,
+        hibernation,
+        fast_startup_enabled,
+        wake_timers,
+        active_scheme,
+        active_actions,
+        battery_present,
+        hardware,
+        probe_errors: errors,
+        windows_platform: true,
+    }
+}
+
+/// Non-Windows honest unsupported snapshot. Linux compilation remains part of
+/// the quality matrix even though the guardian itself is Windows-only.
+#[cfg(not(windows))]
+pub fn probe() -> SleepCapabilities {
+    SleepCapabilities {
+        states: SleepStates::default(),
+        hibernation: HibernationStatus::Unknown,
+        fast_startup_enabled: None,
+        wake_timers: WakeTimerSettings::default(),
+        active_scheme: None,
+        active_actions: ActivePowerActions::default(),
+        battery_present: crate::sysmon::read_battery().map(|battery| battery.present),
+        hardware: HardwareIdentity::default(),
+        probe_errors: vec!["sleep capability probing is implemented only on Windows".to_owned()],
+        windows_platform: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minibook_s3_fixture_parses_available_and_unavailable_states() {
+        let parsed = parse_powercfg_a(include_str!("../tests/fixtures/powercfg-a-s3-minibook.txt"));
+        assert_eq!(parsed.s3, CapabilityState::Available);
+        assert_eq!(parsed.hibernate, CapabilityState::Available);
+        assert_eq!(parsed.fast_startup, CapabilityState::Available);
+        assert_eq!(parsed.s0_low_power_idle, CapabilityState::Unavailable);
+        assert_eq!(parsed.s1, CapabilityState::Unavailable);
+        assert_eq!(parsed.s2, CapabilityState::Unavailable);
+        assert_eq!(parsed.hybrid_sleep, CapabilityState::Unavailable);
+        assert!(parsed.any_sleep_state());
+        assert!(parsed.s3.is_available());
+        assert!(!parsed.s0_low_power_idle.is_available());
+        assert!(parsed
+            .unavailable_reasons
+            .get(&SleepStateKind::S1)
+            .is_some_and(|reason| reason.contains("firmware")));
+    }
+
+    #[test]
+    fn s0ix_fixture_parses_inverse_landscape() {
+        let parsed = parse_powercfg_a(include_str!(
+            "../tests/fixtures/powercfg-a-s0ix-synthetic.txt"
+        ));
+        assert_eq!(parsed.s0_low_power_idle, CapabilityState::Available);
+        assert_eq!(parsed.s3, CapabilityState::Unavailable);
+        assert_eq!(parsed.hibernate, CapabilityState::Available);
+        assert_eq!(parsed.fast_startup, CapabilityState::Available);
+        assert!(parsed.any_sleep_state());
+        assert!(parsed.s0_low_power_idle.is_available());
+        assert!(!parsed.s3.is_available());
+    }
+
+    #[test]
+    fn unicode_state_names_lowercase_correctly() {
+        assert_eq!(
+            classify_sleep_line("    Гибернация"),
+            Some(SleepStateKind::Hibernate)
+        );
+        assert_eq!(
+            classify_sleep_line("    Быстрый запуск"),
+            Some(SleepStateKind::FastStartup)
+        );
+    }
+
+    #[test]
+    fn parser_uses_structure_not_english_headers() {
+        // Same two-section shape with invented localized headers. Technical Sx
+        // tokens must still classify correctly; unrecognized human names may
+        // remain unknown by design.
+        let text = "Zustände verfügbar:\n    Standby (S3)\n\nZustände nicht verfügbar:\n    Standby (S0 Low Power Idle)\n        firmware\n";
+        let parsed = parse_powercfg_a(text);
+        assert_eq!(parsed.s3, CapabilityState::Available);
+        assert_eq!(parsed.s0_low_power_idle, CapabilityState::Unavailable);
+    }
+
+    #[test]
+    fn hibernate_disabled_reason_is_distinct_from_unsupported() {
+        let mut states = SleepStates::default();
+        states.hibernate = CapabilityState::Unavailable;
+        states.unavailable_reasons.insert(
+            SleepStateKind::Hibernate,
+            "Hibernation has not been enabled.".to_owned(),
+        );
+        assert_eq!(hibernation_status(&states), HibernationStatus::Disabled);
+
+        states.unavailable_reasons.insert(
+            SleepStateKind::Hibernate,
+            "The system firmware does not support hibernation.".to_owned(),
+        );
+        assert_eq!(hibernation_status(&states), HibernationStatus::Unsupported);
+    }
+
+    #[test]
+    fn wake_timer_parser_reads_guid_scoped_indices() {
+        let text = "  Power Setting GUID: bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d  (Allow wake timers)\n    Current AC Power Setting Index: 0x00000001\n    Current DC Power Setting Index: 0x00000000\n";
+        assert_eq!(parse_wake_timer_qh(text), Some((1, 0)));
+    }
+
+    #[test]
+    fn wake_timer_parser_rejects_missing_or_malformed_values() {
+        assert_eq!(parse_wake_timer_qh("no such guid"), None);
+        let malformed = "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d\nCurrent AC Power Setting Index: potato\nCurrent DC Power Setting Index: 0x00000000\n";
+        assert_eq!(parse_wake_timer_qh(malformed), None);
+    }
+
+    #[test]
+    fn auto_hibernate_blockers_are_capability_driven() {
+        let base = SleepCapabilities {
+            states: SleepStates::default(),
+            hibernation: HibernationStatus::Enabled,
+            fast_startup_enabled: None,
+            wake_timers: WakeTimerSettings::default(),
+            active_scheme: None,
+            active_actions: ActivePowerActions::default(),
+            battery_present: Some(true),
+            hardware: HardwareIdentity::default(),
+            probe_errors: Vec::new(),
+            windows_platform: true,
+        };
+        assert_eq!(
+            base.auto_hibernate_blockers(),
+            vec![AutoHibernateBlocker::NoSleepState]
+        );
+        let mut good = base.clone();
+        good.states.s3 = CapabilityState::Available;
+        assert!(good.auto_hibernate_blockers().is_empty());
+        good.hibernation = HibernationStatus::Disabled;
+        assert_eq!(
+            good.auto_hibernate_blockers(),
+            vec![AutoHibernateBlocker::HibernateDisabled]
+        );
+
+        let mut unknown_battery = base.clone();
+        unknown_battery.states.s3 = CapabilityState::Available;
+        unknown_battery.battery_present = None;
+        assert_eq!(
+            unknown_battery.auto_hibernate_blockers(),
+            vec![AutoHibernateBlocker::BatteryUnknown]
+        );
+    }
+
+    #[test]
+    fn ordinary_timer_permission_requires_exact_enable_index() {
+        let settings = WakeTimerSettings {
+            ac: Some(1),
+            dc: Some(0),
+        };
+        assert_eq!(settings.allows_ordinary_timers(true), Some(true));
+        assert_eq!(settings.allows_ordinary_timers(false), Some(false));
+        let important_only = WakeTimerSettings {
+            ac: Some(2),
+            dc: Some(2),
+        };
+        assert_eq!(important_only.allows_ordinary_timers(false), Some(false));
+        let unknown = WakeTimerSettings::default();
+        assert_eq!(unknown.allows_ordinary_timers(false), None);
+    }
+}
