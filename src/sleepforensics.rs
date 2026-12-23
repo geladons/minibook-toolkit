@@ -234,10 +234,13 @@ fn load_snapshot_impl(
     path: impl AsRef<Path>,
     import_events: bool,
 ) -> Result<SleepForensicsSnapshot, String> {
-    let mut journal = SleepJournal::load(path)?;
-
+    let journal = SleepJournal::load(path)?;
     // Event-log history is imported only when the application explicitly asks
-    // for it. Composite dedupe makes repeated UI refreshes idempotent.
+    // for it. Composite dedupe makes repeated UI refreshes idempotent. The
+    // mutable binding exists only on Windows; keeping it conditional preserves
+    // a warning-free Linux compile instead of hiding a real unused-mut signal.
+    #[cfg(windows)]
+    let mut journal = journal;
     #[cfg(windows)]
     let (event_import, event_import_error) = if import_events {
         match crate::sleepevents::import_recent_sessions(&mut journal, 50) {
