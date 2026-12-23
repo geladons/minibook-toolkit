@@ -217,6 +217,178 @@ pub fn parse_terminal_result(
     })))
 }
 
+/// Exact original machine state needed to construct the reversible helper
+/// operation. Registry absence is information, not a missing value: the outer
+/// enum records that capture succeeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemediationOriginal {
+    Boolean(bool),
+    RegistryValue(Option<u32>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareOutcome {
+    /// The desired state is already the machine state. No elevation, write or
+    /// backup churn is needed.
+    AlreadySatisfied,
+    /// Elevation is useful and this exact original must be persisted first.
+    WriteNeeded(RemediationOriginal),
+}
+
+/// Availability is intentionally coarse and machine-readable. The settings UI
+/// owns localized explanation prose; backend code must not guess languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationAvailability {
+    Available,
+    AlreadySatisfied,
+    PrerequisitesUnknown,
+    NotApplicableToHardware,
+}
+
+pub fn availability(
+    caps: &crate::sleepcap::SleepCapabilities,
+    operation: RemediationOperation,
+) -> OperationAvailability {
+    match operation {
+        RemediationOperation::HibernateOn | RemediationOperation::HibernateOff => {
+            if caps.hibernation == crate::sleepcap::HibernationStatus::Unsupported {
+                return OperationAvailability::NotApplicableToHardware;
+            }
+            let enabled = match caps.hibernation {
+                crate::sleepcap::HibernationStatus::Enabled => Some(true),
+                crate::sleepcap::HibernationStatus::Disabled => Some(false),
+                crate::sleepcap::HibernationStatus::Unsupported => unreachable!(),
+                crate::sleepcap::HibernationStatus::Unknown => None,
+            };
+            let Some(enabled) = enabled else {
+                return OperationAvailability::PrerequisitesUnknown;
+            };
+            let wanted = operation == RemediationOperation::HibernateOn;
+            if enabled == wanted {
+                OperationAvailability::AlreadySatisfied
+            } else {
+                OperationAvailability::Available
+            }
+        }
+        RemediationOperation::FastStartupOn | RemediationOperation::FastStartupOff => {
+            let Some(enabled) = caps.fast_startup_enabled else {
+                return OperationAvailability::PrerequisitesUnknown;
+            };
+            let wanted = operation == RemediationOperation::FastStartupOn;
+            if enabled == wanted {
+                OperationAvailability::AlreadySatisfied
+            } else {
+                OperationAvailability::Available
+            }
+        }
+        RemediationOperation::AoAcOverrideApply => {
+            if !caps.aoac_override_relevant() {
+                return OperationAvailability::NotApplicableToHardware;
+            }
+            if caps.aoac_override_present.is_none() {
+                return OperationAvailability::PrerequisitesUnknown;
+            }
+            if caps.aoac_override_value == Some(0) {
+                OperationAvailability::AlreadySatisfied
+            } else {
+                OperationAvailability::Available
+            }
+        }
+        // Rollback availability is decided by the persisted backup, not by
+        // hardware support: even after a firmware/capability change the exact
+        // registry restore remains meaningful.
+        RemediationOperation::AoAcOverrideRestore(_) => OperationAvailability::Available,
+    }
+}
+
+/// Capture the pre-write original for a forward remediation. This pure mapping
+/// is deliberately separate from the elevated write: the app persists it before
+/// ShellExecute `runas` starts.
+pub fn prepare_operation(
+    caps: &crate::sleepcap::SleepCapabilities,
+    operation: RemediationOperation,
+) -> Result<PrepareOutcome, String> {
+    match availability(caps, operation) {
+        OperationAvailability::AlreadySatisfied => return Ok(PrepareOutcome::AlreadySatisfied),
+        OperationAvailability::PrerequisitesUnknown => {
+            return Err("current power capability state could not be read reliably".to_owned())
+        }
+        OperationAvailability::NotApplicableToHardware => {
+            return Err(
+                "this remediation does not apply to the detected hardware sleep model".to_owned(),
+            )
+        }
+        OperationAvailability::Available => {}
+    }
+    match operation {
+        RemediationOperation::HibernateOn | RemediationOperation::HibernateOff => {
+            let enabled = caps.hibernation == crate::sleepcap::HibernationStatus::Enabled;
+            Ok(PrepareOutcome::WriteNeeded(RemediationOriginal::Boolean(
+                enabled,
+            )))
+        }
+        RemediationOperation::FastStartupOn | RemediationOperation::FastStartupOff => {
+            let enabled = caps
+                .fast_startup_enabled
+                .ok_or_else(|| "HiberbootEnabled state is unknown".to_owned())?;
+            Ok(PrepareOutcome::WriteNeeded(RemediationOriginal::Boolean(
+                enabled,
+            )))
+        }
+        RemediationOperation::AoAcOverrideApply => {
+            let original = if caps.aoac_override_present == Some(true) {
+                Some(caps.aoac_override_value.ok_or_else(|| {
+                    "PlatformAoAcOverride exists but its DWORD value is unknown".to_owned()
+                })?)
+            } else {
+                None
+            };
+            Ok(PrepareOutcome::WriteNeeded(
+                RemediationOriginal::RegistryValue(original),
+            ))
+        }
+        RemediationOperation::AoAcOverrideRestore(_) => Err(
+            "rollback operations already carry their exact original; no fresh capture is needed"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Reverse helper operation for one captured original. This is a pure mapping,
+/// unit-tested independently of elevation.
+pub fn rollback_operation(
+    forward: RemediationOperation,
+    original: RemediationOriginal,
+) -> Result<RemediationOperation, String> {
+    match (forward, original) {
+        (RemediationOperation::HibernateOn, RemediationOriginal::Boolean(true)) => {
+            Ok(RemediationOperation::HibernateOn)
+        }
+        (RemediationOperation::HibernateOn, RemediationOriginal::Boolean(false)) => {
+            Ok(RemediationOperation::HibernateOff)
+        }
+        (RemediationOperation::FastStartupOn, RemediationOriginal::Boolean(true)) => {
+            Ok(RemediationOperation::FastStartupOn)
+        }
+        (RemediationOperation::FastStartupOn, RemediationOriginal::Boolean(false)) => {
+            Ok(RemediationOperation::FastStartupOff)
+        }
+        (RemediationOperation::FastStartupOff, RemediationOriginal::Boolean(true)) => {
+            Ok(RemediationOperation::FastStartupOn)
+        }
+        (RemediationOperation::FastStartupOff, RemediationOriginal::Boolean(false)) => {
+            Ok(RemediationOperation::FastStartupOff)
+        }
+        (RemediationOperation::AoAcOverrideApply, RemediationOriginal::RegistryValue(value)) => {
+            Ok(RemediationOperation::AoAcOverrideRestore(value))
+        }
+        _ => Err(format!(
+            "no rollback mapping for {} with original {original:?}",
+            forward.stable_label()
+        )),
+    }
+}
+
 #[cfg(windows)]
 fn run_powercfg(args: &[&str]) -> Result<String, String> {
     let mut command = std::process::Command::new("powercfg.exe");
@@ -541,6 +713,24 @@ pub fn run_with_elevation(operation: RemediationOperation) -> Result<Remediation
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sleepcap::{CapabilityState, HibernationStatus, SleepCapabilities, SleepStates};
+
+    fn caps() -> SleepCapabilities {
+        SleepCapabilities {
+            states: SleepStates::default(),
+            hibernation: HibernationStatus::Disabled,
+            fast_startup_enabled: Some(true),
+            aoac_override_present: Some(false),
+            aoac_override_value: None,
+            wake_timers: Default::default(),
+            active_scheme: None,
+            active_actions: Default::default(),
+            battery_present: Some(true),
+            hardware: Default::default(),
+            probe_errors: Vec::new(),
+            windows_platform: true,
+        }
+    }
 
     #[test]
     fn operation_labels_are_stable_machine_keys() {
@@ -615,6 +805,80 @@ mod tests {
         assert_eq!(parsed.detail, "verified off");
         assert!(parsed.verified);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_captures_original_only_when_write_is_needed() {
+        let mut caps = caps();
+        assert_eq!(
+            prepare_operation(&caps, RemediationOperation::HibernateOn),
+            Ok(PrepareOutcome::WriteNeeded(RemediationOriginal::Boolean(
+                false
+            )))
+        );
+        assert_eq!(
+            prepare_operation(&caps, RemediationOperation::FastStartupOff),
+            Ok(PrepareOutcome::WriteNeeded(RemediationOriginal::Boolean(
+                true
+            )))
+        );
+
+        caps.hibernation = HibernationStatus::Enabled;
+        assert_eq!(
+            prepare_operation(&caps, RemediationOperation::HibernateOn),
+            Ok(PrepareOutcome::AlreadySatisfied)
+        );
+    }
+
+    #[test]
+    fn aoac_apply_is_available_only_for_s0ix_without_s3() {
+        let mut caps = caps();
+        assert_eq!(
+            availability(&caps, RemediationOperation::AoAcOverrideApply),
+            OperationAvailability::NotApplicableToHardware
+        );
+
+        caps.states.s0_low_power_idle = CapabilityState::Available;
+        caps.states.s3 = CapabilityState::Unavailable;
+        assert_eq!(
+            availability(&caps, RemediationOperation::AoAcOverrideApply),
+            OperationAvailability::Available
+        );
+        assert_eq!(
+            prepare_operation(&caps, RemediationOperation::AoAcOverrideApply),
+            Ok(PrepareOutcome::WriteNeeded(
+                RemediationOriginal::RegistryValue(None)
+            ))
+        );
+
+        caps.states.s3 = CapabilityState::Available;
+        assert_eq!(
+            availability(&caps, RemediationOperation::AoAcOverrideApply),
+            OperationAvailability::NotApplicableToHardware
+        );
+    }
+
+    #[test]
+    fn rollback_mapping_preserves_registry_absence() {
+        assert_eq!(
+            rollback_operation(
+                RemediationOperation::FastStartupOff,
+                RemediationOriginal::Boolean(true)
+            ),
+            Ok(RemediationOperation::FastStartupOn)
+        );
+        assert_eq!(
+            rollback_operation(
+                RemediationOperation::AoAcOverrideApply,
+                RemediationOriginal::RegistryValue(None)
+            ),
+            Ok(RemediationOperation::AoAcOverrideRestore(None))
+        );
+        assert!(rollback_operation(
+            RemediationOperation::HibernateOn,
+            RemediationOriginal::RegistryValue(None)
+        )
+        .is_err());
     }
 
     #[test]
