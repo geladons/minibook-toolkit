@@ -86,6 +86,23 @@ enum BackendEvent {
         vanished: Vec<String>,
         elapsed: Duration,
     },
+    /// Sleep-guardian RTCWAKE chain. Capture must be merged and persisted
+    /// before the apply worker writes anything; the event boundary is what
+    /// keeps a crash between capture and write recoverable.
+    RtcwakeCaptureFinished {
+        thresholds: crate::sleepguardian::GuardianThresholds,
+        captured: crate::rtcwake::CaptureResult,
+    },
+    RtcwakeApplyFinished {
+        thresholds: crate::sleepguardian::GuardianThresholds,
+        result: Result<crate::rtcwake::ApplyReport, String>,
+        elapsed: Duration,
+    },
+    RtcwakeRestoreFinished {
+        result: Result<(), String>,
+        vanished: Vec<String>,
+        elapsed: Duration,
+    },
     /// Elevated ThrottleStop helper completed (or failed before/during
     /// elevation). The operation is asynchronous because UAC consent and the
     /// stop/patch/restart protocol must never block UI input.
@@ -131,6 +148,7 @@ pub struct PowerModeApp {
     lid_op_in_progress: bool,
     lid_resolver_op_in_progress: bool,
     power_button_op_in_progress: bool,
+    rtcwake_op_in_progress: bool,
     pub(crate) throttlestop_op_in_progress: bool,
     pub(crate) throttlestop_status: Option<String>,
 
@@ -303,6 +321,7 @@ impl PowerModeApp {
             lid_op_in_progress: false,
             lid_resolver_op_in_progress: false,
             power_button_op_in_progress: false,
+            rtcwake_op_in_progress: false,
             throttlestop_op_in_progress: false,
             throttlestop_status: None,
             panel: None,
@@ -352,6 +371,11 @@ impl PowerModeApp {
         // A legacy migrated backup with no current lid management completes
         // its interrupted restore here; managed intents rewrite idempotently.
         self.start_lid_resolver_op();
+        // Round 8: the guardian's wake timers depend on RTCWAKE. Converge it
+        // through the capture/backup/apply state machine before trusting any
+        // future suspend arming; a leftover backup with disabled thresholds is
+        // an interrupted restore and is completed here.
+        self.start_rtcwake_op();
     }
 
     fn process_command(&mut self, ctx: &egui::Context, command: TrayCommand) {
@@ -939,6 +963,96 @@ impl PowerModeApp {
                     dc: crate::lid::NativeLidAction::SystemDefault,
                 });
             }
+            BackendEvent::RtcwakeCaptureFinished {
+                thresholds,
+                captured,
+            } => {
+                for err in &captured.errors {
+                    crate::logging::log_line(&format!("rtcwake capture: {err}"));
+                }
+                let inserted = crate::agent::merge_backup(
+                    &mut self.store.config.windows.rtcwake_backup,
+                    &captured.values,
+                );
+                crate::logging::log_line(&format!(
+                    "rtcwake capture for AC={}min DC={}min: {} schemes read, {inserted} new backup entries",
+                    thresholds.ac_minutes,
+                    thresholds.dc_minutes,
+                    captured.values.len()
+                ));
+                // This save is the crash-safety boundary: originals must be on
+                // disk before any RTCWAKE write happens.
+                self.save_config();
+                if self.store.config.windows.rtcwake_backup.is_empty() {
+                    self.rtcwake_op_in_progress = false;
+                    let message =
+                        "Sleep guardian: no RTCWAKE values could be captured; schemes untouched"
+                            .to_owned();
+                    crate::logging::log_line(&message);
+                    self.status_message = Some(message);
+                    self.continue_rtcwake_ops_if_needed(thresholds);
+                } else {
+                    self.spawn_rtcwake_apply(thresholds, captured.values);
+                }
+            }
+            BackendEvent::RtcwakeApplyFinished {
+                thresholds,
+                result,
+                elapsed,
+            } => {
+                self.rtcwake_op_in_progress = false;
+                match &result {
+                    Ok(report) => {
+                        crate::logging::log_line(&format!(
+                            "rtcwake apply finished in {:.1} ms; written={} already_correct={}",
+                            elapsed.as_secs_f64() * 1000.0,
+                            report.written,
+                            report.already_correct
+                        ));
+                    }
+                    Err(err) => {
+                        crate::logging::log_line(&format!("rtcwake apply failed: {err}"));
+                        self.status_message =
+                            Some(format!("Sleep guardian wake-timer setup failed: {err}"));
+                    }
+                }
+                self.continue_rtcwake_ops_if_needed(thresholds);
+            }
+            BackendEvent::RtcwakeRestoreFinished {
+                result,
+                vanished,
+                elapsed,
+            } => {
+                self.rtcwake_op_in_progress = false;
+                for scheme in &vanished {
+                    crate::logging::log_line(&format!(
+                        "rtcwake restore: scheme {scheme} no longer exists; dropping backup entry"
+                    ));
+                    self.store.config.windows.rtcwake_backup.remove(scheme);
+                }
+                match &result {
+                    Ok(()) => {
+                        self.store.config.windows.rtcwake_backup.clear();
+                        crate::logging::log_line(&format!(
+                            "rtcwake restore finished in {:.1} ms; backup cleared",
+                            elapsed.as_secs_f64() * 1000.0
+                        ));
+                    }
+                    Err(err) => {
+                        // Keep the backup for the next startup convergence retry.
+                        crate::logging::log_line(&format!("rtcwake restore incomplete: {err}"));
+                        self.status_message =
+                            Some(format!("Sleep guardian wake-timer restore incomplete: {err}"));
+                    }
+                }
+                self.save_config();
+                self.continue_rtcwake_ops_if_needed(
+                    crate::sleepguardian::GuardianThresholds {
+                        ac_minutes: 0,
+                        dc_minutes: 0,
+                    },
+                );
+            }
             BackendEvent::ThrottleStopConfigureFinished { result, elapsed } => {
                 self.throttlestop_op_in_progress = false;
                 match result {
@@ -1298,6 +1412,125 @@ impl PowerModeApp {
             self.status_message =
                 Some(format!("ThrottleStop configuration could not start: {err}"));
         }
+    }
+
+    /// Current sleep-guardian escalation policy in the exact type shared by
+    /// the monitor, decision engine and RTCWAKE convergence machinery.
+    fn current_guardian_thresholds(&self) -> crate::sleepguardian::GuardianThresholds {
+        crate::sleepguardian::GuardianThresholds {
+            ac_minutes: self.store.config.hibernate_after_sleep_minutes_ac,
+            dc_minutes: self.store.config.hibernate_after_sleep_minutes_dc,
+        }
+    }
+
+    /// Start the RTCWAKE convergence chain matching the current guardian
+    /// thresholds. Nonzero thresholds capture originals before enabling wake
+    /// timers; the fully-disabled state restores any leftover backup. There is
+    /// deliberately no write unless the original value is known and persisted.
+    fn start_rtcwake_op(&mut self) {
+        if self.rtcwake_op_in_progress {
+            return;
+        }
+        let thresholds = self.current_guardian_thresholds();
+        let managed = crate::rtcwake::guardian_needs_timers(thresholds);
+        if !managed && self.store.config.windows.rtcwake_backup.is_empty() {
+            return;
+        }
+        self.rtcwake_op_in_progress = true;
+        if !managed {
+            self.spawn_rtcwake_restore();
+        } else {
+            let configured = configured_scheme_guids(&self.store.config.windows);
+            let tx = self.backend_tx.clone();
+            let egui_ctx = self.egui_ctx.clone();
+            let spawn_result = thread::Builder::new()
+                .name("power-mode-rtcwake-capture".to_owned())
+                .spawn(move || {
+                    let captured = crate::rtcwake::capture_phase(&configured);
+                    let _ = tx.send(BackendEvent::RtcwakeCaptureFinished {
+                        thresholds,
+                        captured,
+                    });
+                    egui_ctx.request_repaint();
+                });
+            if let Err(err) = spawn_result {
+                self.rtcwake_op_in_progress = false;
+                crate::logging::log_line(&format!("rtcwake capture worker spawn failed: {err}"));
+                self.status_message =
+                    Some(format!("Sleep guardian wake-timer capture could not start: {err}"));
+            }
+        }
+    }
+
+    fn spawn_rtcwake_apply(
+        &mut self,
+        thresholds: crate::sleepguardian::GuardianThresholds,
+        current: BTreeMap<String, [u32; 2]>,
+    ) {
+        let backup = self.store.config.windows.rtcwake_backup.clone();
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-rtcwake-apply".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let result = crate::rtcwake::apply_values(&backup, thresholds, &current);
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::RtcwakeApplyFinished {
+                    thresholds,
+                    result,
+                    elapsed,
+                });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.rtcwake_op_in_progress = false;
+            crate::logging::log_line(&format!("rtcwake apply worker spawn failed: {err}"));
+            self.status_message =
+                Some(format!("Sleep guardian wake-timer setup could not start: {err}"));
+        }
+    }
+
+    fn spawn_rtcwake_restore(&mut self) {
+        let backup = self.store.config.windows.rtcwake_backup.clone();
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-rtcwake-restore".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let (result, vanished) = crate::rtcwake::restore_values(&backup);
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::RtcwakeRestoreFinished {
+                    result,
+                    vanished,
+                    elapsed,
+                });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.rtcwake_op_in_progress = false;
+            crate::logging::log_line(&format!("rtcwake restore worker spawn failed: {err}"));
+            self.status_message =
+                Some(format!("Sleep guardian wake-timer restore could not start: {err}"));
+        }
+    }
+
+    fn continue_rtcwake_ops_if_needed(
+        &mut self,
+        finished: crate::sleepguardian::GuardianThresholds,
+    ) {
+        if self.current_guardian_thresholds() != finished {
+            self.start_rtcwake_op();
+        }
+    }
+
+    /// Settings entry point for guardian threshold changes: persist first so
+    /// an interrupted capture/apply sequence still converges from disk state,
+    /// then start the RTCWAKE state machine.
+    pub(crate) fn reconfigure_sleep_guardian(&mut self) {
+        self.save_config();
+        self.start_rtcwake_op();
     }
 
     /// Start the PBUTTONACTION worker chain matching the current config intent.
@@ -1812,7 +2045,10 @@ impl PowerModeApp {
                 self.pending_config_reload = None;
                 // Never clobber in-flight backup operations: convergence state
                 // lives in the file mid-operation and a reload could strand it.
-                if self.lid_op_in_progress || self.power_button_op_in_progress {
+                if self.lid_op_in_progress
+                    || self.power_button_op_in_progress
+                    || self.rtcwake_op_in_progress
+                {
                     self.pending_config_reload = Some(Instant::now() + Duration::from_secs(2));
                     return;
                 }
@@ -1887,6 +2123,15 @@ impl PowerModeApp {
                 tray.update_power_button_action(uniform);
             }
             self.start_power_button_op();
+        }
+        if parsed.hibernate_after_sleep_minutes_ac != old.hibernate_after_sleep_minutes_ac
+            || parsed.hibernate_after_sleep_minutes_dc != old.hibernate_after_sleep_minutes_dc
+        {
+            crate::logging::log_line(&format!(
+                "sleep guardian thresholds externally changed to AC={}min DC={}min; converging RTCWAKE",
+                parsed.hibernate_after_sleep_minutes_ac, parsed.hibernate_after_sleep_minutes_dc
+            ));
+            self.start_rtcwake_op();
         }
         if parsed.show_widget != old.show_widget {
             let visible = parsed.show_widget;
