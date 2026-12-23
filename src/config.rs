@@ -249,12 +249,25 @@ pub struct Config {
     pub widget_opacity: f32,
     /// Which live-data items the panel and widget render (round-7 feature).
     pub display: DisplayItems,
+    /// Sleep guardian escalation threshold on AC, minutes after suspend.
+    /// Zero means never escalate on AC. The default is zero because an
+    /// AC-connected sleeping machine is not consuming the battery the guardian
+    /// exists to protect.
+    pub hibernate_after_sleep_minutes_ac: u32,
+    /// Sleep guardian escalation threshold on battery, minutes after suspend.
+    /// Zero disables battery escalation. The round-8 product default is 120:
+    /// long enough not to fight normal use, short enough to bound severe S3
+    /// drain instead of letting an overnight sleep empty the battery.
+    pub hibernate_after_sleep_minutes_dc: u32,
 }
 
 /// Current config schema version. Version 2 introduced per-branch power
 /// button/lid actions, custom lid actions and the unified lid backup;
-/// the load-time migration copies round 4-6 values forward.
-pub const SCHEMA_VERSION: u32 = 2;
+/// the load-time migration copies round 4-6 values forward. Version 3 adds
+/// the round-8 sleep guardian thresholds; because both are additive fields
+/// with product defaults, no data migration beyond the version marker is
+/// required.
+pub const SCHEMA_VERSION: u32 = 3;
 
 impl Default for Config {
     fn default() -> Self {
@@ -281,6 +294,8 @@ impl Default for Config {
             language: Language::Auto,
             widget_opacity: 0.93,
             display: DisplayItems::default(),
+            hibernate_after_sleep_minutes_ac: 0,
+            hibernate_after_sleep_minutes_dc: 120,
         }
     }
 }
@@ -515,6 +530,24 @@ mod tests {
         assert!(cfg.autostart);
         assert!(!cfg.widget_always_on_top);
         assert!(cfg.windows.eco_scheme.is_none());
+    }
+
+    #[test]
+    fn sleep_guardian_defaults_match_round8_product_policy() {
+        let cfg = Config::default();
+        assert_eq!(cfg.hibernate_after_sleep_minutes_ac, 0);
+        assert_eq!(cfg.hibernate_after_sleep_minutes_dc, 120);
+    }
+
+    #[test]
+    fn sleep_guardian_defaults_survive_schema2_upgrade_file() {
+        // Additive round-8 fields must not become zero just because an
+        // existing round-7 config does not mention them. In particular the
+        // battery threshold is the product default 120 minutes, while zero is
+        // reserved for an explicit user choice.
+        let cfg: Config = toml::from_str("schema_version = 2\nshow_widget = true\n").unwrap();
+        assert_eq!(cfg.hibernate_after_sleep_minutes_ac, 0);
+        assert_eq!(cfg.hibernate_after_sleep_minutes_dc, 120);
     }
 
     #[test]
