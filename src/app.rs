@@ -1313,6 +1313,31 @@ impl PowerModeApp {
                                 "{}: {detail}",
                                 strings.status_sleep_remediation_failed
                             ));
+                        } else if !report.verified {
+                            // `Ok` is not by itself permission to forget the
+                            // backup. The helper protocol carries an explicit
+                            // verification bit; a future/helper regression that
+                            // returns success without setting it must leave the
+                            // rollback evidence intact.
+                            let detail = format!(
+                                "helper reported success without verification: {}",
+                                report.detail
+                            );
+                            crate::logging::log_line(&format!(
+                                "sleep remediation {} refused unverified helper success: {detail}",
+                                area.stable_label()
+                            ));
+                            self.sleep_remediation_status = Some(SleepRemediationUiStatus {
+                                area,
+                                kind: SleepRemediationStatusKind::Failed,
+                                rollback,
+                                detail: detail.clone(),
+                            });
+                            let strings = crate::i18n::strings(self.lang);
+                            self.status_message = Some(format!(
+                                "{}: {detail}",
+                                strings.status_sleep_remediation_failed
+                            ));
                         } else {
                             crate::logging::log_line(&format!(
                                 "sleep remediation {} ({}) finished in {:.1} ms; verified={} detail={}",
