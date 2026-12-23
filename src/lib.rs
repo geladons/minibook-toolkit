@@ -18,6 +18,7 @@ pub(crate) mod process;
 pub mod settings;
 pub mod sleepcap;
 pub mod sleepevents;
+pub mod sleepguardian;
 pub mod sleepjournal;
 pub mod sleepmonitor;
 pub mod sysmon;
