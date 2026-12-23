@@ -1226,6 +1226,15 @@ impl PowerModeApp {
                 elapsed,
             } => {
                 self.sleep_remediation_in_progress = None;
+                // The guardian monitor caches hibernation usability because
+                // powercfg probing must not normally sit inside the suspend
+                // broadcast path. A terminal hibernation remediation is the
+                // explicit state-change boundary: reprobe while awake, even if
+                // the helper reports failure (a partial write must never leave
+                // stale in-memory capability behind).
+                if area == crate::sleepremediate::RemediationArea::Hibernate {
+                    crate::sleepmonitor::request_hibernate_capability_reprobe();
+                }
                 match result {
                     Ok(report) => {
                         if report.operation != operation {

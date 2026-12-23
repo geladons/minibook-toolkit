@@ -46,7 +46,7 @@ mod imp {
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -81,6 +81,11 @@ mod imp {
     /// (for example because the call fails before broadcasting), suppression
     /// must expire rather than disabling escalation for every later sleep.
     const GUARDIAN_HIBERNATE_ARM_SUPPRESS_MS: i64 = 60_000;
+    /// Private top-level-window message used to refresh hibernation usability
+    /// after a hibernation remediation. The probe runs while the machine is
+    /// awake, keeping the suspend-broadcast critical path small.
+    const WM_APP: u32 = 0x8000;
+    const WM_POWERMODE_REPROBE_HIBERNATE: u32 = WM_APP + 0x51;
 
     type HANDLE = *mut c_void;
     type HWND = HANDLE;
@@ -160,6 +165,7 @@ mod imp {
         fn GetMessageW(msg: *mut MSG, hwnd: HWND, filter_min: u32, filter_max: u32) -> i32;
         fn TranslateMessage(msg: *const MSG) -> i32;
         fn DispatchMessageW(msg: *const MSG) -> LRESULT;
+        fn PostMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> i32;
         fn PostQuitMessage(exit_code: i32);
         fn GetLastInputInfo(info: *mut LASTINPUTINFO) -> i32;
     }
@@ -187,6 +193,8 @@ mod imp {
     }
 
     static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+    static MONITOR_HWND: AtomicUsize = AtomicUsize::new(0);
+    static REPROBE_HIBERNATE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
     #[derive(Debug, Default)]
     struct GuardianShared {
@@ -247,6 +255,43 @@ mod imp {
         fn append(&self, record: SleepJournalRecord, context: &'static str) {
             if let Err(err) = append_record_to_path(&self.journal_path, &record) {
                 self.warn(format!("{context} journal append failed: {err}"));
+            }
+        }
+    }
+
+    fn refresh_hibernate_usability(runtime: &mut MonitorRuntime) {
+        let capabilities = crate::sleepcap::probe();
+        let usable = capabilities.hibernate_usable();
+        if runtime.hibernate_usable != usable {
+            log_line(&format!(
+                "sleep guardian hibernation usability changed {} -> {}; blockers={:?}",
+                runtime.hibernate_usable,
+                usable,
+                capabilities.auto_hibernate_blockers()
+            ));
+        } else {
+            log_line(&format!(
+                "sleep guardian hibernation usability reprobed: {usable}; blockers={:?}",
+                capabilities.auto_hibernate_blockers()
+            ));
+        }
+        runtime.hibernate_usable = usable;
+    }
+
+    fn take_hibernate_reprobe_request() -> bool {
+        REPROBE_HIBERNATE_REQUESTED.swap(false, Ordering::SeqCst)
+    }
+
+    /// Ask the monitor thread to reprobe hibernation support while awake. The
+    /// request is coalesced; if posting fails because the window is not ready
+    /// or already gone, the flag remains pending and is consumed at the next
+    /// power broadcast instead of silently losing the state change.
+    pub(super) fn request_hibernate_capability_reprobe_inner() {
+        REPROBE_HIBERNATE_REQUESTED.store(true, Ordering::SeqCst);
+        let hwnd = MONITOR_HWND.load(Ordering::SeqCst) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_POWERMODE_REPROBE_HIBERNATE, 0, 0);
             }
         }
     }
@@ -722,6 +767,13 @@ mod imp {
     }
 
     fn handle_power_broadcast(runtime: &mut MonitorRuntime, wparam: WPARAM) {
+        // Normally the private reprobe message is processed while the machine
+        // is awake. This fallback exists only for the rare case where posting
+        // failed; performing the read-only probe here is still preferable to
+        // using stale hibernation capability for the transition.
+        if take_hibernate_reprobe_request() {
+            refresh_hibernate_usability(runtime);
+        }
         match wparam {
             PBT_APMSUSPEND => handle_suspend(runtime),
             PBT_APMRESUMEAUTOMATIC => handle_resume(runtime, true),
@@ -748,6 +800,16 @@ mod imp {
                     }
                 });
                 1
+            }
+            WM_POWERMODE_REPROBE_HIBERNATE => {
+                RUNTIME.with(|slot| {
+                    if let Some(runtime) = slot.borrow_mut().as_mut() {
+                        if take_hibernate_reprobe_request() {
+                            refresh_hibernate_usability(runtime);
+                        }
+                    }
+                });
+                0
             }
             WM_DESTROY => {
                 PostQuitMessage(0);
@@ -813,6 +875,7 @@ mod imp {
                 log_line("sleepmonitor CreateWindowExW failed");
                 return;
             }
+            MONITOR_HWND.store(hwnd as usize, Ordering::SeqCst);
 
             // Auto-reset waitable timer, matching the validated probe shape.
             // The object dies with the process; that is a crash-safety feature,
@@ -838,6 +901,9 @@ mod imp {
                 }
             }
 
+            // Startup probing is by definition fresher than any reprobe
+            // request posted while this thread was still being constructed.
+            REPROBE_HIBERNATE_REQUESTED.store(false, Ordering::SeqCst);
             let capabilities = crate::sleepcap::probe();
             let hibernate_usable = capabilities.hibernate_usable();
             if !hibernate_usable {
@@ -874,6 +940,7 @@ mod imp {
                 DispatchMessageW(&msg);
             }
             let _ = DestroyWindow(hwnd);
+            MONITOR_HWND.store(0, Ordering::SeqCst);
             if !wake_timer.is_null() {
                 CloseHandle(wake_timer);
             }
@@ -905,6 +972,14 @@ mod imp {
     fn _size_probe() -> usize {
         size_of::<WNDCLASSW>()
     }
+}
+
+/// Request an awake-time hibernation capability reprobe. Used after the
+/// explicit hibernation remediation helper finishes; on non-Windows this is a
+/// deliberate no-op because the guardian itself is unsupported there.
+pub fn request_hibernate_capability_reprobe() {
+    #[cfg(windows)]
+    imp::request_hibernate_capability_reprobe_inner();
 }
 
 /// Start the monitor once per process. Cheap no-op on non-Windows targets.
