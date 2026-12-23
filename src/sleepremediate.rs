@@ -1,0 +1,629 @@
+//! Consented, elevated sleep-remediation operations.
+//!
+//! Every operation in this module is small, explicit and reversible. The UI
+//! never silently enables hibernation, flips Fast Startup or writes
+//! `PlatformAoAcOverride`: the user clicks a labeled button, the app persists
+//! the pre-change backup first, and only then a short-lived copy of this same
+//! executable is launched through ShellExecute `runas` (normal UAC consent —
+//! no bypass, service or token manipulation).
+//!
+//! The helper job is a closed operation enum, not a shell command. Even if an
+//! unprivileged process tampers with the temporary job file, the elevated
+//! helper cannot be turned into an arbitrary command runner; it can only
+//! perform one of these already user-visible power remediation writes.
+//!
+//! Crash safety comes from ordering in the app layer:
+//!
+//! ```text
+//! read current state -> persist backup -> run elevated write -> verify/read back
+//! rollback: write backup -> clear backup only after success
+//! ```
+//!
+//! A crash therefore leaves enough state to offer the correct rollback rather
+//! than erasing knowledge of the original setting.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const HELPER_ARG: &str = "--sleep-remediation-helper";
+
+/// Closed set of low-level operations the elevated helper can execute.
+/// Restore variants carry the exact original state captured before the first
+/// write; the helper does not read or trust power-mode's user config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemediationOperation {
+    HibernateOn,
+    HibernateOff,
+    FastStartupOn,
+    FastStartupOff,
+    /// Write DWORD PlatformAoAcOverride = 0. This is only offered when feature
+    /// detection reports S0 Low Power Idle without classic S3; it is not a
+    /// universal performance tweak.
+    AoAcOverrideApply,
+    /// Restore the exact pre-write registry state. `None` means the value did
+    /// not exist originally and is deleted; `Some(value)` restores that DWORD.
+    AoAcOverrideRestore(Option<u32>),
+}
+
+impl RemediationOperation {
+    pub fn stable_label(self) -> &'static str {
+        match self {
+            Self::HibernateOn => "hibernate_on",
+            Self::HibernateOff => "hibernate_off",
+            Self::FastStartupOn => "fast_startup_on",
+            Self::FastStartupOff => "fast_startup_off",
+            Self::AoAcOverrideApply => "aoac_override_apply",
+            Self::AoAcOverrideRestore(_) => "aoac_override_restore",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemediationReport {
+    pub operation: RemediationOperation,
+    pub detail: String,
+    pub verified: bool,
+}
+
+fn sanitize_field(value: &str) -> String {
+    value.replace(['\r', '\n'], " ")
+}
+
+fn write_key_value_file(path: &Path, pairs: &[(String, String)]) -> Result<(), String> {
+    let mut text = String::new();
+    for (key, value) in pairs {
+        text.push_str(key);
+        text.push('=');
+        text.push_str(&sanitize_field(value));
+        text.push('\n');
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text).map_err(|err| format!("write {}: {err}", tmp.display()))?;
+    if path.exists() {
+        fs::remove_file(path).map_err(|err| format!("replace {}: {err}", path.display()))?;
+    }
+    fs::rename(&tmp, path)
+        .map_err(|err| format!("move {} to {}: {err}", tmp.display(), path.display()))
+}
+
+fn read_key_value_file(path: &Path) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let text = fs::read_to_string(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+    let mut result = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            result.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    Ok(result)
+}
+
+fn operation_pairs(operation: RemediationOperation) -> Vec<(String, String)> {
+    let mut pairs = vec![("operation".to_owned(), operation.stable_label().to_owned())];
+    if let RemediationOperation::AoAcOverrideRestore(value) = operation {
+        pairs.push((
+            "aoac_restore".to_owned(),
+            match value {
+                Some(value) => format!("value:{value}"),
+                None => "absent".to_owned(),
+            },
+        ));
+    }
+    pairs
+}
+
+fn parse_operation(
+    values: &std::collections::BTreeMap<String, String>,
+) -> Result<RemediationOperation, String> {
+    let operation = values
+        .get("operation")
+        .ok_or_else(|| "helper job/result missing operation line".to_owned())?;
+    match operation.as_str() {
+        "hibernate_on" => Ok(RemediationOperation::HibernateOn),
+        "hibernate_off" => Ok(RemediationOperation::HibernateOff),
+        "fast_startup_on" => Ok(RemediationOperation::FastStartupOn),
+        "fast_startup_off" => Ok(RemediationOperation::FastStartupOff),
+        "aoac_override_apply" => Ok(RemediationOperation::AoAcOverrideApply),
+        "aoac_override_restore" => {
+            let restore = values
+                .get("aoac_restore")
+                .ok_or_else(|| "AoAc restore job missing aoac_restore line".to_owned())?;
+            if restore == "absent" {
+                Ok(RemediationOperation::AoAcOverrideRestore(None))
+            } else if let Some(number) = restore.strip_prefix("value:") {
+                let value = number
+                    .parse::<u32>()
+                    .map_err(|err| format!("parse AoAc restore DWORD {number:?}: {err}"))?;
+                Ok(RemediationOperation::AoAcOverrideRestore(Some(value)))
+            } else {
+                Err(format!("unknown aoac_restore encoding {restore:?}"))
+            }
+        }
+        other => Err(format!("unknown remediation operation {other:?}")),
+    }
+}
+
+/// Write the closed-operation helper job. This is parent-side setup only; no
+/// system state changes here.
+pub fn write_job_file(
+    job_path: &Path,
+    result_path: &Path,
+    operation: RemediationOperation,
+) -> Result<(), String> {
+    let mut pairs = operation_pairs(operation);
+    pairs.push(("result".to_owned(), result_path.display().to_string()));
+    write_key_value_file(job_path, &pairs)
+}
+
+fn read_job_file(job_path: &Path) -> Result<(RemediationOperation, PathBuf), String> {
+    let values = read_key_value_file(job_path)?;
+    let operation = parse_operation(&values)?;
+    let result = values
+        .get("result")
+        .ok_or_else(|| "helper job missing result line".to_owned())?;
+    Ok((operation, PathBuf::from(result)))
+}
+
+fn write_terminal_result(
+    result_path: &Path,
+    status: &str,
+    operation: RemediationOperation,
+    detail: &str,
+    verified: bool,
+) {
+    let mut pairs = operation_pairs(operation);
+    pairs.extend([
+        ("status".to_owned(), status.to_owned()),
+        ("detail".to_owned(), detail.to_owned()),
+        (
+            "verified".to_owned(),
+            if verified { "1" } else { "0" }.to_owned(),
+        ),
+    ]);
+    if let Err(err) = write_key_value_file(result_path, &pairs) {
+        let fallback = format!(
+            "status=error\noperation={}\ndetail=could not write detailed result: {}\nverified=0\n",
+            operation.stable_label(),
+            sanitize_field(&err)
+        );
+        let _ = fs::write(result_path, fallback);
+    }
+}
+
+/// Parse one terminal helper result. `Ok(None)` means the helper has started
+/// but not completed; callers keep waiting.
+pub fn parse_terminal_result(
+    result_path: &Path,
+) -> Result<Option<Result<RemediationReport, String>>, String> {
+    let values = read_key_value_file(result_path)?;
+    let status = values
+        .get("status")
+        .ok_or_else(|| format!("{} has no status line", result_path.display()))?;
+    if status == "running" {
+        return Ok(None);
+    }
+    let operation = parse_operation(&values)?;
+    let detail = values.get("detail").cloned().unwrap_or_default();
+    if status == "error" {
+        return Ok(Some(Err(detail)));
+    }
+    if status != "ok" {
+        return Err(format!("unknown helper result status {status:?}"));
+    }
+    Ok(Some(Ok(RemediationReport {
+        operation,
+        detail,
+        verified: values.get("verified").is_some_and(|value| value == "1"),
+    })))
+}
+
+#[cfg(windows)]
+fn run_powercfg(args: &[&str]) -> Result<String, String> {
+    let mut command = std::process::Command::new("powercfg.exe");
+    command.args(args);
+    crate::process::hide_console_window(&mut command);
+    let output = command
+        .output()
+        .map_err(|err| format!("spawn powercfg {:?}: {err}", args))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        Err(format!(
+            "powercfg {:?} exited with {}: {}{}",
+            args,
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn hiberboot_key() -> Result<winreg::RegKey, String> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .create_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Power")
+        .map(|(key, _)| key)
+        .map_err(|err| format!("open HKLM Session Manager\\Power for write: {err}"))
+}
+
+#[cfg(windows)]
+fn power_key() -> Result<winreg::RegKey, String> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .create_subkey(r"SYSTEM\CurrentControlSet\Control\Power")
+        .map(|(key, _)| key)
+        .map_err(|err| format!("open HKLM Control\\Power for write: {err}"))
+}
+
+#[cfg(windows)]
+fn read_hiberboot() -> Result<bool, String> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Power")
+        .and_then(|key| key.get_value::<u32, _>("HiberbootEnabled"))
+        .map(|value| value != 0)
+        .map_err(|err| format!("read HiberbootEnabled verification: {err}"))
+}
+
+#[cfg(windows)]
+fn write_hiberboot(enabled: bool) -> Result<(), String> {
+    hiberboot_key()?
+        .set_value::<u32, _>("HiberbootEnabled", &(enabled as u32))
+        .map_err(|err| format!("write HiberbootEnabled={}: {err}", enabled as u32))
+}
+
+#[cfg(windows)]
+fn read_aoac_override() -> Result<Option<u32>, String> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    let key = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Power")
+        .map_err(|err| format!("open HKLM Control\\Power for verification: {err}"))?;
+    match key.get_value::<u32, _>("PlatformAoAcOverride") {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("read PlatformAoAcOverride verification: {err}")),
+    }
+}
+
+#[cfg(windows)]
+fn write_aoac_override(value: Option<u32>) -> Result<(), String> {
+    let key = power_key()?;
+    match value {
+        Some(value) => key
+            .set_value::<u32, _>("PlatformAoAcOverride", &value)
+            .map_err(|err| format!("write PlatformAoAcOverride={value}: {err}")),
+        None => match key.delete_value("PlatformAoAcOverride") {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("delete PlatformAoAcOverride: {err}")),
+        },
+    }
+}
+
+#[cfg(windows)]
+fn verify_operation(operation: RemediationOperation) -> Result<String, String> {
+    match operation {
+        RemediationOperation::HibernateOn | RemediationOperation::HibernateOff => {
+            let output = run_powercfg(&["/a"])?;
+            let states = crate::sleepcap::parse_powercfg_a(&output);
+            let status = crate::sleepcap::hibernation_status(&states);
+            let wanted_enabled = operation == RemediationOperation::HibernateOn;
+            let actual_enabled = status == crate::sleepcap::HibernationStatus::Enabled;
+            if actual_enabled == wanted_enabled {
+                Ok(format!(
+                    "hibernation verified {}",
+                    if actual_enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                ))
+            } else {
+                Err(format!(
+                    "hibernate write returned success but powercfg /a now reports {status:?}"
+                ))
+            }
+        }
+        RemediationOperation::FastStartupOn | RemediationOperation::FastStartupOff => {
+            let wanted = operation == RemediationOperation::FastStartupOn;
+            let actual = read_hiberboot()?;
+            if actual == wanted {
+                Ok(format!("HiberbootEnabled verified as {}", actual as u32))
+            } else {
+                Err(format!(
+                    "HiberbootEnabled verification mismatch: wanted {wanted}, got {actual}"
+                ))
+            }
+        }
+        RemediationOperation::AoAcOverrideApply => match read_aoac_override()? {
+            Some(0) => Ok("PlatformAoAcOverride verified as 0; reboot required".to_owned()),
+            other => Err(format!(
+                "PlatformAoAcOverride verification mismatch: wanted Some(0), got {other:?}"
+            )),
+        },
+        RemediationOperation::AoAcOverrideRestore(original) => {
+            let actual = read_aoac_override()?;
+            if actual == original {
+                Ok("PlatformAoAcOverride original registry state verified".to_owned())
+            } else {
+                Err(format!(
+                    "PlatformAoAcOverride verification mismatch: wanted {original:?}, got {actual:?}"
+                ))
+            }
+        }
+    }
+}
+
+/// Execute one closed remediation operation. This function is called only in
+/// the elevated helper process, never speculatively by the UI.
+#[cfg(windows)]
+pub fn perform_operation(operation: RemediationOperation) -> Result<String, String> {
+    match operation {
+        RemediationOperation::HibernateOn => {
+            run_powercfg(&["/hibernate", "on"])?;
+        }
+        RemediationOperation::HibernateOff => {
+            run_powercfg(&["/hibernate", "off"])?;
+        }
+        RemediationOperation::FastStartupOn => write_hiberboot(true)?,
+        RemediationOperation::FastStartupOff => write_hiberboot(false)?,
+        RemediationOperation::AoAcOverrideApply => write_aoac_override(Some(0))?,
+        RemediationOperation::AoAcOverrideRestore(original) => write_aoac_override(original)?,
+    }
+    verify_operation(operation)
+}
+
+#[cfg(not(windows))]
+pub fn perform_operation(operation: RemediationOperation) -> Result<String, String> {
+    let _ = operation;
+    Err("sleep remediation operations are implemented only on Windows".to_owned())
+}
+
+/// Entry point of the elevated helper copy. Like the ThrottleStop helper this
+/// returns before application startup: no tray, no config write, no eframe.
+pub fn run_helper_cli(job_path: &Path) -> i32 {
+    let (operation, result_path) = match read_job_file(job_path) {
+        Ok(values) => values,
+        Err(err) => {
+            eprintln!("power-mode sleep remediation helper: {err}");
+            return 2;
+        }
+    };
+    write_terminal_result(&result_path, "running", operation, "helper started", false);
+
+    match perform_operation(operation) {
+        Ok(detail) => {
+            write_terminal_result(&result_path, "ok", operation, &detail, true);
+            0
+        }
+        Err(detail) => {
+            write_terminal_result(&result_path, "error", operation, &detail, false);
+            1
+        }
+    }
+}
+
+pub fn helper_cli_arg() -> &'static str {
+    HELPER_ARG
+}
+
+#[cfg(windows)]
+fn wide_null(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn shell_execute_error_message(code: isize) -> String {
+    let explanation = match code {
+        0 => "out of memory or resources",
+        2 => "file not found",
+        3 => "path not found",
+        5 => "access denied",
+        8 => "out of memory",
+        26 => "sharing violation",
+        27 => "incomplete or invalid file association",
+        28 => "DDE timeout",
+        29 => "DDE transaction failed",
+        30 => "DDE busy",
+        31 => "no association for the file type",
+        32 => "DLL not found",
+        1155 => "no application associated with the file",
+        1223 => "the user canceled the UAC elevation prompt",
+        _ => "ShellExecuteW failed",
+    };
+    format!("{explanation} (ShellExecuteW code {code})")
+}
+
+#[cfg(windows)]
+pub fn launch_elevated_helper(job_path: &Path) -> Result<(), String> {
+    use core::ffi::c_void;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_command: i32,
+        ) -> isize;
+    }
+
+    let job_text = job_path.display().to_string();
+    if job_text.contains('"') {
+        return Err(format!(
+            "helper job path {job_text} contains a quote and cannot be passed safely"
+        ));
+    }
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("determine current power-mode executable path: {err}"))?;
+    let params = format!("{} \"{}\"", HELPER_ARG, job_text);
+    let operation = wide_null("runas");
+    let file = wide_null(&exe.display().to_string());
+    let parameters = wide_null(&params);
+    const SW_HIDE: i32 = 0;
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            parameters.as_ptr(),
+            std::ptr::null(),
+            SW_HIDE,
+        )
+    };
+    if result <= 32 {
+        return Err(shell_execute_error_message(result));
+    }
+    Ok(())
+}
+
+/// Complete parent-side operation. Must be called on a worker thread: UAC
+/// consent and registry/powercfg verification are intentionally synchronous.
+#[cfg(windows)]
+pub fn run_with_elevation(operation: RemediationOperation) -> Result<RemediationReport, String> {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let unique = format!("power-mode-sleepfix-{}-{nonce}", std::process::id());
+    let job_path = std::env::temp_dir().join(format!("{unique}.job"));
+    let result_path = std::env::temp_dir().join(format!("{unique}.result"));
+
+    write_job_file(&job_path, &result_path, operation)?;
+    if let Err(err) = launch_elevated_helper(&job_path) {
+        let _ = fs::remove_file(&job_path);
+        let _ = fs::remove_file(&result_path);
+        return Err(err);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        if result_path.exists() {
+            match parse_terminal_result(&result_path) {
+                Ok(Some(outcome)) => {
+                    let _ = fs::remove_file(&job_path);
+                    let _ = fs::remove_file(&result_path);
+                    return outcome;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = fs::remove_file(&job_path);
+                    let _ = fs::remove_file(&result_path);
+                    return Err(err);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = fs::remove_file(&job_path);
+            let _ = fs::remove_file(&result_path);
+            return Err(
+                "elevated sleep remediation helper did not produce a result within 45 s; it may have failed to start or been closed before completion"
+                    .to_owned(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(not(windows))]
+pub fn run_with_elevation(operation: RemediationOperation) -> Result<RemediationReport, String> {
+    let _ = operation;
+    Err("sleep remediation is only implemented on Windows".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_labels_are_stable_machine_keys() {
+        assert_eq!(
+            RemediationOperation::HibernateOn.stable_label(),
+            "hibernate_on"
+        );
+        assert_eq!(
+            RemediationOperation::FastStartupOff.stable_label(),
+            "fast_startup_off"
+        );
+        assert_eq!(
+            RemediationOperation::AoAcOverrideRestore(Some(7)).stable_label(),
+            "aoac_override_restore"
+        );
+    }
+
+    #[test]
+    fn job_roundtrip_preserves_closed_operation_and_result_path() {
+        let unique = format!(
+            "power-mode-remediation-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let job = dir.join("job");
+        let result = dir.join("result");
+        write_job_file(
+            &job,
+            &result,
+            RemediationOperation::AoAcOverrideRestore(Some(42)),
+        )
+        .unwrap();
+        let parsed = read_job_file(&job).unwrap();
+        assert_eq!(
+            parsed.0,
+            RemediationOperation::AoAcOverrideRestore(Some(42))
+        );
+        assert_eq!(parsed.1, result);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_result_roundtrip_preserves_report() {
+        let unique = format!(
+            "power-mode-remediation-result-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let result_path = dir.join("result");
+        write_terminal_result(
+            &result_path,
+            "ok",
+            RemediationOperation::FastStartupOff,
+            "verified off",
+            true,
+        );
+        let parsed = parse_terminal_result(&result_path)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.operation, RemediationOperation::FastStartupOff);
+        assert_eq!(parsed.detail, "verified off");
+        assert!(parsed.verified);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_restore_encoding_is_rejected_not_executed() {
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("operation".to_owned(), "aoac_override_restore".to_owned());
+        values.insert("aoac_restore".to_owned(), "surprise-shell-text".to_owned());
+        assert!(parse_operation(&values).is_err());
+        values.insert("operation".to_owned(), "rm -rf /".to_owned());
+        assert!(parse_operation(&values).is_err());
+    }
+}

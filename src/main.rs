@@ -17,6 +17,13 @@ fn main() -> eframe::Result<()> {
             std::path::Path::new(&args[2]),
         ));
     }
+    // Sleep remediation uses the same short-lived elevated-helper pattern:
+    // closed operation in a job file, terminal result file, no app startup.
+    if args.len() == 3 && args[1] == power_mode::sleepremediate::helper_cli_arg() {
+        std::process::exit(power_mode::sleepremediate::run_helper_cli(
+            std::path::Path::new(&args[2]),
+        ));
+    }
 
     power_mode::logging::install_log_bridge();
     #[cfg(windows)]

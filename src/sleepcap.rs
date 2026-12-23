@@ -173,6 +173,12 @@ pub struct SleepCapabilities {
     pub states: SleepStates,
     pub hibernation: HibernationStatus,
     pub fast_startup_enabled: Option<bool>,
+    /// Whether HKLM Control\\Power\\PlatformAoAcOverride exists. `None` means
+    /// the registry probe itself failed, distinct from a verified absent value.
+    pub aoac_override_present: Option<bool>,
+    /// DWORD value when present. Kept separate from `present` because absence
+    /// is itself the rollback state for the S0ix remediation.
+    pub aoac_override_value: Option<u32>,
     pub wake_timers: WakeTimerSettings,
     pub active_scheme: Option<String>,
     pub active_actions: ActivePowerActions,
@@ -475,6 +481,32 @@ fn read_fast_startup_enabled(errors: &mut Vec<String>) -> Option<bool> {
 }
 
 #[cfg(windows)]
+fn read_aoac_override(errors: &mut Vec<String>) -> (Option<bool>, Option<u32>) {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let key = match RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Power")
+    {
+        Ok(key) => key,
+        Err(err) => {
+            errors.push(format!(
+                "open HKLM Control\\Power for PlatformAoAcOverride probe: {err}"
+            ));
+            return (None, None);
+        }
+    };
+    match key.get_value::<u32, _>("PlatformAoAcOverride") {
+        Ok(value) => (Some(true), Some(value)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Some(false), None),
+        Err(err) => {
+            errors.push(format!("read PlatformAoAcOverride: {err}"));
+            (None, None)
+        }
+    }
+}
+
+#[cfg(windows)]
 fn read_hardware_identity(errors: &mut Vec<String>) -> HardwareIdentity {
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
@@ -513,6 +545,7 @@ pub fn probe() -> SleepCapabilities {
     };
     let hibernation = hibernation_status(&states);
     let fast_startup_enabled = read_fast_startup_enabled(&mut errors);
+    let (aoac_override_present, aoac_override_value) = read_aoac_override(&mut errors);
     let hardware = read_hardware_identity(&mut errors);
     let active_scheme = crate::backend::windows::active_scheme_guid_string().ok();
     if active_scheme.is_none() {
@@ -554,6 +587,8 @@ pub fn probe() -> SleepCapabilities {
         states,
         hibernation,
         fast_startup_enabled,
+        aoac_override_present,
+        aoac_override_value,
         wake_timers,
         active_scheme,
         active_actions,
@@ -572,6 +607,8 @@ pub fn probe() -> SleepCapabilities {
         states: SleepStates::default(),
         hibernation: HibernationStatus::Unknown,
         fast_startup_enabled: None,
+        aoac_override_present: None,
+        aoac_override_value: None,
         wake_timers: WakeTimerSettings::default(),
         active_scheme: None,
         active_actions: ActivePowerActions::default(),
@@ -678,6 +715,8 @@ mod tests {
             states: SleepStates::default(),
             hibernation: HibernationStatus::Enabled,
             fast_startup_enabled: None,
+            aoac_override_present: Some(false),
+            aoac_override_value: None,
             wake_timers: WakeTimerSettings::default(),
             active_scheme: None,
             active_actions: ActivePowerActions::default(),
