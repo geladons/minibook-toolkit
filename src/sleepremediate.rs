@@ -578,7 +578,9 @@ fn verify_operation(operation: RemediationOperation) -> Result<String, String> {
         RemediationOperation::HibernateOn | RemediationOperation::HibernateOff => {
             let output = run_powercfg(&["/a"])?;
             let states = crate::sleepcap::parse_powercfg_a(&output);
-            let status = crate::sleepcap::hibernation_status(&states);
+            let mut policy_errors = Vec::new();
+            let policy = crate::sleepcap::read_hibernate_policy_enabled(&mut policy_errors);
+            let status = crate::sleepcap::hibernation_status_with_policy(&states, policy);
             let wanted_enabled = operation == RemediationOperation::HibernateOn;
             let actual_enabled = status == crate::sleepcap::HibernationStatus::Enabled;
             if actual_enabled == wanted_enabled {

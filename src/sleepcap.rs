@@ -409,6 +409,26 @@ pub fn hibernation_status(states: &SleepStates) -> HibernationStatus {
     }
 }
 
+/// Combine `/a` usability with the registry policy state. Modern Windows keeps
+/// `HibernateEnabledDefault` under Control\\Power and creates explicit
+/// `HibernateEnabled` when hibernation is turned off; unlike the localized
+/// "has not been enabled" sentence, that zero is language-independent. A
+/// positive registry policy does **not** by itself prove usability, because
+/// firmware or another platform blocker can still make `/a` unavailable.
+pub fn hibernation_status_with_policy(
+    states: &SleepStates,
+    policy_enabled: Option<bool>,
+) -> HibernationStatus {
+    let parsed = hibernation_status(states);
+    if parsed == HibernationStatus::Enabled {
+        return HibernationStatus::Enabled;
+    }
+    if policy_enabled == Some(false) {
+        return HibernationStatus::Disabled;
+    }
+    parsed
+}
+
 /// Parse RTCWAKE AC/DC indices from `powercfg /qh <scheme> SUB_SLEEP` output.
 /// GUID matching is language-independent; the "Current AC/DC Power Setting
 /// Index" lines are canonical powercfg English on Windows systems and are
@@ -460,6 +480,43 @@ fn run_powercfg(args: &[&str]) -> Result<String, String> {
             stdout.trim(),
             stderr.trim()
         ))
+    }
+}
+
+/// Read the language-independent hibernation policy values. `HibernateEnabled`
+/// is the explicit override; when absent, `HibernateEnabledDefault` is the
+/// effective default. Both are read-only probes here — changes belong to the
+/// consented elevated `powercfg /hibernate` helper.
+#[cfg(windows)]
+pub(crate) fn read_hibernate_policy_enabled(errors: &mut Vec<String>) -> Option<bool> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let key = match RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Power")
+    {
+        Ok(key) => key,
+        Err(err) => {
+            errors.push(format!("open HKLM Control\\Power for hibernate policy probe: {err}"));
+            return None;
+        }
+    };
+    match key.get_value::<u32, _>("HibernateEnabled") {
+        Ok(value) => Some(value != 0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match key.get_value::<u32, _>("HibernateEnabledDefault") {
+                Ok(value) => Some(value != 0),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    errors.push(format!("read HibernateEnabledDefault: {err}"));
+                    None
+                }
+            }
+        }
+        Err(err) => {
+            errors.push(format!("read HibernateEnabled: {err}"));
+            None
+        }
     }
 }
 
@@ -543,7 +600,8 @@ pub fn probe() -> SleepCapabilities {
             SleepStates::default()
         }
     };
-    let hibernation = hibernation_status(&states);
+    let hibernate_policy = read_hibernate_policy_enabled(&mut errors);
+    let hibernation = hibernation_status_with_policy(&states, hibernate_policy);
     let fast_startup_enabled = read_fast_startup_enabled(&mut errors);
     let (aoac_override_present, aoac_override_value) = read_aoac_override(&mut errors);
     let hardware = read_hardware_identity(&mut errors);
@@ -694,6 +752,30 @@ mod tests {
             "The system firmware does not support hibernation.".to_owned(),
         );
         assert_eq!(hibernation_status(&states), HibernationStatus::Unsupported);
+    }
+
+    #[test]
+    fn registry_policy_disambiguates_localized_disabled_reason() {
+        let mut states = SleepStates::default();
+        states.hibernate = CapabilityState::Unavailable;
+        states.unavailable_reasons.insert(
+            SleepStateKind::Hibernate,
+            "localized sentence the parser does not know".to_owned(),
+        );
+        assert_eq!(
+            hibernation_status_with_policy(&states, Some(false)),
+            HibernationStatus::Disabled
+        );
+        assert_eq!(
+            hibernation_status_with_policy(&states, Some(true)),
+            HibernationStatus::Unsupported
+        );
+
+        states.hibernate = CapabilityState::Available;
+        assert_eq!(
+            hibernation_status_with_policy(&states, Some(false)),
+            HibernationStatus::Enabled
+        );
     }
 
     #[test]
