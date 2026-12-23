@@ -1112,6 +1112,14 @@ impl PowerModeApp {
                     }
                 }
                 self.continue_rtcwake_ops_if_needed(thresholds);
+                // Wake-timer policy is part of the visible capability snapshot.
+                // Convergence may finish after a panel/settings-triggered probe
+                // started, so explicitly invalidate instead of leaving a stale
+                // "blocked" state open in the UI. Do not eagerly probe on a
+                // machine whose user never opened the sleep UI at all.
+                if self.sleep_snapshot.is_some() || self.sleep_snapshot_loading {
+                    self.invalidate_sleep_snapshot();
+                }
             }
             BackendEvent::RtcwakeRestoreFinished {
                 result,
@@ -1160,6 +1168,9 @@ impl PowerModeApp {
                         dc_minutes: 0,
                     },
                 );
+                if self.sleep_snapshot.is_some() || self.sleep_snapshot_loading {
+                    self.invalidate_sleep_snapshot();
+                }
             }
             BackendEvent::SleepForensicsFinished { result, elapsed } => {
                 self.sleep_snapshot_loading = false;
