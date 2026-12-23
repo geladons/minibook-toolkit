@@ -144,18 +144,19 @@ pub fn draw_mode_glyph(painter: &egui::Painter, mode: Mode, c: Pos2, active: boo
             let mut front = Vec::new();
             let mut back = Vec::new();
             let steps = 10;
+            let diagonal = std::f32::consts::FRAC_1_SQRT_2;
             for i in 0..=steps {
                 let t = i as f32 / steps as f32;
                 let width = (t * std::f32::consts::PI).sin() * 5.6 * s;
                 let along = (t - 0.5) * 13.0 * s;
                 // Diagonal basis: u along the leaf, v perpendicular.
                 front.push(Pos2::new(
-                    c.x + along * 0.7071 - width * 0.7071,
-                    c.y - along * 0.7071 - width * 0.7071,
+                    c.x + along * diagonal - width * diagonal,
+                    c.y - along * diagonal - width * diagonal,
                 ));
                 back.push(Pos2::new(
-                    c.x + along * 0.7071 + width * 0.7071,
-                    c.y - along * 0.7071 + width * 0.7071,
+                    c.x + along * diagonal + width * diagonal,
+                    c.y - along * diagonal + width * diagonal,
                 ));
             }
             back.reverse();
