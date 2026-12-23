@@ -19,6 +19,7 @@ pub mod settings;
 pub mod sleepcap;
 pub mod sleepevents;
 pub mod sleepjournal;
+pub mod sleepmonitor;
 pub mod sysmon;
 pub mod theme;
 pub mod throttlestop;

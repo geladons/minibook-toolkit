@@ -105,6 +105,7 @@ pub struct PowerModeApp {
     backend_rx: mpsc::Receiver<BackendEvent>,
     watcher_rx: mpsc::Receiver<WatchEvent>,
     lid_rx: mpsc::Receiver<crate::lid::LidEvent>,
+    sleepmonitor_rx: mpsc::Receiver<crate::sleepmonitor::SleepMonitorEvent>,
     egui_ctx: egui::Context,
     switch_in_progress: bool,
     queued_mode: Option<Mode>,
@@ -202,6 +203,19 @@ impl PowerModeApp {
         let (lid_tx, lid_rx) = mpsc::channel();
         crate::lid::spawn(lid_tx, cc.egui_ctx.clone());
 
+        // Sleep/battery guardian measurement monitor. It is unconditional for
+        // the same reason as the lid monitor: one hidden broadcast window and
+        // no periodic polling. Recording endpoints costs milliseconds at an
+        // already disruptive power transition and gives later drain statistics
+        // live precision rather than relying only on the quantized event log.
+        let (sleepmonitor_tx, sleepmonitor_rx) = mpsc::channel();
+        let sleep_journal_path = store.path().with_file_name("sleep-journal.jsonl");
+        crate::sleepmonitor::spawn(
+            sleep_journal_path,
+            sleepmonitor_tx,
+            cc.egui_ctx.clone(),
+        );
+
         // The tray power-button menu expresses one action for both supply
         // branches. When the branches diverge (configurable per-branch in
         // settings since round 7) no tray item is checked — honest, because
@@ -274,6 +288,7 @@ impl PowerModeApp {
             backend_rx,
             watcher_rx,
             lid_rx,
+            sleepmonitor_rx,
             egui_ctx: cc.egui_ctx.clone(),
             switch_in_progress: false,
             queued_mode: None,
@@ -1965,6 +1980,12 @@ impl eframe::App for PowerModeApp {
         while let Ok(event) = self.lid_rx.try_recv() {
             self.process_lid_event(event);
         }
+        // Measurement notifications currently need no immediate UI action:
+        // records are already durable in the journal and warnings are already
+        // in the diagnostic log. Drain anyway so the unbounded channel cannot
+        // accumulate over months of suspend/resume cycles. The round-8 sleep
+        // UI will consume richer escalation/decision events here.
+        while self.sleepmonitor_rx.try_recv().is_ok() {}
         while let Ok(command) = self.rx.try_recv() {
             self.process_command(ctx, command);
         }

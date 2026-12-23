@@ -18,6 +18,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Process-local serializer for journal appends. The sleep-broadcast monitor
+/// and UI/event-import workers are different threads; append mode alone does
+/// not provide a Rust-level ordering guarantee for one complete JSON line.
+static JOURNAL_APPEND_LOCK: Mutex<()> = Mutex::new(());
 
 pub const JOURNAL_VERSION: u32 = 1;
 pub const JOURNAL_FILE_NAME: &str = "sleep-journal.jsonl";
@@ -540,6 +546,37 @@ pub struct SleepJournal {
     malformed_lines: usize,
 }
 
+/// Append one complete JSONL record without first parsing the journal. This
+/// path is used by the power-broadcast monitor thread, where latency matters
+/// and where loading a multi-year journal just to append one line would be
+/// needless work. The process-local mutex serializes complete lines.
+pub fn append_record_to_path(
+    path: impl AsRef<Path>,
+    record: &SleepJournalRecord,
+) -> Result<(), String> {
+    let path = path.as_ref();
+    let _append_guard = JOURNAL_APPEND_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("create {}: {err}", parent.display()))?;
+    }
+    let mut line = serde_json::to_string(record)
+        .map_err(|err| format!("serialize sleep journal record: {err}"))?;
+    line.push('\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|err| format!("open {} for append: {err}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .map_err(|err| format!("append {}: {err}", path.display()))?;
+    file.sync_data()
+        .map_err(|err| format!("flush {}: {err}", path.display()))?;
+    Ok(())
+}
+
 impl SleepJournal {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
@@ -592,22 +629,7 @@ impl SleepJournal {
     /// has been flushed. `sync_data` is intentional: the sleep-enter write is
     /// the last user-space evidence before the machine may freeze for hours.
     pub fn append(&mut self, record: SleepJournalRecord) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("create {}: {err}", parent.display()))?;
-        }
-        let mut line = serde_json::to_string(&record)
-            .map_err(|err| format!("serialize sleep journal record: {err}"))?;
-        line.push('\n');
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|err| format!("open {} for append: {err}", self.path.display()))?;
-        file.write_all(line.as_bytes())
-            .map_err(|err| format!("append {}: {err}", self.path.display()))?;
-        file.sync_data()
-            .map_err(|err| format!("flush {}: {err}", self.path.display()))?;
+        append_record_to_path(&self.path, &record)?;
         self.records.push(record);
         Ok(())
     }

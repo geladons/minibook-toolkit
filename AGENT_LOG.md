@@ -793,3 +793,20 @@ Power-Troubleshooter event 11762 confirms the transition unambiguously:
 - `WakeSourceType=8`, `WakeSourceText=waketimer_probe.exe`, full `WakeTimerOwner` path present.
 
 Consequence: a process-local waitable timer armed in the generic `PBT_APMSUSPEND` broadcast **does wake the machine from hibernate too**. Microsoft documentation/user-mode contract does not let applications distinguish sleep from hibernate in that broadcast. Therefore the guardian must treat wake-from-hibernate as an inherent edge case and mitigate it after resume (event-log classification plus bounded re-hibernate), never pretend the edge does not exist. The one-shot timer is consumed, so an infinite hardware loop is avoidable; an unmitigated implementation would still produce an unwanted full wake/boot cycle after manual hibernate.
+
+## Round 8 — live power-broadcast measurement monitor validated
+
+Implementation step: `src/sleepmonitor.rs` now runs one hidden **top-level** broadcast window (not `HWND_MESSAGE`), and `app.rs` starts it unconditionally. It synchronously appends journal endpoint records on `PBT_APMSUSPEND` and resume broadcasts. This measurement path is deliberately independent of future escalation decisions.
+
+On-machine validation with an isolated debug config (`POWER_MODE_CONFIG_DIR` under `target/tools/r8/dev-config`):
+
+- Startup log contained `sleep broadcast monitor ready hwnd=...`; no visible window was created.
+- A hibernate/wake probe wrote exactly one enter and one exit line to `sleep-journal.jsonl` with the same live session id across process freeze/restore.
+- Endpoint telemetry was truthful and meaningful: entry `on_ac=false`, exit `on_ac=true`; capacity was 28880/28880 mWh at both endpoints in this full-battery test.
+
+Two important environmental facts were measured incidentally:
+
+1. Production power-mode's enabled agent mode uses `ES_AWAYMODE_REQUIRED`; ordinary `SetSuspendState(sleep)` returned immediately without a real suspend in that environment. Hibernation still occurred normally. Guardian tests must account for this and must not misread it as a monitor failure.
+2. The hibernate probe was started while on battery. `RTCWAKE` on this machine is `ac=1, dc=0`; the +45 s wake deadline expired while the machine remained hibernated for roughly ten minutes. The eventual Power-Troubleshooter event had `WakeSourceType=0` and no wake-timer owner. This is direct confirmation that battery wake timers are currently blocked by policy and that guardian escalation cannot work on battery without explicit backup/restore management of the RTCWAKE DC setting.
+
+The dev instance was stopped after validation; the production instance was not touched.
