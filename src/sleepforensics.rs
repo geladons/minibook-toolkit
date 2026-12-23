@@ -14,7 +14,10 @@
 //! * guardian savings are explicitly marked as a counterfactual estimate. We
 //!   cannot know what would have happened had the machine stayed asleep, so the
 //!   estimator uses the recent measured sleep-drain rate over the duration the
-//!   machine actually spent in the guardian-triggered hibernate state.
+//!   machine actually spent in hibernate after an initial sleep→hibernate
+//!   escalation. Wake-from-hibernate preservation is counted as activity but
+//!   excluded from that estimate because its alternative was an awake machine,
+//!   not continued sleep.
 
 use crate::sleepcap::SleepCapabilities;
 use crate::sleepjournal::{
@@ -142,7 +145,14 @@ pub fn guardian_activity(
                 activity.last_action = Some(action.to_owned());
                 activity.last_reason = Some(reason.to_owned());
             }
-            if matches!(action, "hibernate_requested" | "rehibernate_requested") {
+            // Only the initial sleep→hibernate escalation has the documented
+            // counterfactual "what if the machine had stayed asleep?".
+            // Re-hibernate preservation handles a wake from a state that was
+            // already hibernate; its alternative is an awake machine, whose
+            // power use cannot be represented honestly by the sleep-drain
+            // baseline. Those requests remain counted above but are excluded
+            // from the estimate rather than inventing precision.
+            if action == "hibernate_requested" {
                 decisions.push(observed);
             }
         }
@@ -519,7 +529,10 @@ mod tests {
             activity.last_reason.as_deref(),
             Some("preserve_hibernate_intent")
         );
-        assert_eq!(activity.estimate_unmatched_requests, 2);
+        // Only the initial hibernate request is estimate-eligible; the
+        // rehibernate preservation request is activity but has no sleep-state
+        // counterfactual.
+        assert_eq!(activity.estimate_unmatched_requests, 1);
         assert_eq!(activity.estimated_saved_percent_points, None);
     }
 
@@ -551,6 +564,32 @@ mod tests {
         assert_eq!(activity.estimate_unmatched_requests, 0);
         let estimate = activity.estimated_saved_percent_points.unwrap();
         assert!((estimate - 1.7503).abs() < 0.01, "estimate={estimate}");
+    }
+
+    #[test]
+    fn rehibernate_preservation_is_not_dressed_up_as_sleep_savings() {
+        let decision_ms = 10_000;
+        let hibernate = session(
+            decision_ms + 5_000,
+            decision_ms + 5_000 + 2 * 3_600_000,
+            Some(5),
+            0,
+        );
+        let records = vec![SleepJournalRecord::guardian_decision(
+            "a",
+            decision_ms,
+            "rehibernate_requested",
+            "preserve_hibernate_intent",
+            1,
+            None,
+            "our_timer",
+            "hibernate",
+        )];
+        let activity = guardian_activity(&records, &[hibernate], Some(1.0));
+        assert_eq!(activity.rehibernate_requests, 1);
+        assert_eq!(activity.estimate_matched_hibernations, 0);
+        assert_eq!(activity.estimate_unmatched_requests, 0);
+        assert_eq!(activity.estimated_saved_percent_points, None);
     }
 
     #[test]
