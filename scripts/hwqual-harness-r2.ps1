@@ -83,12 +83,48 @@ $probeExe = Join-Path $root 'target\debug\examples\hwclient_probe.exe'
 cmd /c "`"$probeExe`" > `"$(Join-Path $out 'warmup-probe.txt')`" 2>&1"
 Start-Sleep -Seconds 2
 
-# 5. The consolidated live validation: RAPL apply/verify/reset then fan
+# 5a. PASS 1 with ThrottleStop still running: the RAPL apply is expected to
+#    be REFUSED by conflict honesty (fan validation runs regardless). This
+#    is the live end-to-end proof of the conflict-refusal path; detection
+#    itself was already visible in the warm-up capabilities capture.
+$liveExe = Join-Path $root 'target\debug\examples\hw_live_validation_probe.exe'
+$pass1Out = Join-Path $out 'live-validation-pass1-throttlestop-running.txt'
+cmd /c "`"$liveExe`" > `"$pass1Out`" 2>&1"
+"pass1 (throttlestop running) exit=$LASTEXITCODE" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
+
+# 5b. Suspend the competing writer for the real write validation. The user
+#    explicitly authorized this inside the elevated round: ThrottleStop is
+#    force-killed (its configuration file is never touched) and RESTARTED
+#    at the end of the round. If the kill fails, pass 2 simply records
+#    continued refusals - honest evidence either way.
+$tsProc = Get-Process -Name 'ThrottleStop' -ErrorAction SilentlyContinue
+$tsPath = $null
+if ($null -ne $tsProc) {
+    $tsPath = $tsProc.Path
+    "throttlestop pid=$($tsProc.Id) path=$tsPath" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
+    Stop-Process -Id $tsProc.Id -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    $stillThere = Get-Process -Name 'ThrottleStop' -ErrorAction SilentlyContinue
+    "throttlestop kill attempted; still_running=$($null -ne $stillThere)" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
+} else {
+    'throttlestop not running at kill step (unexpected but recorded)' | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
+}
+
+# 5c. Capabilities re-capture: conflict detection is evaluated per-operation,
+#    so throttlestop_active must now read false.
+cmd /c "`"$probeExe`" > `"$(Join-Path $out 'post-kill-probe.txt')`" 2>&1"
+
+# 5d. PASS 2: the real write validation - RAPL apply/readback/reset then fan
 #    takeover/ramp/release, self-releasing, bounded under 30 seconds.
 $liveOut = Join-Path $out 'live-validation.txt'
-$liveExe = Join-Path $root 'target\debug\examples\hw_live_validation_probe.exe'
 cmd /c "`"$liveExe`" > `"$liveOut`" 2>&1"
-"live validation exit=$LASTEXITCODE" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
+"pass2 (write validation) exit=$LASTEXITCODE" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
+
+# 5e. Restore the user's machine state: restart ThrottleStop if we killed it.
+if ($null -ne $tsPath -and (Test-Path $tsPath)) {
+    Start-Process -FilePath $tsPath
+    'throttlestop restarted (user autostart state restored)' | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
+}
 
 # 6. Post-validation state capture: ownership must be fully released.
 Start-Sleep -Seconds 1
