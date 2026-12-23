@@ -15,6 +15,11 @@ embed-resource = "3.0"
 dirs = "7.0"
 # TOML is the documented user-facing configuration format; serde keeps parsing strict.
 serde = { version = "1.0", features = ["derive"] }
+# JSON Lines is the append-only sleep journal format: schema evolution stays
+# explicit per record and malformed tails can be quarantined without rewriting
+# the user's configuration. serde_json is small, audited infrastructure rather
+# than a hand-rolled escaping format.
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
 toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse", "display"] }
 # Cross-platform tray menus/icons from the Tauri ecosystem.
 # The pure-Rust KSNI backend is used on Linux so the crate can compile without GTK development libraries.
