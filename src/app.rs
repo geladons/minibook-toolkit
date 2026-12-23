@@ -1247,39 +1247,60 @@ impl PowerModeApp {
                 match result {
                     Ok(report) => {
                         if report.operation != operation {
-                            crate::logging::log_line(&format!(
-                                "sleep remediation helper operation mismatch: expected {}, got {}",
+                            // The result file is evidence, not authority. A
+                            // mismatched closed operation means job/result
+                            // corruption or tampering; in particular it must
+                            // never satisfy the verification boundary that
+                            // clears rollback knowledge.
+                            let detail = format!(
+                                "helper operation mismatch: expected {}, got {}",
                                 operation.stable_label(),
                                 report.operation.stable_label()
+                            );
+                            crate::logging::log_line(&format!(
+                                "sleep remediation {} refused mismatched helper result: {detail}",
+                                area.stable_label()
                             ));
-                        }
-                        crate::logging::log_line(&format!(
-                            "sleep remediation {} ({}) finished in {:.1} ms; verified={} detail={}",
-                            area.stable_label(),
-                            operation.stable_label(),
-                            elapsed.as_secs_f64() * 1000.0,
-                            report.verified,
-                            report.detail
-                        ));
-                        self.sleep_remediation_status = Some(SleepRemediationUiStatus {
-                            area,
-                            kind: SleepRemediationStatusKind::Completed,
-                            rollback,
-                            detail: report.detail.clone(),
-                        });
-                        if rollback {
-                            // Helper verification is the boundary for clearing:
-                            // a failed rollback leaves the original backup in
-                            // the config so the next start can retry honestly.
-                            self.clear_remediation_backup(area);
-                            self.save_config();
-                        }
-                        let strings = crate::i18n::strings(self.lang);
-                        self.status_message = Some(if rollback {
-                            strings.status_sleep_remediation_rollback_completed.to_owned()
+                            self.sleep_remediation_status = Some(SleepRemediationUiStatus {
+                                area,
+                                kind: SleepRemediationStatusKind::Failed,
+                                rollback,
+                                detail: detail.clone(),
+                            });
+                            let strings = crate::i18n::strings(self.lang);
+                            self.status_message = Some(format!(
+                                "{}: {detail}",
+                                strings.status_sleep_remediation_failed
+                            ));
                         } else {
-                            strings.status_sleep_remediation_completed.to_owned()
-                        });
+                            crate::logging::log_line(&format!(
+                                "sleep remediation {} ({}) finished in {:.1} ms; verified={} detail={}",
+                                area.stable_label(),
+                                operation.stable_label(),
+                                elapsed.as_secs_f64() * 1000.0,
+                                report.verified,
+                                report.detail
+                            ));
+                            self.sleep_remediation_status = Some(SleepRemediationUiStatus {
+                                area,
+                                kind: SleepRemediationStatusKind::Completed,
+                                rollback,
+                                detail: report.detail.clone(),
+                            });
+                            if rollback {
+                                // Helper verification is the boundary for clearing:
+                                // a failed rollback leaves the original backup in
+                                // the config so the next start can retry honestly.
+                                self.clear_remediation_backup(area);
+                                self.save_config();
+                            }
+                            let strings = crate::i18n::strings(self.lang);
+                            self.status_message = Some(if rollback {
+                                strings.status_sleep_remediation_rollback_completed.to_owned()
+                            } else {
+                                strings.status_sleep_remediation_completed.to_owned()
+                            });
+                        }
                     }
                     Err(err) => {
                         crate::logging::log_line(&format!(
