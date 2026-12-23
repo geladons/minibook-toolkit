@@ -40,6 +40,12 @@ log = "0.4"
 [target.'cfg(windows)'.dependencies]
 # Small, focused binding used only for the per-user Run registry key.
 winreg = "0.56"
+# MIT/Apache WMI COM wrapper used only for read-only battery telemetry.
+# Default chrono support is unnecessary: round-9 battery fields are numeric/bool.
+wmi = { version = "0.18", default-features = false }
+# The rustup GNU self-contained import set has no libpdh.a, so PDH is called
+# through the windows crate's own import libraries instead of manual #[link].
+windows = { version = "0.62.2", default-features = false, features = ["Win32_System_Performance"] }
 
 [profile.release]
 # The UI is event-driven and computationally trivial, so optimize for size rather than peak speed.
