@@ -84,6 +84,13 @@ pub struct SleepForensicsSnapshot {
     pub recent_sessions: Vec<SleepSession>,
     pub guardian: GuardianActivity,
     pub wake_diagnostics: WakeDiagnostics,
+    /// Power-Troubleshooter import performed before aggregation. `None` means
+    /// either no import was requested (the deterministic aggregation entry
+    /// point) or the importer is unsupported on this platform, not that zero
+    /// events were examined; `event_import_error` preserves infrastructure
+    /// failure without discarding the already durable live journal.
+    pub event_import: Option<crate::sleepevents::EventImportReport>,
+    pub event_import_error: Option<String>,
     pub loaded_unix_ms: i64,
 }
 
@@ -190,11 +197,48 @@ pub fn guardian_activity(
     activity
 }
 
-/// Load and aggregate everything the sleep UI needs. This is synchronous by
-/// design and therefore belongs on a worker thread; it may invoke several
-/// read-only `powercfg` subprocesses on Windows.
+/// Load and aggregate everything the sleep UI needs, without querying the
+/// operating-system event log. Keeping this entry point pure with respect to
+/// the host event service makes journal aggregation deterministic in tests and
+/// prevents every synthetic fixture from spawning a real `wevtutil` process.
 pub fn load_snapshot(path: impl AsRef<Path>) -> Result<SleepForensicsSnapshot, String> {
-    let journal = SleepJournal::load(path)?;
+    load_snapshot_impl(path, false)
+}
+
+/// Load the UI snapshot after first importing recent Power-Troubleshooter
+/// history. This is the explicit OS boundary used by the application's worker
+/// thread; import failure must not discard live endpoints that are already
+/// durable in the journal. It is synchronous and may invoke several read-only
+/// subprocesses on Windows, so it must never run on the UI thread.
+pub fn load_snapshot_with_event_import(
+    path: impl AsRef<Path>,
+) -> Result<SleepForensicsSnapshot, String> {
+    load_snapshot_impl(path, true)
+}
+
+fn load_snapshot_impl(
+    path: impl AsRef<Path>,
+    import_events: bool,
+) -> Result<SleepForensicsSnapshot, String> {
+    let mut journal = SleepJournal::load(path)?;
+
+    // Event-log history is imported only when the application explicitly asks
+    // for it. Composite dedupe makes repeated UI refreshes idempotent.
+    #[cfg(windows)]
+    let (event_import, event_import_error) = if import_events {
+        match crate::sleepevents::import_recent_sessions(&mut journal, 50) {
+            Ok(report) => (Some(report), None),
+            Err(err) => (None, Some(err)),
+        }
+    } else {
+        (None, None)
+    };
+    #[cfg(not(windows))]
+    let (event_import, event_import_error) = {
+        let _ = import_events;
+        (None, None)
+    };
+
     let sessions = journal.sessions();
     let sleep_sessions: Vec<SleepSession> = sessions
         .iter()
@@ -224,6 +268,8 @@ pub fn load_snapshot(path: impl AsRef<Path>) -> Result<SleepForensicsSnapshot, S
         recent_sessions,
         guardian,
         wake_diagnostics: collect_wake_diagnostics(),
+        event_import,
+        event_import_error,
         loaded_unix_ms: unix_time_ms(),
     })
 }

@@ -1138,6 +1138,20 @@ impl PowerModeApp {
                             snapshot.sessions_total,
                             snapshot.malformed_lines
                         ));
+                        if let Some(import) = snapshot.event_import {
+                            crate::logging::log_line(&format!(
+                                "power-troubleshooter import: parsed={} malformed={} appended={} duplicates={}",
+                                import.parsed_events,
+                                import.malformed_events,
+                                import.appended,
+                                import.duplicates
+                            ));
+                        }
+                        if let Some(err) = snapshot.event_import_error.as_deref() {
+                            crate::logging::log_line(&format!(
+                                "power-troubleshooter import unavailable; existing journal retained: {err}"
+                            ));
+                        }
                         self.sleep_snapshot = Some(snapshot);
                         self.sleep_snapshot_error = None;
                     }
@@ -1819,7 +1833,7 @@ impl PowerModeApp {
             .name("power-mode-sleep-forensics".to_owned())
             .spawn(move || {
                 let started = Instant::now();
-                let result = crate::sleepforensics::load_snapshot(journal_path);
+                let result = crate::sleepforensics::load_snapshot_with_event_import(journal_path);
                 let elapsed = started.elapsed();
                 let _ = tx.send(BackendEvent::SleepForensicsFinished { result, elapsed });
                 egui_ctx.request_repaint();
