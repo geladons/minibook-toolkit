@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReportOutcome {
     Generated { path: PathBuf },
-    SkippedUnsupported { reason: String },
+    /// Stable machine-readable unsupported outcome. Explanation is localized
+    /// by the UI rather than baked into backend data as English prose.
+    SkippedUnsupported,
     Failed { error: String },
 }
 
@@ -169,9 +171,7 @@ pub fn generate_detailed_reports(
             Err(error) => ReportOutcome::Failed { error },
         }
     } else {
-        ReportOutcome::SkippedUnsupported {
-            reason: "Sleep Study is a Modern Standby (S0 Low Power Idle) report; this machine does not advertise that capability".to_owned(),
-        }
+        ReportOutcome::SkippedUnsupported
     };
 
     let mut energy = match generate_one("/energy", &energy_path, &["/duration", "5"]) {
@@ -262,7 +262,7 @@ pub fn generate_detailed_reports(
 pub fn outcome_summary(outcome: &ReportOutcome) -> String {
     match outcome {
         ReportOutcome::Generated { path } => format!("generated:{}", path.display()),
-        ReportOutcome::SkippedUnsupported { reason } => format!("skipped:{reason}"),
+        ReportOutcome::SkippedUnsupported => "skipped:unsupported".to_owned(),
         ReportOutcome::Failed { error } => format!("failed:{error}"),
     }
 }
@@ -286,13 +286,7 @@ mod tests {
             path: PathBuf::from("x.html"),
         };
         assert_eq!(generated.generated_path(), Some(Path::new("x.html")));
-        assert_eq!(
-            ReportOutcome::SkippedUnsupported {
-                reason: "no".to_owned()
-            }
-            .generated_path(),
-            None
-        );
+        assert_eq!(ReportOutcome::SkippedUnsupported.generated_path(), None);
         assert_eq!(
             ReportOutcome::Failed {
                 error: "bad".to_owned()

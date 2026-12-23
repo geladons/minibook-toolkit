@@ -1337,9 +1337,10 @@ fn report_outcome_text(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string()),
-        crate::sleepreport::ReportOutcome::SkippedUnsupported { reason } => {
-            format!("{} — {reason}", strings.settings_sleep_report_skipped)
-        }
+        crate::sleepreport::ReportOutcome::SkippedUnsupported => format!(
+            "{} — {}",
+            strings.settings_sleep_report_skipped, strings.settings_sleep_report_sleepstudy_unsupported
+        ),
         crate::sleepreport::ReportOutcome::Failed { error } => {
             format!("{} — {error}", strings.settings_sleep_report_failed)
         }
