@@ -44,6 +44,14 @@ pub enum RemediationOperation {
     /// Restore the exact pre-write registry state. `None` means the value did
     /// not exist originally and is deleted; `Some(value)` restores that DWORD.
     AoAcOverrideRestore(Option<u32>),
+    /// Generate read-only powercfg HTML diagnostics inside the job's own
+    /// directory. Only booleans and the parent-generated numeric nonce cross
+    /// the elevation boundary — never an arbitrary output path.
+    GenerateDetailedReports {
+        sleepstudy: bool,
+        energy: bool,
+        nonce: i64,
+    },
 }
 
 /// Product-facing remediation areas. Keeping this separate from the closed
@@ -83,6 +91,7 @@ impl RemediationOperation {
             Self::FastStartupOff => "fast_startup_off",
             Self::AoAcOverrideApply => "aoac_override_apply",
             Self::AoAcOverrideRestore(_) => "aoac_override_restore",
+            Self::GenerateDetailedReports { .. } => "generate_detailed_reports",
         }
     }
 }
@@ -128,14 +137,27 @@ fn read_key_value_file(path: &Path) -> Result<std::collections::BTreeMap<String,
 
 fn operation_pairs(operation: RemediationOperation) -> Vec<(String, String)> {
     let mut pairs = vec![("operation".to_owned(), operation.stable_label().to_owned())];
-    if let RemediationOperation::AoAcOverrideRestore(value) = operation {
-        pairs.push((
+    match operation {
+        RemediationOperation::AoAcOverrideRestore(value) => pairs.push((
             "aoac_restore".to_owned(),
             match value {
                 Some(value) => format!("value:{value}"),
                 None => "absent".to_owned(),
             },
-        ));
+        )),
+        RemediationOperation::GenerateDetailedReports {
+            sleepstudy,
+            energy,
+            nonce,
+        } => {
+            pairs.push((
+                "report_sleepstudy".to_owned(),
+                (sleepstudy as u32).to_string(),
+            ));
+            pairs.push(("report_energy".to_owned(), (energy as u32).to_string()));
+            pairs.push(("report_nonce".to_owned(), nonce.to_string()));
+        }
+        _ => {}
     }
     pairs
 }
@@ -152,6 +174,29 @@ fn parse_operation(
         "fast_startup_on" => Ok(RemediationOperation::FastStartupOn),
         "fast_startup_off" => Ok(RemediationOperation::FastStartupOff),
         "aoac_override_apply" => Ok(RemediationOperation::AoAcOverrideApply),
+        "generate_detailed_reports" => {
+            let parse_flag = |key: &str| -> Result<bool, String> {
+                match values.get(key).map(String::as_str) {
+                    Some("1") => Ok(true),
+                    Some("0") => Ok(false),
+                    other => Err(format!("invalid {key} flag {other:?}")),
+                }
+            };
+            let nonce_text = values
+                .get("report_nonce")
+                .ok_or_else(|| "report job missing report_nonce line".to_owned())?;
+            let nonce = nonce_text
+                .parse::<i64>()
+                .map_err(|err| format!("parse report_nonce {nonce_text:?}: {err}"))?;
+            if nonce <= 0 {
+                return Err(format!("invalid nonpositive report_nonce {nonce}"));
+            }
+            Ok(RemediationOperation::GenerateDetailedReports {
+                sleepstudy: parse_flag("report_sleepstudy")?,
+                energy: parse_flag("report_energy")?,
+                nonce,
+            })
+        }
         "aoac_override_restore" => {
             let restore = values
                 .get("aoac_restore")
@@ -183,13 +228,31 @@ pub fn write_job_file(
     write_key_value_file(job_path, &pairs)
 }
 
+fn result_path_for_job(job_path: &Path) -> PathBuf {
+    job_path.with_extension("result")
+}
+
 fn read_job_file(job_path: &Path) -> Result<(RemediationOperation, PathBuf), String> {
     let values = read_key_value_file(job_path)?;
     let operation = parse_operation(&values)?;
     let result = values
         .get("result")
         .ok_or_else(|| "helper job missing result line".to_owned())?;
-    Ok((operation, PathBuf::from(result)))
+    let result = PathBuf::from(result);
+    // The result path is protocol-derived, not job-controlled. Keeping the
+    // line in the file makes the contract explicit, but the elevated helper
+    // refuses any redirection: otherwise a writable job file could become an
+    // arbitrary privileged file-write primitive even though operations are
+    // closed.
+    let expected = result_path_for_job(job_path);
+    if result != expected {
+        return Err(format!(
+            "helper job result path {} does not match derived {}",
+            result.display(),
+            expected.display()
+        ));
+    }
+    Ok((operation, result))
 }
 
 fn write_terminal_result(
@@ -326,6 +389,9 @@ pub fn availability(
         // hardware support: even after a firmware/capability change the exact
         // registry restore remains meaningful.
         RemediationOperation::AoAcOverrideRestore(_) => OperationAvailability::Available,
+        // Report generation is an internal helper operation, not a settings
+        // remediation row; availability is therefore trivial here.
+        RemediationOperation::GenerateDetailedReports { .. } => OperationAvailability::Available,
     }
 }
 
@@ -378,6 +444,9 @@ pub fn prepare_operation(
         RemediationOperation::AoAcOverrideRestore(_) => Err(
             "rollback operations already carry their exact original; no fresh capture is needed"
                 .to_owned(),
+        ),
+        RemediationOperation::GenerateDetailedReports { .. } => Err(
+            "report generation is not a state-changing remediation and needs no backup".to_owned(),
         ),
     }
 }
@@ -554,6 +623,10 @@ fn verify_operation(operation: RemediationOperation) -> Result<String, String> {
                 ))
             }
         }
+        RemediationOperation::GenerateDetailedReports { .. } => Err(
+            "detailed report generation is verified by output-file presence, not registry state"
+                .to_owned(),
+        ),
     }
 }
 
@@ -572,6 +645,11 @@ pub fn perform_operation(operation: RemediationOperation) -> Result<String, Stri
         RemediationOperation::FastStartupOff => write_hiberboot(false)?,
         RemediationOperation::AoAcOverrideApply => write_aoac_override(Some(0))?,
         RemediationOperation::AoAcOverrideRestore(original) => write_aoac_override(original)?,
+        RemediationOperation::GenerateDetailedReports { .. } => {
+            return Err(
+                "detailed report generation requires the helper job directory context".to_owned(),
+            )
+        }
     }
     verify_operation(operation)
 }
@@ -580,6 +658,76 @@ pub fn perform_operation(operation: RemediationOperation) -> Result<String, Stri
 pub fn perform_operation(operation: RemediationOperation) -> Result<String, String> {
     let _ = operation;
     Err("sleep remediation operations are implemented only on Windows".to_owned())
+}
+
+fn detailed_report_paths(dir: &Path, nonce: i64) -> (PathBuf, PathBuf) {
+    (
+        dir.join(format!("sleepstudy-{nonce}.html")),
+        dir.join(format!("energy-{nonce}.html")),
+    )
+}
+
+#[cfg(windows)]
+fn generate_report_file(kind: &str, path: &Path, extra: &[&str]) -> Result<(), String> {
+    let path_text = path.display().to_string();
+    let mut args = vec![kind, "/output", path_text.as_str()];
+    args.extend(extra.iter().copied());
+    run_powercfg(&args)?;
+    if path.is_file() {
+        Ok(())
+    } else {
+        Err(format!(
+            "powercfg {kind} returned success but did not create {}",
+            path.display()
+        ))
+    }
+}
+
+/// Report generation inside the elevated helper. Output names derive only
+/// from the validated numeric nonce and the job directory, so job-file content
+/// cannot redirect privileged writes outside the user-selected report area.
+#[cfg(windows)]
+fn perform_detailed_reports_in_dir(
+    output_dir: &Path,
+    sleepstudy: bool,
+    energy: bool,
+    nonce: i64,
+) -> Result<String, String> {
+    let (sleepstudy_path, energy_path) = detailed_report_paths(output_dir, nonce);
+    let mut generated = Vec::new();
+    let mut errors = Vec::new();
+    if sleepstudy {
+        match generate_report_file("/sleepstudy", &sleepstudy_path, &[]) {
+            Ok(()) => generated.push(sleepstudy_path.display().to_string()),
+            Err(err) => errors.push(format!("sleepstudy: {err}")),
+        }
+    }
+    if energy {
+        match generate_report_file("/energy", &energy_path, &["/duration", "5"]) {
+            Ok(()) => generated.push(energy_path.display().to_string()),
+            Err(err) => errors.push(format!("energy: {err}")),
+        }
+    }
+    if errors.is_empty() {
+        Ok(if generated.is_empty() {
+            "no detailed reports requested".to_owned()
+        } else {
+            format!("generated {} report file(s)", generated.len())
+        })
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+#[cfg(not(windows))]
+fn perform_detailed_reports_in_dir(
+    output_dir: &Path,
+    sleepstudy: bool,
+    energy: bool,
+    nonce: i64,
+) -> Result<String, String> {
+    let _ = (output_dir, sleepstudy, energy, nonce);
+    Err("powercfg detailed reports exist only on Windows".to_owned())
 }
 
 /// Entry point of the elevated helper copy. Like the ThrottleStop helper this
@@ -594,7 +742,22 @@ pub fn run_helper_cli(job_path: &Path) -> i32 {
     };
     write_terminal_result(&result_path, "running", operation, "helper started", false);
 
-    match perform_operation(operation) {
+    let outcome = match operation {
+        RemediationOperation::GenerateDetailedReports {
+            sleepstudy,
+            energy,
+            nonce,
+        } => {
+            let output_dir = job_path
+                .parent()
+                .ok_or_else(|| "helper job path has no parent directory".to_owned());
+            output_dir
+                .and_then(|dir| perform_detailed_reports_in_dir(dir, sleepstudy, energy, nonce))
+        }
+        other => perform_operation(other),
+    };
+
+    match outcome {
         Ok(detail) => {
             write_terminal_result(&result_path, "ok", operation, &detail, true);
             0
@@ -686,7 +849,7 @@ pub fn launch_elevated_helper(job_path: &Path) -> Result<(), String> {
 /// consent and registry/powercfg verification are intentionally synchronous.
 #[cfg(windows)]
 pub fn run_with_elevation(operation: RemediationOperation) -> Result<RemediationReport, String> {
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -703,26 +866,36 @@ pub fn run_with_elevation(operation: RemediationOperation) -> Result<Remediation
         return Err(err);
     }
 
+    wait_for_helper_result(&job_path, &result_path)
+}
+
+#[cfg(windows)]
+fn wait_for_helper_result(
+    job_path: &Path,
+    result_path: &Path,
+) -> Result<RemediationReport, String> {
+    use std::time::{Duration, Instant};
+
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         if result_path.exists() {
-            match parse_terminal_result(&result_path) {
+            match parse_terminal_result(result_path) {
                 Ok(Some(outcome)) => {
-                    let _ = fs::remove_file(&job_path);
-                    let _ = fs::remove_file(&result_path);
+                    let _ = fs::remove_file(job_path);
+                    let _ = fs::remove_file(result_path);
                     return outcome;
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    let _ = fs::remove_file(&job_path);
-                    let _ = fs::remove_file(&result_path);
+                    let _ = fs::remove_file(job_path);
+                    let _ = fs::remove_file(result_path);
                     return Err(err);
                 }
             }
         }
         if Instant::now() >= deadline {
-            let _ = fs::remove_file(&job_path);
-            let _ = fs::remove_file(&result_path);
+            let _ = fs::remove_file(job_path);
+            let _ = fs::remove_file(result_path);
             return Err(
                 "elevated sleep remediation helper did not produce a result within 45 s; it may have failed to start or been closed before completion"
                     .to_owned(),
@@ -730,6 +903,45 @@ pub fn run_with_elevation(operation: RemediationOperation) -> Result<Remediation
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Run only the needed read-only powercfg report generators through the
+/// windowless elevated helper. Output names are numeric-nonce-derived and the
+/// helper writes them strictly beside its job file in `output_dir`.
+#[cfg(windows)]
+pub fn run_detailed_reports_with_elevation(
+    output_dir: &Path,
+    sleepstudy: bool,
+    energy: bool,
+    nonce: i64,
+) -> Result<RemediationReport, String> {
+    std::fs::create_dir_all(output_dir)
+        .map_err(|err| format!("create {}: {err}", output_dir.display()))?;
+    let job_path = output_dir.join(format!("power-mode-report-{nonce}.job"));
+    let result_path = result_path_for_job(&job_path);
+    let operation = RemediationOperation::GenerateDetailedReports {
+        sleepstudy,
+        energy,
+        nonce,
+    };
+    write_job_file(&job_path, &result_path, operation)?;
+    if let Err(err) = launch_elevated_helper(&job_path) {
+        let _ = fs::remove_file(&job_path);
+        let _ = fs::remove_file(&result_path);
+        return Err(err);
+    }
+    wait_for_helper_result(&job_path, &result_path)
+}
+
+#[cfg(not(windows))]
+pub fn run_detailed_reports_with_elevation(
+    output_dir: &Path,
+    sleepstudy: bool,
+    energy: bool,
+    nonce: i64,
+) -> Result<RemediationReport, String> {
+    let _ = (output_dir, sleepstudy, energy, nonce);
+    Err("elevated detailed reports are only implemented on Windows".to_owned())
 }
 
 #[cfg(not(windows))]
@@ -788,8 +1000,8 @@ mod tests {
         );
         let dir = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&dir).unwrap();
-        let job = dir.join("job");
-        let result = dir.join("result");
+        let job = dir.join("job.job");
+        let result = result_path_for_job(&job);
         write_job_file(
             &job,
             &result,
@@ -802,6 +1014,43 @@ mod tests {
             RemediationOperation::AoAcOverrideRestore(Some(42))
         );
         assert_eq!(parsed.1, result);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_operation_roundtrip_preserves_flags_and_nonce() {
+        let operation = RemediationOperation::GenerateDetailedReports {
+            sleepstudy: true,
+            energy: false,
+            nonce: 12345,
+        };
+        let mut values = std::collections::BTreeMap::new();
+        for (key, value) in operation_pairs(operation) {
+            values.insert(key, value);
+        }
+        assert_eq!(parse_operation(&values), Ok(operation));
+    }
+
+    #[test]
+    fn redirected_result_path_is_rejected() {
+        let unique = format!(
+            "power-mode-remediation-redirection-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let job = dir.join("job.job");
+        write_job_file(
+            &job,
+            &dir.join("attacker-controlled-result"),
+            RemediationOperation::FastStartupOff,
+        )
+        .unwrap();
+        assert!(read_job_file(&job).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

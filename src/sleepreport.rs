@@ -160,10 +160,10 @@ pub fn generate_detailed_reports(
         .map_err(|err| format!("create {}: {err}", output_dir.display()))?;
     let (sleepstudy_path, energy_path) = report_paths(&output_dir, nonce);
 
-    let sleepstudy = if sleepstudy_expected {
+    let mut sleepstudy = if sleepstudy_expected {
         match generate_one("/sleepstudy", &sleepstudy_path, &[]) {
             Ok(()) => ReportOutcome::Generated {
-                path: sleepstudy_path,
+                path: sleepstudy_path.clone(),
             },
             Err(error) => ReportOutcome::Failed { error },
         }
@@ -173,10 +173,57 @@ pub fn generate_detailed_reports(
         }
     };
 
-    let energy = match generate_one("/energy", &energy_path, &["/duration", "5"]) {
-        Ok(()) => ReportOutcome::Generated { path: energy_path },
+    let mut energy = match generate_one("/energy", &energy_path, &["/duration", "5"]) {
+        Ok(()) => ReportOutcome::Generated {
+            path: energy_path.clone(),
+        },
         Err(error) => ReportOutcome::Failed { error },
     };
+
+    // powercfg's report generation may need administrative ETW privileges on
+    // some Windows builds while succeeding unelevated on others. Try the cheap
+    // unelevated path first; only an actual failure asks for consent. The
+    // elevated helper is power-mode itself (GUI subsystem, no console flash)
+    // and receives no caller-controlled output path.
+    #[cfg(windows)]
+    {
+        let retry_sleepstudy =
+            sleepstudy_expected && matches!(sleepstudy, ReportOutcome::Failed { .. });
+        let retry_energy = matches!(energy, ReportOutcome::Failed { .. });
+        if retry_sleepstudy || retry_energy {
+            match crate::sleepremediate::run_detailed_reports_with_elevation(
+                &output_dir,
+                retry_sleepstudy,
+                retry_energy,
+                nonce,
+            ) {
+                Ok(_) => {
+                    if retry_sleepstudy && sleepstudy_path.is_file() {
+                        sleepstudy = ReportOutcome::Generated {
+                            path: sleepstudy_path.clone(),
+                        };
+                    }
+                    if retry_energy && energy_path.is_file() {
+                        energy = ReportOutcome::Generated {
+                            path: energy_path.clone(),
+                        };
+                    }
+                }
+                Err(err) => {
+                    if let ReportOutcome::Failed { error } = &mut sleepstudy {
+                        if retry_sleepstudy {
+                            error.push_str(&format!("; elevated retry: {err}"));
+                        }
+                    }
+                    if let ReportOutcome::Failed { error } = &mut energy {
+                        if retry_energy {
+                            error.push_str(&format!("; elevated retry: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut opened = Vec::new();
     let mut open_errors = Vec::new();
