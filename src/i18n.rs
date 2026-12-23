@@ -202,6 +202,10 @@ pub struct Strings {
     // -- sleep/battery guardian settings (round 8) -------------------------------
     pub settings_sleep_intro: &'static str,
     pub settings_sleep_data_note: &'static str,
+    pub settings_sleep_weighted_average: &'static str,
+    pub settings_sleep_included_sessions: &'static str,
+    pub settings_sleep_no_measured_drop: &'static str,
+    pub settings_sleep_quantization_note: &'static str,
     pub settings_sleep_hardware_limits: &'static str,
     pub settings_sleep_thresholds_header: &'static str,
     pub settings_sleep_ac_label: &'static str,
@@ -454,6 +458,10 @@ pub const EN: Strings = Strings {
 
     settings_sleep_intro: "Measure sleep drain and optionally escalate long sleep into hibernation. Measurements come from real sleep sessions; estimates are labeled as estimates.",
     settings_sleep_data_note: "Sleep Study is a Modern Standby report. This machine's classic-S3 configuration may legitimately have no Sleep Study data; the Energy report is still generated when requested.",
+    settings_sleep_weighted_average: "Weighted drain",
+    settings_sleep_included_sessions: "included sessions",
+    settings_sleep_no_measured_drop: "unchanged endpoints",
+    settings_sleep_quantization_note: "Unchanged capacity endpoints are quantization-limited evidence; they do not prove zero drain.",
     settings_sleep_hardware_limits: "Hardware boundaries: battery drain while fully shut down and 12 V-only charging are hardware/platform behavior. power-mode can measure and explain them honestly, but software cannot repair them.",
     settings_sleep_thresholds_header: "Automatic hibernation guardian",
     settings_sleep_ac_label: "When plugged in, hibernate after",
@@ -698,6 +706,10 @@ pub const RU: Strings = Strings {
 
     settings_sleep_intro: "Измерение разряда во сне и необязательная эскалация долгого сна в гибернацию. Используются только реальные сессии сна; оценки явно подписаны как оценки.",
     settings_sleep_data_note: "Sleep Study — отчёт для Modern Standby. На этой машине с классическим S3 отсутствие данных Sleep Study может быть нормой; отчёт Energy всё равно создаётся по запросу.",
+    settings_sleep_weighted_average: "Взвешенный разряд",
+    settings_sleep_included_sessions: "учтённые сессии",
+    settings_sleep_no_measured_drop: "неизменные точки",
+    settings_sleep_quantization_note: "Неизменные значения ёмкости ограничены квантованием датчика; они не доказывают нулевой разряд.",
     settings_sleep_hardware_limits: "Аппаратные границы: разряд при полном выключении и зарядка только от 12 В — поведение оборудования и платформы. power-mode может честно измерить и объяснить это, но программно исправить нельзя.",
     settings_sleep_thresholds_header: "Страж автоматической гибернации",
     settings_sleep_ac_label: "От сети переводить в гибернацию через",

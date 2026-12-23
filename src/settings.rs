@@ -654,6 +654,31 @@ impl PowerModeApp {
         let snapshot = self.sleep_snapshot.clone();
         let remediation_busy = self.sleep_remediation_in_progress.is_some();
 
+        if let Some(snapshot) = snapshot.as_ref() {
+            let average = snapshot
+                .stats
+                .weighted_percent_per_hour
+                .map(|value| format!("{value:.2}%/h"))
+                .unwrap_or_else(|| strings.panel_sleep_average_unknown.to_owned());
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {average} · {}: {}/{} · {}: {}",
+                    strings.settings_sleep_weighted_average,
+                    strings.settings_sleep_included_sessions,
+                    snapshot.stats.included_sessions,
+                    snapshot.stats.total_sessions,
+                    strings.settings_sleep_no_measured_drop,
+                    snapshot.stats.no_measured_drop_sessions
+                ))
+                .size(11.0)
+                .color(theme::text_primary()),
+            );
+            if snapshot.stats.no_measured_drop_sessions > 0 {
+                caption(ui, strings.settings_sleep_quantization_note);
+            }
+            ui.add_space(8.0);
+        }
+
         // --- guardian thresholds ------------------------------------------------
         subheading(ui, strings.settings_sleep_thresholds_header);
         for ac_branch in [true, false] {
