@@ -202,34 +202,35 @@ pub fn generate_detailed_reports(
             if retry_energy {
                 let _ = std::fs::remove_file(&energy_path);
             }
-            match crate::sleepremediate::run_detailed_reports_with_elevation(
+            let elevated_result = crate::sleepremediate::run_detailed_reports_with_elevation(
                 &output_dir,
                 retry_sleepstudy,
                 retry_energy,
                 nonce,
-            ) {
-                Ok(_) => {
-                    if retry_sleepstudy && sleepstudy_path.is_file() {
-                        sleepstudy = ReportOutcome::Generated {
-                            path: sleepstudy_path.clone(),
-                        };
-                    }
-                    if retry_energy && energy_path.is_file() {
-                        energy = ReportOutcome::Generated {
-                            path: energy_path.clone(),
-                        };
+            );
+            // File presence is the real success boundary. The helper returns
+            // Err when either requested report fails, but it may still have
+            // generated the other one; recognize that partial success instead
+            // of leaving a valid HTML report hidden behind a failure string.
+            if retry_sleepstudy && sleepstudy_path.is_file() {
+                sleepstudy = ReportOutcome::Generated {
+                    path: sleepstudy_path.clone(),
+                };
+            }
+            if retry_energy && energy_path.is_file() {
+                energy = ReportOutcome::Generated {
+                    path: energy_path.clone(),
+                };
+            }
+            if let Err(err) = elevated_result {
+                if let ReportOutcome::Failed { error } = &mut sleepstudy {
+                    if retry_sleepstudy {
+                        error.push_str(&format!("; elevated retry: {err}"));
                     }
                 }
-                Err(err) => {
-                    if let ReportOutcome::Failed { error } = &mut sleepstudy {
-                        if retry_sleepstudy {
-                            error.push_str(&format!("; elevated retry: {err}"));
-                        }
-                    }
-                    if let ReportOutcome::Failed { error } = &mut energy {
-                        if retry_energy {
-                            error.push_str(&format!("; elevated retry: {err}"));
-                        }
+                if let ReportOutcome::Failed { error } = &mut energy {
+                    if retry_energy {
+                        error.push_str(&format!("; elevated retry: {err}"));
                     }
                 }
             }
