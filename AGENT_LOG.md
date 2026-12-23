@@ -818,3 +818,18 @@ The first end-to-end escalation rehearsal used a separate safety process whose w
 This contrasts with the validated probe shape in which the timer is re-armed synchronously inside the suspend broadcast. It does not disprove the documented pre-arming model, but on this machine the conservative engineering rule is now explicit: any wake timer that matters must be armed/re-armed inside `PBT_APMSUSPEND`. The guardian already follows that rule. The safety harness was changed to do the same and to survive multiple suspend cycles.
 
 The same rehearsal also showed why exact supply-state telemetry matters: the new session endpoint reported AC=true, so the default AC=never policy correctly did not arm guardian escalation. No guardian timer action occurred; this was policy-correct behavior, not a monitor failure.
+
+## Round 8 — auto-hibernate escalation end-to-end validation (S4 edge path)
+
+A controlled isolated dev instance was run with both escalation thresholds temporarily set to one minute. RTCWAKE DC was temporarily enabled for the rehearsal and then restored to its original value 0; the safety harness and dev instance were killed afterward. Only the production instance remained running.
+
+Measured sequence:
+
+1. Direct hibernation began at live-session timestamp `1797992293801`. The guardian synchronously armed its process-local timer in `PBT_APMSUSPEND` for `1797992353801` (+60 s).
+2. The machine resumed at `1797992373953` (hibernate boot/read overhead included). Power-Troubleshooter event 11987 is unambiguous: `TargetState=5`, `EffectiveState=5`, `WakeSourceType=8`, `WakeSourceText=power-mode.exe`, `WakeTimerOwner=...\target\debug\power-mode.exe`.
+3. The decision worker waited its grace window, matched the event endpoints, additionally had direct waiter-thread evidence, and wrote a durable `guardian_decision` record: `action=rehibernate_requested`, `reason=preserve_hibernate_intent`, `wake_evidence=our_timer`, `previous_power_state=hibernate`.
+4. The worker initiated hibernation. The next suspend broadcast logged `escalation timer intentionally not armed`; the second hibernate event (12027) had no wake timer owner. There was no sleep→wake→hibernate→wake loop. This is the exact crash/loop mitigation required after the earlier proof that user-mode cannot distinguish S3 from S4 when arming.
+
+What this validates: synchronous arming in the broadcast, wake from S4 at the configured deadline, event-log classification, waiter evidence, durable decision journaling, hibernation through the product `sleepcontrol` path, and one-shot suppression. The normal S3 `deadline_elapsed_unattended` branch remains validated by pure decision tests plus earlier S3 wake-timer experiments; a full S3 live run is currently obstructed by the production instance's intentionally enabled agent/away mode, which converts ordinary sleep requests. This boundary must be documented honestly.
+
+Harness limitation discovered: the independent safety timer did wake correctly only when re-armed inside suspend; even then the second post-rehibernate wake did not occur at its nominal deadline (manual wake happened later). This does not affect the validated guardian result above because its first wake is independently proven by the event owner, but it reinforces that wake timers are best-effort platform mechanisms rather than precise real-time guarantees.
