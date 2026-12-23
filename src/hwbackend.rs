@@ -65,6 +65,12 @@ struct AccessEcGuard {
     handle: HANDLE,
     acquired: bool,
     preexisting: bool,
+    /// WAIT_ABANDONED means a previous owner died while holding the mutex,
+    /// possibly in the middle of a multi-byte EC sequence. The cooperative
+    /// lock is still acquired honestly, but transaction state before the first
+    /// read is unknown; the read-only path surfaces this as diagnostic fact,
+    /// and any future write path must treat it as a fail-closed precondition.
+    abandoned: bool,
 }
 
 impl AccessEcGuard {
@@ -100,6 +106,7 @@ impl AccessEcGuard {
                 handle,
                 acquired: true,
                 preexisting,
+                abandoned: wait == WAIT_ABANDONED,
             })
         } else {
             unsafe {
@@ -180,6 +187,7 @@ struct EcReadOutcome {
     ec_version_1: Option<u8>,
     ec_version_2: Option<u8>,
     access_ec_mutex_preexisting: bool,
+    access_ec_mutex_abandoned: bool,
 }
 
 fn read_ec_whitelist(
@@ -221,6 +229,7 @@ fn read_ec_whitelist(
         ec_version_1,
         ec_version_2,
         access_ec_mutex_preexisting: guard.preexisting,
+        access_ec_mutex_abandoned: guard.abandoned,
     })
 }
 
@@ -295,6 +304,7 @@ pub struct PawnIoBackend {
     msr_module_error: Option<String>,
     ec_snapshot_error: Option<String>,
     access_ec_mutex_preexisting: Option<bool>,
+    access_ec_mutex_abandoned: Option<bool>,
     initial_ec_snapshot: Option<EcWhitelistSnapshot>,
     ec_qualification: Option<EcQualification>,
     last_runtime_error: Option<String>,
@@ -315,6 +325,7 @@ impl PawnIoBackend {
             msr_module_error: None,
             ec_snapshot_error: None,
             access_ec_mutex_preexisting: None,
+            access_ec_mutex_abandoned: None,
             initial_ec_snapshot: None,
             ec_qualification: None,
             last_runtime_error: None,
@@ -360,6 +371,7 @@ impl PawnIoBackend {
             match read_ec_whitelist(device, true) {
                 Ok(outcome) => {
                     self.access_ec_mutex_preexisting = Some(outcome.access_ec_mutex_preexisting);
+                    self.access_ec_mutex_abandoned = Some(outcome.access_ec_mutex_abandoned);
                     let snapshot = EcWhitelistSnapshot {
                         pwm_period: outcome.runtime.pwm_period,
                         fan_duty_raw: outcome.runtime.fan_duty_raw,
@@ -400,6 +412,7 @@ impl PawnIoBackend {
         match result {
             Ok(outcome) => {
                 self.access_ec_mutex_preexisting = Some(outcome.access_ec_mutex_preexisting);
+                self.access_ec_mutex_abandoned = Some(outcome.access_ec_mutex_abandoned);
                 self.last_runtime_error = None;
                 Ok(outcome)
             }
@@ -698,6 +711,11 @@ impl HardwareBackend for PawnIoBackend {
         } else {
             "EC automatic fan control; read-only telemetry".to_owned()
         };
+        if self.access_ec_mutex_abandoned == Some(true) {
+            detail.push_str(
+                "; Access_EC was inherited abandoned: a previous holder died mid-sequence, pre-read transaction state is unknown",
+            );
+        }
         if let Some(qualification) = &self.ec_qualification {
             if !qualification.warnings.is_empty() {
                 detail.push_str("; warnings: ");

@@ -16,6 +16,7 @@ pub const EC_COMMAND_READ: u8 = 0x80;
 pub const EC_COMMAND_WRITE: u8 = 0x81;
 pub const EC_STATUS_OBF: u8 = 0x01;
 pub const EC_STATUS_IBF: u8 = 0x02;
+pub const EC_STATUS_SCI: u8 = 0x20;
 pub const EC_TRANSACTION_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub type PortIoResult<T> = Result<T, String>;
@@ -76,7 +77,7 @@ fn ec_transaction_with_timeout<P: EcPortIo>(
     loop {
         if start.elapsed() >= timeout {
             let stage = if !command_sent {
-                "waiting for input-buffer-free before command"
+                "waiting for quiescent status before command"
             } else if write_index < write_data.len() {
                 "waiting for input-buffer-free while writing transaction data"
             } else if read_index < read_data.len() {
@@ -90,9 +91,17 @@ fn ec_transaction_with_timeout<P: EcPortIo>(
         let status = port_read(ports, EC_STATUS_COMMAND_PORT)?;
         let input_free = status & EC_STATUS_IBF == 0;
         let output_full = status & EC_STATUS_OBF != 0;
+        let sci_pending = status & EC_STATUS_SCI != 0;
 
         if !command_sent {
-            if input_free {
+            // Never start a transaction while a foreign output byte or a
+            // pending system-control interrupt is visible. Draining another
+            // owner's byte would corrupt both transactions, and interrupting
+            // a query the ACPI driver has not collected yet can desynchronize
+            // the firmware event channel. The byte is left untouched: if the
+            // condition does not clear inside the shared deadline, the whole
+            // transaction fails closed instead.
+            if input_free && !output_full && !sci_pending {
                 port_write(ports, EC_STATUS_COMMAND_PORT, command)?;
                 command_sent = true;
             }
@@ -165,6 +174,8 @@ mod tests {
     struct FakePorts {
         status_reads: usize,
         ibf_clear_after: usize,
+        foreign_obf_until_read: usize,
+        sci_until_read: usize,
         command: Option<u8>,
         data_writes: Vec<u8>,
         response: VecDeque<u8>,
@@ -189,6 +200,17 @@ mod tests {
                     let mut status = 0;
                     if self.status_reads <= self.ibf_clear_after {
                         status |= EC_STATUS_IBF;
+                    }
+                    if self.command.is_none() {
+                        // Foreign/owned noise visible strictly before our
+                        // command: a byte belonging to someone else's
+                        // transaction, or a pending system-control interrupt.
+                        if self.status_reads <= self.foreign_obf_until_read {
+                            status |= EC_STATUS_OBF;
+                        }
+                        if self.status_reads <= self.sci_until_read {
+                            status |= EC_STATUS_SCI;
+                        }
                     }
                     if !self.response.is_empty() && self.command == Some(EC_COMMAND_READ) {
                         status |= EC_STATUS_OBF;
@@ -260,8 +282,71 @@ mod tests {
         assert_eq!(
             result,
             Err(EcTransactionError::Timeout(
-                "waiting for input-buffer-free before command"
+                "waiting for quiescent status before command"
             ))
+        );
+    }
+
+    #[test]
+    fn foreign_output_byte_is_never_drained_and_blocks_fail_closed() {
+        let mut ports = FakePorts {
+            foreign_obf_until_read: usize::MAX,
+            ..FakePorts::responsive(0x5A)
+        };
+        let mut out = [0_u8];
+        let result = ec_transaction_with_timeout(
+            &mut ports,
+            EC_COMMAND_READ,
+            &[0x70],
+            &mut out,
+            Duration::from_millis(2),
+        );
+        assert_eq!(
+            result,
+            Err(EcTransactionError::Timeout(
+                "waiting for quiescent status before command"
+            ))
+        );
+        // The command was never written and no data-port read stole the
+        // foreign byte.
+        assert!(ports.port_writes.is_empty());
+    }
+
+    #[test]
+    fn pending_sci_blocks_command_fail_closed() {
+        let mut ports = FakePorts {
+            sci_until_read: usize::MAX,
+            ..FakePorts::responsive(0x5A)
+        };
+        let mut out = [0_u8];
+        let result = ec_transaction_with_timeout(
+            &mut ports,
+            EC_COMMAND_READ,
+            &[0x70],
+            &mut out,
+            Duration::from_millis(2),
+        );
+        assert_eq!(
+            result,
+            Err(EcTransactionError::Timeout(
+                "waiting for quiescent status before command"
+            ))
+        );
+        assert!(ports.port_writes.is_empty());
+    }
+
+    #[test]
+    fn transient_foreign_noise_clears_and_transaction_proceeds() {
+        let mut ports = FakePorts {
+            foreign_obf_until_read: 2,
+            sci_until_read: 3,
+            ..FakePorts::responsive(0x5A)
+        };
+        let value = ec_read_byte(&mut ports, 0x70).unwrap();
+        assert_eq!(value, 0x5A);
+        assert_eq!(
+            ports.port_writes[0],
+            (EC_STATUS_COMMAND_PORT, EC_COMMAND_READ)
         );
     }
 }
