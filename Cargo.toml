@@ -57,6 +57,11 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Win32_Storage_FileSystem",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_Kernel",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Wdk_System_IO",
+    "Wdk_System_Threading",
 ] }
 # MIT/Apache Windows-service infrastructure. The broker must speak correctly
 # to SCM (including power events), so hand-rolling the service-control
