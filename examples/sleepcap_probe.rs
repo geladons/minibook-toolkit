@@ -15,7 +15,7 @@ fn main() {
     println!("active_scheme: {:?}", caps.active_scheme);
     println!("active_actions: {:?}", caps.active_actions);
     println!("battery_present: {:?}", caps.battery_present);
-    println!("sleepstudy_expected: {}", caps.sleepstudy_expected());
+    println!("sleepstudy_supported: {:?}", caps.sleepstudy_supported());
     println!("aoac_override_relevant: {}", caps.aoac_override_relevant());
     println!(
         "auto_hibernate_blockers: {:?}",

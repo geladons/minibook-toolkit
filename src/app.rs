@@ -2247,10 +2247,10 @@ impl PowerModeApp {
         }
         self.detailed_report_in_progress = true;
         self.detailed_report_result = None;
-        let sleepstudy_expected = self
+        let sleepstudy_support = self
             .sleep_snapshot
             .as_ref()
-            .is_some_and(|snapshot| snapshot.capabilities.sleepstudy_expected());
+            .and_then(|snapshot| snapshot.capabilities.sleepstudy_supported());
         let output_dir = self.sleep_config_dir();
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
@@ -2260,7 +2260,7 @@ impl PowerModeApp {
                 let started = Instant::now();
                 let result = crate::sleepreport::generate_detailed_reports(
                     &output_dir,
-                    sleepstudy_expected,
+                    sleepstudy_support,
                 );
                 let elapsed = started.elapsed();
                 let _ = tx.send(BackendEvent::DetailedSleepReportFinished { result, elapsed });

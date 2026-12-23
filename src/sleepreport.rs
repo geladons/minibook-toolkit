@@ -2,9 +2,11 @@
 //!
 //! `powercfg /sleepstudy` and `/energy` are diagnostic, read-only system
 //! reports. They are generated only after an explicit button click, never as
-//! background polling. Sleep Study is Modern-Standby-only: on classic S3
-//! machines its absence is an expected platform boundary and is reported as
-//! such instead of being retried or hidden.
+//! background polling. Sleep Study is Modern-Standby-only: on machines where
+//! classic capability probing positively proves that S0 Low Power Idle is
+//! unavailable, its absence is an expected platform boundary and is reported
+//! as such. An unknown probe is different: the read-only report is attempted
+//! and powercfg's own success/failure becomes the honest evidence.
 
 use std::path::{Path, PathBuf};
 
@@ -153,9 +155,14 @@ fn open_report(path: &Path) -> Result<(), String> {
 /// unexplained hang; powercfg still performs real kernel power diagnostics.
 /// This function never changes power settings.
 #[cfg_attr(not(windows), allow(unused_mut))]
+/// `sleepstudy_expected` is tri-state evidence rather than a bare boolean:
+/// `Some(true)` means Modern Standby was positively detected, `Some(false)`
+/// means it was positively absent, and `None` means detection itself is
+/// unknown. Unknown still attempts the read-only report instead of claiming
+/// the platform is unsupported.
 pub fn generate_detailed_reports(
     config_dir: &Path,
-    sleepstudy_expected: bool,
+    sleepstudy_expected: Option<bool>,
 ) -> Result<DetailedReportResult, String> {
     let nonce = unix_time_ms();
     let output_dir = config_dir.join("reports");
@@ -163,7 +170,8 @@ pub fn generate_detailed_reports(
         .map_err(|err| format!("create {}: {err}", output_dir.display()))?;
     let (sleepstudy_path, energy_path) = report_paths(&output_dir, nonce);
 
-    let mut sleepstudy = if sleepstudy_expected {
+    let sleepstudy_attempted = sleepstudy_expected != Some(false);
+    let mut sleepstudy = if sleepstudy_attempted {
         match generate_one("/sleepstudy", &sleepstudy_path, &[]) {
             Ok(()) => ReportOutcome::Generated {
                 path: sleepstudy_path.clone(),
@@ -189,7 +197,7 @@ pub fn generate_detailed_reports(
     #[cfg(windows)]
     {
         let retry_sleepstudy =
-            sleepstudy_expected && matches!(sleepstudy, ReportOutcome::Failed { .. });
+            sleepstudy_attempted && matches!(sleepstudy, ReportOutcome::Failed { .. });
         let retry_energy = matches!(energy, ReportOutcome::Failed { .. });
         if retry_sleepstudy || retry_energy {
             // A failed direct powercfg invocation can still leave a partial or

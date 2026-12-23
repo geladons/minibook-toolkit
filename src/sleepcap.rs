@@ -260,11 +260,17 @@ impl SleepCapabilities {
         blockers
     }
 
-    /// `powercfg /sleepstudy` is a Modern Standby report. On classic S3-only
-    /// machines its absence is expected and must be explained, not treated as
-    /// a product failure.
-    pub fn sleepstudy_expected(&self) -> bool {
-        self.modern_standby()
+    /// Tri-state evidence for `powercfg /sleepstudy` support: `Some(true)`
+    /// means S0 Low Power Idle was positively detected, `Some(false)` means it
+    /// was positively absent, and `None` means the probe itself is unknown.
+    /// The distinction matters because unsupported may be explained without a
+    /// report attempt, while unknown must never be relabeled as unsupported.
+    pub fn sleepstudy_supported(&self) -> Option<bool> {
+        match self.states.s0_low_power_idle {
+            CapabilityState::Available => Some(true),
+            CapabilityState::Unavailable => Some(false),
+            CapabilityState::Unknown => None,
+        }
     }
 
     /// The PlatformAoAcOverride remediation is relevant only on machines that
@@ -826,6 +832,16 @@ mod tests {
             probe_errors: Vec::new(),
             windows_platform: true,
         }
+    }
+
+    #[test]
+    fn sleepstudy_support_is_tri_state_not_a_false_negative() {
+        let mut caps = capable_caps();
+        assert_eq!(caps.sleepstudy_supported(), None);
+        caps.states.s0_low_power_idle = CapabilityState::Unavailable;
+        assert_eq!(caps.sleepstudy_supported(), Some(false));
+        caps.states.s0_low_power_idle = CapabilityState::Available;
+        assert_eq!(caps.sleepstudy_supported(), Some(true));
     }
 
     #[test]
