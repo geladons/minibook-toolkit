@@ -130,6 +130,11 @@ type PowerGetActiveSchemeFn = unsafe extern "system" fn(*mut c_void, *mut *mut G
 type PowerSetUserConfiguredPowerModeFn = unsafe extern "system" fn(*const Guid) -> u32;
 type PowerGetUserConfiguredPowerModeFn = unsafe extern "system" fn(*mut Guid) -> u32;
 type PowerGetEffectiveOverlaySchemeFn = unsafe extern "system" fn(*mut Guid) -> u32;
+/// Win32 `BOOLEAN` is one byte. `SetSuspendState` uses it for all three
+/// parameters and its return value; x64 register passing makes the probe's
+/// integer-shaped experiment work, but the product binding uses the exact
+/// documented width rather than relying on upper-bit behavior.
+type SetSuspendStateFn = unsafe extern "system" fn(u8, u8, u8) -> u8;
 
 #[derive(Clone, Copy)]
 struct PowrprofApi {
@@ -145,6 +150,10 @@ struct PowrprofApi {
     /// readback the independent validator used; round 6 displays it as the
     /// honest effective state (defect D9).
     power_get_effective_overlay_scheme: PowerGetEffectiveOverlaySchemeFn,
+    /// Documented sleep/hibernate entry point. The guardian uses only the
+    /// hibernate path; the runtime binding is centralized here because GNU
+    /// targets cannot link powrprof directly.
+    set_suspend_state: SetSuspendStateFn,
 }
 
 // The table contains only immutable function pointers into a DLL that is never
@@ -214,12 +223,31 @@ fn load_api() -> Result<PowrprofApi, String> {
                 "PowerGetEffectiveOverlayScheme",
                 PowerGetEffectiveOverlaySchemeFn
             ),
+            set_suspend_state: resolve!("SetSuspendState", SetSuspendStateFn),
         })
     }
 }
 
 fn error_result(function: &str, code: u32) -> String {
     format!("{function} failed with error {code} (0x{code:08x})")
+}
+
+/// Invoke the documented `SetSuspendState` export. This function deliberately
+/// does not enable `SeShutdownPrivilege`; privilege preparation is a separate
+/// explicit step in `sleepcontrol` so failure attribution stays precise.
+pub fn set_suspend_state(
+    hibernate: bool,
+    force: bool,
+    disable_wake_events: bool,
+) -> Result<bool, String> {
+    let api = api()?;
+    Ok(unsafe {
+        (api.set_suspend_state)(
+            u8::from(hibernate),
+            u8::from(force),
+            u8::from(disable_wake_events),
+        ) != 0
+    })
 }
 
 /// Set the active legacy power scheme through the documented Win32 API.

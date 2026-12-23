@@ -17,6 +17,7 @@ pub mod power_button;
 pub(crate) mod process;
 pub mod settings;
 pub mod sleepcap;
+pub mod sleepcontrol;
 pub mod sleepevents;
 pub mod sleepguardian;
 pub mod sleepjournal;
