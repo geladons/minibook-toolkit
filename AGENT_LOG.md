@@ -781,3 +781,15 @@ Important parser trap: the event's `SleepDuration` field read `2271` for a 77 s 
 
 - Full Windows suite after journal + event ingestion: **106/106 passed** (10 sleepjournal tests, 7 sleepevents tests included).
 - Linux `cargo check --target x86_64-unknown-linux-gnu`: **clean** immediately after the module addition.
+
+## Round 8 — hibernate/wake-timer loop hazard measured (critical design fact)
+
+Experiment: `examples/waketimer_probe.rs` was extended with an optional hibernate-mode argument and run on AC with a +60 s absolute wake timer. The machine hibernated at Unix `1797985430`, then resumed automatically at `1797985510`; hibernate read/write overhead accounts for the approximately 20 s visible delay after the nominal deadline.
+
+Power-Troubleshooter event 11762 confirms the transition unambiguously:
+
+- `TargetState=5`, `EffectiveState=5` — real hibernate, not S3.
+- `HiberWriteDuration=9289`, `HiberReadDuration=4186`, `HiberPagesWritten=1003343`.
+- `WakeSourceType=8`, `WakeSourceText=waketimer_probe.exe`, full `WakeTimerOwner` path present.
+
+Consequence: a process-local waitable timer armed in the generic `PBT_APMSUSPEND` broadcast **does wake the machine from hibernate too**. Microsoft documentation/user-mode contract does not let applications distinguish sleep from hibernate in that broadcast. Therefore the guardian must treat wake-from-hibernate as an inherent edge case and mitigate it after resume (event-log classification plus bounded re-hibernate), never pretend the edge does not exist. The one-shot timer is consumed, so an infinite hardware loop is avoidable; an unmitigated implementation would still produce an unwanted full wake/boot cycle after manual hibernate.

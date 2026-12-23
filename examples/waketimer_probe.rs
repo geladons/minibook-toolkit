@@ -440,8 +440,12 @@ fn main() {
         .get(3)
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(fast_seconds + 60);
+    let hibernate = args
+        .get(4)
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or(0);
 
-    append_log(&log_path, &format!("waketimer probe start fast={fast_seconds}s fallback={fallback_seconds}s"));
+    append_log(&log_path, &format!("waketimer probe start fast={fast_seconds}s fallback={fallback_seconds}s hibernate={hibernate}"));
     append_log(&log_path, &battery_line());
     match enable_shutdown_privilege() {
         Ok(()) => append_log(&log_path, "SeShutdownPrivilege enabled in process token"),
@@ -467,8 +471,14 @@ fn main() {
     }
 
     std::thread::sleep(Duration::from_secs(2));
-    append_log(&log_path, "calling SetSuspendState(sleep)");
-    match set_suspend_state(0, 0, 0) {
+    append_log(
+        &log_path,
+        &format!(
+            "calling SetSuspendState({})",
+            if hibernate != 0 { "hibernate" } else { "sleep" }
+        ),
+    );
+    match set_suspend_state(hibernate, 0, 0) {
         Ok(sleep_result) => append_log(
             &log_path,
             &format!(
