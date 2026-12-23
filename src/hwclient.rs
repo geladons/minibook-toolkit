@@ -141,6 +141,24 @@ pub fn reset_rapl_to_stock() -> Result<String, HwClientError> {
     }
 }
 
+pub fn set_fan_mode(mode: crate::hwproto::FanModeWire) -> Result<String, HwClientError> {
+    match request(HwRequest::SetFanMode { mode })? {
+        HwResponse::OperationOk { detail } => Ok(detail),
+        _ => Err(HwClientError::UnexpectedResponse),
+    }
+}
+
+/// Supervised fan recovery is deliberately a separate, explicit operation —
+/// the UI must never couple it to a casual click. It is the only path that
+/// may clear foreign or unknown manual ownership, and only after the user
+/// has confirmed no other fan tool is active.
+pub fn supervised_fan_recovery() -> Result<String, HwClientError> {
+    match request(HwRequest::RequestSupervisedFanRecovery)? {
+        HwResponse::OperationOk { detail } => Ok(detail),
+        _ => Err(HwClientError::UnexpectedResponse),
+    }
+}
+
 /// Cheap reachability probe. It still uses the strict versioned protocol;
 /// there is no unversioned side channel even for ping-like behavior.
 pub fn reachable() -> bool {
