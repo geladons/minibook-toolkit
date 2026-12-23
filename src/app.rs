@@ -140,6 +140,24 @@ enum BackendEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SleepRemediationStatusKind {
+    AlreadySatisfied,
+    Completed,
+    Failed,
+}
+
+/// Structured remediation outcome for localized rendering. `detail` is raw
+/// technical evidence from Windows/powercfg and intentionally remains
+/// diagnostic text; the state and area themselves are translated in the UI.
+#[derive(Debug, Clone)]
+pub(crate) struct SleepRemediationUiStatus {
+    pub area: crate::sleepremediate::RemediationArea,
+    pub kind: SleepRemediationStatusKind,
+    pub rollback: bool,
+    pub detail: String,
+}
+
 pub struct PowerModeApp {
     pub(crate) store: ConfigStore,
     backend: Option<Arc<dyn PowerBackend>>,
@@ -191,7 +209,7 @@ pub struct PowerModeApp {
     /// remediation runs at a time: the writes are rare, serialized machine
     /// state transitions, and a single lane makes backup ownership obvious.
     pub(crate) sleep_remediation_in_progress: Option<crate::sleepremediate::RemediationArea>,
-    pub(crate) sleep_remediation_status: Option<String>,
+    pub(crate) sleep_remediation_status: Option<SleepRemediationUiStatus>,
     pub(crate) detailed_report_in_progress: bool,
     pub(crate) detailed_report_result:
         Option<Result<crate::sleepreport::DetailedReportResult, String>>,
@@ -1063,8 +1081,11 @@ impl PowerModeApp {
                     }
                     Err(err) => {
                         crate::logging::log_line(&format!("rtcwake apply failed: {err}"));
-                        self.status_message =
-                            Some(format!("Sleep guardian wake-timer setup failed: {err}"));
+                        let strings = crate::i18n::strings(self.lang);
+                        self.status_message = Some(format!(
+                            "{}: {err}",
+                            strings.status_sleep_guardian_setup_failed
+                        ));
                     }
                 }
                 self.continue_rtcwake_ops_if_needed(thresholds);
@@ -1092,8 +1113,11 @@ impl PowerModeApp {
                     Err(err) => {
                         // Keep the backup for the next startup convergence retry.
                         crate::logging::log_line(&format!("rtcwake restore incomplete: {err}"));
-                        self.status_message =
-                            Some(format!("Sleep guardian wake-timer restore incomplete: {err}"));
+                        let strings = crate::i18n::strings(self.lang);
+                        self.status_message = Some(format!(
+                            "{}: {err}",
+                            strings.status_sleep_guardian_restore_incomplete
+                        ));
                     }
                 }
                 self.save_config();
@@ -1131,10 +1155,12 @@ impl PowerModeApp {
                 match prepared {
                     Ok(crate::sleepremediate::PrepareOutcome::AlreadySatisfied) => {
                         self.sleep_remediation_in_progress = None;
-                        self.sleep_remediation_status = Some(format!(
-                            "{}: already in desired state",
-                            area.stable_label()
-                        ));
+                        self.sleep_remediation_status = Some(SleepRemediationUiStatus {
+                            area,
+                            kind: SleepRemediationStatusKind::AlreadySatisfied,
+                            rollback: false,
+                            detail: String::new(),
+                        });
                         crate::logging::log_line(&format!(
                             "sleep remediation {} unnecessary: desired state already present",
                             area.stable_label()
@@ -1155,16 +1181,22 @@ impl PowerModeApp {
                             self.spawn_sleep_remediation_execution(area, operation, false);
                         } else {
                             self.sleep_remediation_in_progress = None;
-                            self.sleep_remediation_status = Some(format!(
-                                "{}: rollback backup type mismatch; write refused",
-                                area.stable_label()
-                            ));
+                            self.sleep_remediation_status = Some(SleepRemediationUiStatus {
+                                area,
+                                kind: SleepRemediationStatusKind::Failed,
+                                rollback: false,
+                                detail: "rollback backup type mismatch; write refused".to_owned(),
+                            });
                         }
                     }
                     Err(err) => {
                         self.sleep_remediation_in_progress = None;
-                        self.sleep_remediation_status =
-                            Some(format!("{}: probe failed: {err}", area.stable_label()));
+                        self.sleep_remediation_status = Some(SleepRemediationUiStatus {
+                            area,
+                            kind: SleepRemediationStatusKind::Failed,
+                            rollback: false,
+                            detail: format!("probe failed: {err}"),
+                        });
                         crate::logging::log_line(&format!(
                             "sleep remediation {} probe failed: {err}",
                             area.stable_label()
@@ -1197,11 +1229,12 @@ impl PowerModeApp {
                             report.verified,
                             report.detail
                         ));
-                        self.sleep_remediation_status = Some(format!(
-                            "{}: {}",
-                            area.stable_label(),
-                            report.detail
-                        ));
+                        self.sleep_remediation_status = Some(SleepRemediationUiStatus {
+                            area,
+                            kind: SleepRemediationStatusKind::Completed,
+                            rollback,
+                            detail: report.detail.clone(),
+                        });
                         if rollback {
                             // Helper verification is the boundary for clearing:
                             // a failed rollback leaves the original backup in
@@ -1209,10 +1242,11 @@ impl PowerModeApp {
                             self.clear_remediation_backup(area);
                             self.save_config();
                         }
+                        let strings = crate::i18n::strings(self.lang);
                         self.status_message = Some(if rollback {
-                            "Sleep remediation rollback completed".to_owned()
+                            strings.status_sleep_remediation_rollback_completed.to_owned()
                         } else {
-                            "Sleep remediation completed".to_owned()
+                            strings.status_sleep_remediation_completed.to_owned()
                         });
                     }
                     Err(err) => {
@@ -1222,9 +1256,17 @@ impl PowerModeApp {
                             operation.stable_label(),
                             elapsed.as_secs_f64() * 1000.0
                         ));
-                        self.sleep_remediation_status =
-                            Some(format!("{}: {err}", area.stable_label()));
-                        self.status_message = Some(format!("Sleep remediation failed: {err}"));
+                        self.sleep_remediation_status = Some(SleepRemediationUiStatus {
+                            area,
+                            kind: SleepRemediationStatusKind::Failed,
+                            rollback,
+                            detail: err.clone(),
+                        });
+                        let strings = crate::i18n::strings(self.lang);
+                        self.status_message = Some(format!(
+                            "{}: {err}",
+                            strings.status_sleep_remediation_failed
+                        ));
                     }
                 }
                 self.refresh_sleep_snapshot();
@@ -1240,14 +1282,22 @@ impl PowerModeApp {
                             crate::sleepreport::outcome_summary(&report.energy),
                             report.opened.len()
                         ));
-                        self.status_message = Some("Detailed sleep report generated".to_owned());
+                        self.status_message = Some(
+                            crate::i18n::strings(self.lang)
+                                .status_detailed_report_generated
+                                .to_owned(),
+                        );
                     }
                     Err(err) => {
                         crate::logging::log_line(&format!(
                             "detailed sleep report failed after {:.1} ms: {err}",
                             elapsed.as_secs_f64() * 1000.0
                         ));
-                        self.status_message = Some(format!("Detailed sleep report failed: {err}"));
+                        let strings = crate::i18n::strings(self.lang);
+                        self.status_message = Some(format!(
+                            "{}: {err}",
+                            strings.status_detailed_report_failed
+                        ));
                     }
                 }
                 self.detailed_report_result = Some(result);
@@ -1655,8 +1705,11 @@ impl PowerModeApp {
             if let Err(err) = spawn_result {
                 self.rtcwake_op_in_progress = false;
                 crate::logging::log_line(&format!("rtcwake capture worker spawn failed: {err}"));
-                self.status_message =
-                    Some(format!("Sleep guardian wake-timer capture could not start: {err}"));
+                let strings = crate::i18n::strings(self.lang);
+                self.status_message = Some(format!(
+                    "{}: {err}",
+                    strings.status_sleep_guardian_capture_start_failed
+                ));
             }
         }
     }
@@ -1685,8 +1738,11 @@ impl PowerModeApp {
         if let Err(err) = spawn_result {
             self.rtcwake_op_in_progress = false;
             crate::logging::log_line(&format!("rtcwake apply worker spawn failed: {err}"));
-            self.status_message =
-                Some(format!("Sleep guardian wake-timer setup could not start: {err}"));
+            let strings = crate::i18n::strings(self.lang);
+            self.status_message = Some(format!(
+                "{}: {err}",
+                strings.status_sleep_guardian_setup_start_failed
+            ));
         }
     }
 
@@ -1710,8 +1766,11 @@ impl PowerModeApp {
         if let Err(err) = spawn_result {
             self.rtcwake_op_in_progress = false;
             crate::logging::log_line(&format!("rtcwake restore worker spawn failed: {err}"));
-            self.status_message =
-                Some(format!("Sleep guardian wake-timer restore could not start: {err}"));
+            let strings = crate::i18n::strings(self.lang);
+            self.status_message = Some(format!(
+                "{}: {err}",
+                strings.status_sleep_guardian_restore_start_failed
+            ));
         }
     }
 
@@ -1791,11 +1850,15 @@ impl PowerModeApp {
         operation: crate::sleepremediate::RemediationOperation,
     ) {
         if self.sleep_remediation_in_progress.is_some() {
-            self.status_message = Some("Sleep remediation is already in progress".to_owned());
+            self.status_message = Some(
+                crate::i18n::strings(self.lang)
+                    .status_sleep_remediation_in_progress
+                    .to_owned(),
+            );
             return;
         }
         self.sleep_remediation_in_progress = Some(area);
-        self.sleep_remediation_status = Some(format!("{}: probing current state", area.stable_label()));
+        self.sleep_remediation_status = None;
         crate::logging::log_line(&format!(
             "sleep remediation {} ({}) requested; probing before elevation",
             area.stable_label(),
@@ -1818,7 +1881,11 @@ impl PowerModeApp {
         if let Err(err) = spawn_result {
             self.sleep_remediation_in_progress = None;
             crate::logging::log_line(&format!("sleep remediation probe worker spawn failed: {err}"));
-            self.status_message = Some(format!("Sleep remediation could not start: {err}"));
+            let strings = crate::i18n::strings(self.lang);
+            self.status_message = Some(format!(
+                "{}: {err}",
+                strings.status_sleep_remediation_start_failed
+            ));
         }
     }
 
@@ -1907,18 +1974,32 @@ impl PowerModeApp {
         area: crate::sleepremediate::RemediationArea,
     ) {
         if self.sleep_remediation_in_progress.is_some() {
-            self.status_message = Some("Sleep remediation is already in progress".to_owned());
+            self.status_message = Some(
+                crate::i18n::strings(self.lang)
+                    .status_sleep_remediation_in_progress
+                    .to_owned(),
+            );
             return;
         }
         let Some(original) = self.remediation_backup_original(area) else {
-            self.sleep_remediation_status = Some(format!("{}: no rollback backup", area.stable_label()));
+            self.sleep_remediation_status = Some(SleepRemediationUiStatus {
+                area,
+                kind: SleepRemediationStatusKind::Failed,
+                rollback: true,
+                detail: "no rollback backup".to_owned(),
+            });
             return;
         };
         let forward = area.forward_operation();
         let reverse = match crate::sleepremediate::rollback_operation(forward, original) {
             Ok(operation) => operation,
             Err(err) => {
-                self.sleep_remediation_status = Some(format!("{}: {err}", area.stable_label()));
+                self.sleep_remediation_status = Some(SleepRemediationUiStatus {
+                    area,
+                    kind: SleepRemediationStatusKind::Failed,
+                    rollback: true,
+                    detail: err.clone(),
+                });
                 crate::logging::log_line(&format!(
                     "sleep remediation rollback construction failed for {}: {err}",
                     area.stable_label()
@@ -1942,11 +2023,7 @@ impl PowerModeApp {
         rollback: bool,
     ) {
         self.sleep_remediation_in_progress = Some(area);
-        self.sleep_remediation_status = Some(format!(
-            "{}: approve elevation for {}",
-            area.stable_label(),
-            operation.stable_label()
-        ));
+        self.sleep_remediation_status = None;
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
@@ -1967,7 +2044,11 @@ impl PowerModeApp {
         if let Err(err) = spawn_result {
             self.sleep_remediation_in_progress = None;
             crate::logging::log_line(&format!("sleep remediation worker spawn failed: {err}"));
-            self.status_message = Some(format!("Sleep remediation could not start: {err}"));
+            let strings = crate::i18n::strings(self.lang);
+            self.status_message = Some(format!(
+                "{}: {err}",
+                strings.status_sleep_remediation_start_failed
+            ));
         }
     }
 
@@ -1976,7 +2057,11 @@ impl PowerModeApp {
     /// Windows regardless. Everything is read-only diagnostics.
     pub(crate) fn generate_detailed_sleep_report(&mut self) {
         if self.detailed_report_in_progress {
-            self.status_message = Some("Detailed sleep report is already being generated".to_owned());
+            self.status_message = Some(
+                crate::i18n::strings(self.lang)
+                    .status_detailed_report_in_progress
+                    .to_owned(),
+            );
             return;
         }
         self.detailed_report_in_progress = true;

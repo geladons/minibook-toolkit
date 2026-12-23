@@ -9,7 +9,7 @@
 //! Sections: General, Modes, Power button, Agent mode & display, Widget,
 //! ThrottleStop companion, Hooks, About.
 
-use crate::app::PowerModeApp;
+use crate::app::{PowerModeApp, SleepRemediationStatusKind};
 use crate::config::EnergySaverPreference;
 use crate::mode::Mode;
 use crate::power_button::PowerButtonAction;
@@ -886,12 +886,43 @@ impl PowerModeApp {
                     .color(Color32::from_rgb(126, 190, 235)),
             );
         }
-        if let Some(status) = self.sleep_remediation_status.as_deref() {
-            ui.label(
-                egui::RichText::new(status)
-                    .size(10.0)
-                    .color(theme::text_faint()),
-            );
+        if !remediation_busy {
+            if let Some(status) = self.sleep_remediation_status.as_ref() {
+                use crate::sleepremediate::RemediationArea;
+                let area_label = match status.area {
+                    RemediationArea::Hibernate => strings.settings_sleep_hibernation_label,
+                    RemediationArea::FastStartup => strings.settings_sleep_fast_startup_label,
+                    RemediationArea::AoAcOverride => strings.settings_sleep_aoac_label,
+                };
+                let outcome = match status.kind {
+                    SleepRemediationStatusKind::AlreadySatisfied => {
+                        strings.settings_sleep_already_satisfied
+                    }
+                    SleepRemediationStatusKind::Completed => strings.settings_sleep_operation_done,
+                    SleepRemediationStatusKind::Failed => strings.settings_sleep_operation_failed,
+                };
+                let rollback_suffix = if status.rollback {
+                    format!(" ({})", strings.settings_sleep_rollback_state)
+                } else {
+                    String::new()
+                };
+                let color = match status.kind {
+                    SleepRemediationStatusKind::Failed => Color32::from_rgb(232, 100, 100),
+                    _ => theme::text_faint(),
+                };
+                ui.label(
+                    egui::RichText::new(format!("{area_label}: {outcome}{rollback_suffix}"))
+                        .size(10.0)
+                        .color(color),
+                );
+                if !status.detail.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&status.detail)
+                            .size(9.5)
+                            .color(theme::text_faint()),
+                    );
+                }
+            }
         }
         ui.add_space(12.0);
 

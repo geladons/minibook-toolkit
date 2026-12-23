@@ -150,6 +150,7 @@ fn open_report(path: &Path) -> Result<(), String> {
 /// seconds so the action feels like a report command rather than a minute-long
 /// unexplained hang; powercfg still performs real kernel power diagnostics.
 /// This function never changes power settings.
+#[cfg_attr(not(windows), allow(unused_mut))]
 pub fn generate_detailed_reports(
     config_dir: &Path,
     sleepstudy_expected: bool,

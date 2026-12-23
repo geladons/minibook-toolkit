@@ -258,6 +258,7 @@ fn run_powercfg_readonly(args: &[&str]) -> Result<String, String> {
     }
 }
 
+#[cfg(windows)]
 fn condense_powercfg_text(text: &str, max_lines: usize) -> Option<String> {
     let lines: Vec<&str> = text
         .lines()
@@ -535,6 +536,7 @@ mod tests {
         assert_eq!(duration_hours_minutes(2 * 3_600_000 + 14 * 60_000), (2, 14));
     }
 
+    #[cfg(windows)]
     #[test]
     fn condense_powercfg_text_bounds_lines_and_size() {
         let text = (0..30)

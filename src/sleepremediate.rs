@@ -660,6 +660,7 @@ pub fn perform_operation(operation: RemediationOperation) -> Result<String, Stri
     Err("sleep remediation operations are implemented only on Windows".to_owned())
 }
 
+#[cfg(windows)]
 fn detailed_report_paths(dir: &Path, nonce: i64) -> (PathBuf, PathBuf) {
     (
         dir.join(format!("sleepstudy-{nonce}.html")),

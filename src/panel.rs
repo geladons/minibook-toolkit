@@ -731,7 +731,7 @@ impl PowerModeApp {
 
         let Some(snapshot) = self.sleep_snapshot.as_ref() else {
             let text = if let Some(error) = self.sleep_snapshot_error.as_deref() {
-                ellipsize(error, 48)
+                ellipsize(&format!("{}: {error}", strings.settings_sleep_error), 48)
             } else {
                 strings.panel_sleep_loading.to_owned()
             };
