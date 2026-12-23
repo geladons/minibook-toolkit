@@ -20,6 +20,7 @@ pub mod settings;
 pub mod sleepcap;
 pub mod sleepcontrol;
 pub mod sleepevents;
+pub mod sleepforensics;
 pub mod sleepguardian;
 pub mod sleepjournal;
 pub mod sleepmonitor;
