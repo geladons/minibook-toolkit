@@ -1,8 +1,27 @@
 use crate::mode::Mode;
 use crate::power_button::PowerButtonAction;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// Write a complete replacement candidate and flush its data before the
+/// atomic rename. A process crash is already safe without this because the
+/// kernel cache survives the process, but rollback backups must also survive
+/// the abrupt power/reset failures that power software is specifically meant
+/// to recover from.
+fn write_synced(path: &Path, text: &str) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|err| format!("open {} for write: {err}", path.display()))?;
+    file.write_all(text.as_bytes())
+        .map_err(|err| format!("write {}: {err}", path.display()))?;
+    file.sync_data()
+        .map_err(|err| format!("flush {}: {err}", path.display()))
+}
 
 const APP_DIR: &str = "power-mode";
 const CONFIG_FILE: &str = "config.toml";
@@ -530,11 +549,11 @@ impl ConfigStore {
         }
 
         let tmp = self.path.with_extension("toml.tmp");
-        fs::write(&tmp, text).map_err(|err| format!("write {}: {err}", tmp.display()))?;
-        if self.path.exists() {
-            fs::remove_file(&self.path)
-                .map_err(|err| format!("replace {}: {err}", self.path.display()))?;
-        }
+        write_synced(&tmp, &text)?;
+        // Rust's Windows rename uses MoveFileExW with replacement enabled and
+        // Unix rename is naturally atomic when source and target share a
+        // directory. Do not delete the target first: that would create a
+        // crash window in which the entire rollback backup/config is absent.
         fs::rename(&tmp, &self.path)
             .map_err(|err| format!("move {} to {}: {err}", tmp.display(), self.path.display()))
     }
@@ -573,6 +592,34 @@ mod tests {
         assert!(!cfg.show_widget);
         assert!(!cfg.widget_always_on_top);
         assert_eq!(cfg.schema_version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn save_replaces_an_existing_config_without_a_missing_file_window() {
+        let unique = format!(
+            "power-mode-config-save-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let path = dir.join("config.toml");
+        let mut store = ConfigStore {
+            config: Config::default(),
+            path: path.clone(),
+            load_warning: None,
+        };
+        store.save().unwrap();
+        assert!(path.is_file());
+        store.config.hibernate_after_sleep_minutes_dc = 45;
+        store.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.hibernate_after_sleep_minutes_dc, 45);
+        assert!(!dir.join("config.toml.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
