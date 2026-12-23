@@ -644,6 +644,8 @@ impl PowerModeApp {
         caption(ui, strings.settings_sleep_intro);
         ui.add_space(4.0);
         note_box(ui, strings.settings_sleep_data_note);
+        ui.add_space(4.0);
+        note_box(ui, strings.settings_sleep_hardware_limits);
         ui.add_space(8.0);
 
         // Snapshot cloning is deliberate and cheap: at most eight UI sessions
