@@ -25,6 +25,7 @@ pub mod sleepguardian;
 pub mod sleepjournal;
 pub mod sleepmonitor;
 pub mod sleepremediate;
+pub mod sleepreport;
 pub mod sysmon;
 pub mod theme;
 pub mod throttlestop;
