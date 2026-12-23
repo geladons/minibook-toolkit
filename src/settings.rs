@@ -1402,9 +1402,10 @@ fn detailed_sleep_session_line(
         crate::panel::sleep_duration_text(session.duration_ms(), strings),
     ];
     if let Some(measurement) = crate::sleepjournal::assess_drain(session) {
-        parts.push(format!(
-            "{} {:+.1}% ({:+.2}%/h)",
-            strings.panel_sleep_lost, measurement.percent_points, measurement.percent_per_hour
+        parts.push(crate::panel::drain_measurement_text(
+            &measurement,
+            strings,
+            true,
         ));
     } else {
         parts.push(format!("{} —", strings.panel_sleep_lost));

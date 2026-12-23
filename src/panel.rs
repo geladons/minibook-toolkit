@@ -101,6 +101,48 @@ mod tests {
             panel_height_for(status_card_height(false, true), sleep_card_height(2))
         );
     }
+
+    fn measured_session(entry_mwh: u32, exit_mwh: u32) -> crate::sleepjournal::SleepSession {
+        fn endpoint(remaining_mwh: u32) -> crate::sleepjournal::BatteryEndpoint {
+            crate::sleepjournal::BatteryEndpoint {
+                remaining_mwh,
+                max_mwh: 28_880,
+                on_ac: false,
+                charging: false,
+            }
+        }
+        crate::sleepjournal::SleepSession {
+            sleep_unix_ms: 0,
+            wake_unix_ms: 3_600_000,
+            entry_battery: Some(endpoint(entry_mwh)),
+            exit_battery: Some(endpoint(exit_mwh)),
+            provenance: crate::sleepjournal::SessionProvenance::Live,
+            live_session_id: None,
+            automatic_wake: None,
+            event_record_id: None,
+            target_state: Some(4),
+            effective_state: Some(4),
+            wake_source_type: None,
+            wake_source_text: None,
+            wake_timer_owner: None,
+            wake_timer_context: None,
+        }
+    }
+
+    #[test]
+    fn unchanged_capacity_is_not_rendered_as_zero_loss() {
+        let strings = crate::i18n::strings(crate::i18n::Lang::En);
+        let line = sleep_session_line(&measured_session(20_000, 20_000), strings);
+        assert!(line.contains("no measured drop"), "{line}");
+        assert!(!line.contains("+0.0%"), "{line}");
+    }
+
+    #[test]
+    fn measured_charge_keeps_its_negative_sign() {
+        let strings = crate::i18n::strings(crate::i18n::Lang::En);
+        let line = sleep_session_line(&measured_session(20_000, 20_289), strings);
+        assert!(line.contains("lost -1.0%"), "{line}");
+    }
 }
 
 pub const PANEL_VIEWPORT_ID: &str = "panel";
@@ -1032,6 +1074,39 @@ pub(crate) fn wake_source_text(
     }
 }
 
+/// Human-facing drain text shared by the compact panel and detailed settings
+/// rows. The important honesty boundary is centralized here: unchanged
+/// quantized capacity endpoints are not evidence of zero power use and must
+/// never render as a precise `+0.0%` loss. Negative percentage points remain
+/// signed because they truthfully mean charge gained.
+pub(crate) fn drain_measurement_text(
+    measurement: &crate::sleepjournal::DrainMeasurement,
+    strings: &crate::i18n::Strings,
+    include_rate: bool,
+) -> String {
+    match measurement.direction {
+        crate::sleepjournal::DrainDirection::NoMeasuredDrop => {
+            strings.panel_sleep_no_measured_drop.to_owned()
+        }
+        crate::sleepjournal::DrainDirection::Drain
+        | crate::sleepjournal::DrainDirection::Charge => {
+            if include_rate {
+                format!(
+                    "{} {:+.1}% ({:+.2}%/h)",
+                    strings.panel_sleep_lost,
+                    measurement.percent_points,
+                    measurement.percent_per_hour
+                )
+            } else {
+                format!(
+                    "{} {:+.1}%",
+                    strings.panel_sleep_lost, measurement.percent_points
+                )
+            }
+        }
+    }
+}
+
 fn sleep_session_line(
     session: &crate::sleepjournal::SleepSession,
     strings: &crate::i18n::Strings,
@@ -1041,12 +1116,7 @@ fn sleep_session_line(
         sleep_duration_text(session.duration_ms(), strings),
     ];
     if let Some(measurement) = crate::sleepjournal::assess_drain(session) {
-        // Signed percentage points: a negative loss is an honest measurement
-        // of charge gained during the session, not something to clamp away.
-        parts.push(format!(
-            "{} {:+.1}%",
-            strings.panel_sleep_lost, measurement.percent_points
-        ));
+        parts.push(drain_measurement_text(&measurement, strings, false));
     } else {
         parts.push(format!("{} —", strings.panel_sleep_lost));
     }

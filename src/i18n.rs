@@ -159,6 +159,7 @@ pub struct Strings {
     pub panel_sleep_wake_power_mode: &'static str,
     pub panel_sleep_wake_unknown: &'static str,
     pub panel_sleep_lost: &'static str,
+    pub panel_sleep_no_measured_drop: &'static str,
     pub time_h_short: &'static str,
     pub time_min_short: &'static str,
 
@@ -418,6 +419,7 @@ pub const EN: Strings = Strings {
     panel_sleep_wake_power_mode: "power-mode timer",
     panel_sleep_wake_unknown: "unknown wake source",
     panel_sleep_lost: "lost",
+    panel_sleep_no_measured_drop: "no measured drop",
     time_h_short: "h",
     time_min_short: "min",
 
@@ -666,6 +668,7 @@ pub const RU: Strings = Strings {
     panel_sleep_wake_power_mode: "таймер power-mode",
     panel_sleep_wake_unknown: "источник пробуждения неизвестен",
     panel_sleep_lost: "потеряно",
+    panel_sleep_no_measured_drop: "нет измеримой потери",
     time_h_short: "ч",
     time_min_short: "мин",
 
@@ -708,7 +711,7 @@ pub const RU: Strings = Strings {
     settings_sleep_data_note: "Sleep Study — отчёт для Modern Standby. На этой машине с классическим S3 отсутствие данных Sleep Study может быть нормой; отчёт Energy всё равно создаётся по запросу.",
     settings_sleep_weighted_average: "Взвешенный разряд",
     settings_sleep_included_sessions: "учтённые сессии",
-    settings_sleep_no_measured_drop: "неизменные точки",
+    settings_sleep_no_measured_drop: "неизменные отсчёты",
     settings_sleep_quantization_note: "Неизменные значения ёмкости ограничены квантованием датчика; они не доказывают нулевой разряд.",
     settings_sleep_hardware_limits: "Аппаратные границы: разряд при полном выключении и зарядка только от 12 В — поведение оборудования и платформы. power-mode может честно измерить и объяснить это, но программно исправить нельзя.",
     settings_sleep_thresholds_header: "Страж автоматической гибернации",
