@@ -18,6 +18,22 @@ pub const EC_STATUS_OBF: u8 = 0x01;
 pub const EC_STATUS_IBF: u8 = 0x02;
 pub const EC_STATUS_SCI: u8 = 0x20;
 pub const EC_TRANSACTION_TIMEOUT: Duration = Duration::from_millis(500);
+/// Status-poll cadence inside one transaction. This matches the Linux ACPI
+/// EC driver's polling guard (ACPI_EC_UDELAY_POLL = 550 us): live testing on
+/// this machine showed command-byte processing on the order of a millisecond,
+/// and a faster cadence both burns CPU and, more importantly, writes follow-up
+/// bytes before the firmware has finished the previous step often enough to
+/// wedge transactions.
+pub const EC_POLL_INTERVAL: Duration = Duration::from_micros(550);
+/// Bounded whole-transaction retry count. The Linux driver restarts a failed
+/// transaction up to five times because interleaving kernel/firmware traffic
+/// and firmware-internal delays make single attempts genuinely lossy; a fresh
+/// command write is the de-facto transaction reset. power-mode is more
+/// conservative: three attempts, never unbounded.
+pub const EC_MAX_ATTEMPTS: u32 = 3;
+/// Quiet pause between whole-transaction attempts so the firmware can finish
+/// or internally time out whatever state the aborted attempt left behind.
+pub const EC_RETRY_PAUSE: Duration = Duration::from_millis(5);
 
 pub type PortIoResult<T> = Result<T, String>;
 
@@ -120,10 +136,40 @@ fn ec_transaction_with_timeout<P: EcPortIo>(
         }
 
         // The EC normally answers in microseconds, but host drivers are
-        // allowed hundreds of milliseconds. A short sleep avoids a CPU-burning
-        // poll while preserving the strict overall deadline.
-        std::thread::sleep(Duration::from_micros(250));
+        // allowed hundreds of milliseconds. The poll cadence is deliberately
+        // the same order as the Linux driver's guard time; faster polling
+        // measurably wedges this machine's firmware byte-step processing.
+        std::thread::sleep(EC_POLL_INTERVAL);
     }
+}
+
+/// Execute one bounded ACPI EC transaction with the kernel-proven tolerance
+/// pattern: a timed-out transaction is restarted from scratch up to
+/// `EC_MAX_ATTEMPTS` times. Retries apply only to timeouts, never to port
+/// I/O errors or shape violations. The restart writes the command byte anew,
+/// which is the de-facto transaction reset used by the Linux driver; no
+/// output byte is ever drained, so a stuck foreign/late OBF still fails the
+/// operation closed rather than corrupting ownership.
+pub fn ec_transaction_resilient<P: EcPortIo>(
+    ports: &mut P,
+    command: u8,
+    write_data: &[u8],
+    read_data: &mut [u8],
+) -> Result<(), EcTransactionError> {
+    let mut last_timeout: Option<EcTransactionError> = None;
+    for attempt in 1..=EC_MAX_ATTEMPTS {
+        match ec_transaction(ports, command, write_data, read_data) {
+            Ok(()) => return Ok(()),
+            Err(error @ EcTransactionError::Timeout(_)) => {
+                last_timeout = Some(error);
+                if attempt < EC_MAX_ATTEMPTS {
+                    std::thread::sleep(EC_RETRY_PAUSE);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_timeout.expect("at least one attempt always runs"))
 }
 
 /// Execute one bounded ACPI EC transaction. The caller is responsible for
@@ -149,7 +195,7 @@ pub fn ec_read_byte<P: EcPortIo>(
     register: u8,
 ) -> Result<u8, EcTransactionError> {
     let mut out = [0_u8; 1];
-    ec_transaction(ports, EC_COMMAND_READ, &[register], &mut out)?;
+    ec_transaction_resilient(ports, EC_COMMAND_READ, &[register], &mut out)?;
     Ok(out[0])
 }
 
@@ -162,7 +208,7 @@ pub(crate) fn ec_write_byte<P: EcPortIo>(
     register: u8,
     value: u8,
 ) -> Result<(), EcTransactionError> {
-    ec_transaction(ports, EC_COMMAND_WRITE, &[register, value], &mut [])
+    ec_transaction_resilient(ports, EC_COMMAND_WRITE, &[register, value], &mut [])
 }
 
 #[cfg(test)]
@@ -333,6 +379,70 @@ mod tests {
             ))
         );
         assert!(ports.port_writes.is_empty());
+    }
+
+    #[test]
+    fn resilient_retry_survives_wedged_attempts_but_single_attempt_does_not() {
+        // Wedging fake: bytes are accepted exactly like the responsive fake,
+        // but the first `wedges_left` command writes never produce a response
+        // byte, modeling the firmware wedge observed on live hardware. The
+        // retry's fresh command write is the de-facto reset that revives the
+        // transaction.
+        struct WedgingPorts {
+            inner: FakePorts,
+            wedges_left: usize,
+            command_writes: usize,
+        }
+
+        impl EcPortIo for WedgingPorts {
+            fn read_port(&mut self, port: u16) -> PortIoResult<u8> {
+                self.inner.read_port(port)
+            }
+
+            fn write_port(&mut self, port: u16, value: u8) -> PortIoResult<()> {
+                if port == EC_STATUS_COMMAND_PORT && value == EC_COMMAND_READ {
+                    self.command_writes += 1;
+                    if self.wedges_left > 0 {
+                        self.wedges_left -= 1;
+                        self.inner.response.clear();
+                    } else if self.inner.response.is_empty() {
+                        self.inner.response.push_back(0x5A);
+                    }
+                }
+                self.inner.write_port(port, value)
+            }
+        }
+
+        // Negative control: one single-attempt transaction cannot survive a
+        // wedge; it times out fail-closed.
+        let mut ports = WedgingPorts {
+            inner: FakePorts::responsive(0),
+            wedges_left: 1,
+            command_writes: 0,
+        };
+        let mut out = [0_u8];
+        let one = ec_transaction_with_timeout(
+            &mut ports,
+            EC_COMMAND_READ,
+            &[0x70],
+            &mut out,
+            Duration::from_millis(2),
+        );
+        assert!(matches!(one, Err(EcTransactionError::Timeout(_))));
+
+        // Production path: the resilient wrapper retries with fresh command
+        // writes and therefore survives exactly two wedges on the third
+        // attempt. This costs real time because each wedged attempt runs to
+        // the full transaction deadline; that cost is the honest price of the
+        // kernel-proven tolerance pattern.
+        let mut ports = WedgingPorts {
+            inner: FakePorts::responsive(0),
+            wedges_left: 2,
+            command_writes: 0,
+        };
+        let value = ec_read_byte(&mut ports, 0x70).unwrap();
+        assert_eq!(value, 0x5A);
+        assert_eq!(ports.command_writes, 3);
     }
 
     #[test]
