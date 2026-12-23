@@ -266,8 +266,10 @@ pub struct Config {
 /// the load-time migration copies round 4-6 values forward. Version 3 adds
 /// the round-8 sleep guardian thresholds; because both are additive fields
 /// with product defaults, no data migration beyond the version marker is
-/// required.
-pub const SCHEMA_VERSION: u32 = 3;
+/// required. Version 4 adds the sleep-remediation backup slots; they are
+/// additive optional values, so loading a round-8 schema-3 file needs no data
+/// migration beyond the marker.
+pub const SCHEMA_VERSION: u32 = 4;
 
 impl Default for Config {
     fn default() -> Self {
@@ -381,6 +383,24 @@ pub struct WindowsConfig {
     /// interrupted restore that startup convergence completes.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub rtcwake_backup: std::collections::BTreeMap<String, [u32; 2]>,
+    /// Original hibernation enabled state captured before the user-consented
+    /// remediation changed it. `None` means no backup exists. The backup is
+    /// written before elevation starts and cleared only after successful
+    /// rollback, so a crash cannot erase rollback knowledge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation_hibernate_original_enabled: Option<bool>,
+    /// Original Fast Startup (`HiberbootEnabled`) state before power-mode's
+    /// consented write. Same backup/rollback lifecycle as hibernation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation_fast_startup_original_enabled: Option<bool>,
+    /// Whether the backup describes a PlatformAoAcOverride value that existed.
+    /// Both this and the value being `None` means no backup. `Some(false)` plus
+    /// no value is a real backup whose original state was registry absence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation_aoac_original_present: Option<bool>,
+    /// Original PlatformAoAcOverride DWORD when it existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation_aoac_original_value: Option<u32>,
     /// Version marker of the power-scheme template content written by backend
     /// initialization. When the product improves the Eco/Max templates (for
     /// example the round-6 PCIe ASPM correction in Max), this version is
@@ -393,6 +413,30 @@ pub struct WindowsConfig {
     /// override; power-mode never downloads or bundles ThrottleStop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttlestop_path: Option<String>,
+}
+
+impl WindowsConfig {
+    /// Outer `Some` means a PlatformAoAcOverride backup exists; the inner
+    /// value is the exact original registry state (`None` = value absent).
+    /// Invalid partial combinations degrade to no backup rather than risking
+    /// a wrong rollback write.
+    pub fn remediation_aoac_backup(&self) -> Option<Option<u32>> {
+        match (self.remediation_aoac_original_present, self.remediation_aoac_original_value) {
+            (Some(false), None) => Some(None),
+            (Some(true), Some(value)) => Some(Some(value)),
+            _ => None,
+        }
+    }
+
+    pub fn set_remediation_aoac_backup(&mut self, original: Option<u32>) {
+        self.remediation_aoac_original_present = Some(original.is_some());
+        self.remediation_aoac_original_value = original;
+    }
+
+    pub fn clear_remediation_aoac_backup(&mut self) {
+        self.remediation_aoac_original_present = None;
+        self.remediation_aoac_original_value = None;
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -667,6 +711,33 @@ mod tests {
         // "power_button_action =" match means the legacy key leaked.
         assert!(!text.contains("power_button_action ="), "{text}");
         assert!(text.contains("power_button_action_ac = \"system_default\""), "{text}");
+    }
+
+    #[test]
+    fn aoac_remediation_backup_distinguishes_absent_original_from_no_backup() {
+        let mut windows = WindowsConfig::default();
+        assert_eq!(windows.remediation_aoac_backup(), None);
+
+        windows.set_remediation_aoac_backup(None);
+        assert_eq!(windows.remediation_aoac_backup(), Some(None));
+        windows.clear_remediation_aoac_backup();
+        assert_eq!(windows.remediation_aoac_backup(), None);
+
+        windows.set_remediation_aoac_backup(Some(7));
+        assert_eq!(windows.remediation_aoac_backup(), Some(Some(7)));
+    }
+
+    #[test]
+    fn remediation_backup_slots_survive_toml_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.windows.remediation_hibernate_original_enabled = Some(false);
+        cfg.windows.remediation_fast_startup_original_enabled = Some(true);
+        cfg.windows.set_remediation_aoac_backup(None);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.windows.remediation_hibernate_original_enabled, Some(false));
+        assert_eq!(parsed.windows.remediation_fast_startup_original_enabled, Some(true));
+        assert_eq!(parsed.windows.remediation_aoac_backup(), Some(None));
     }
 
     #[test]
