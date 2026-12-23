@@ -24,6 +24,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const HELPER_ARG: &str = "--sleep-remediation-helper";
@@ -115,11 +116,26 @@ fn write_key_value_file(path: &Path, pairs: &[(String, String)]) -> Result<(), S
         text.push_str(&sanitize_field(value));
         text.push('\n');
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, text).map_err(|err| format!("write {}: {err}", tmp.display()))?;
-    if path.exists() {
-        fs::remove_file(path).map_err(|err| format!("replace {}: {err}", path.display()))?;
-    }
+    // Append `.tmp` to the complete file name rather than replacing the
+    // protocol extension: job and result files share one directory, and the
+    // helper result must never reuse the job file's temporary name.
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|err| format!("open {} for write: {err}", tmp.display()))?;
+    file.write_all(text.as_bytes())
+        .map_err(|err| format!("write {}: {err}", tmp.display()))?;
+    file.sync_data()
+        .map_err(|err| format!("flush {}: {err}", tmp.display()))?;
+    drop(file);
+    // Rust's Windows rename uses replacement semantics and Unix rename is
+    // naturally atomic within one directory. Removing the target first would
+    // reintroduce a missing-result window for no benefit.
     fs::rename(&tmp, path)
         .map_err(|err| format!("move {} to {}: {err}", tmp.display(), path.display()))
 }
