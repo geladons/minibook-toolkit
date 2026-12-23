@@ -944,6 +944,18 @@ impl PowerModeApp {
                 );
             }
         }
+        if let Some(error) = snapshot.event_import_error.as_deref() {
+            ui.label(
+                egui::RichText::new(strings.settings_sleep_event_import_unavailable)
+                    .size(10.0)
+                    .color(Color32::from_rgb(235, 150, 90)),
+            );
+            ui.label(
+                egui::RichText::new(error)
+                    .size(9.5)
+                    .color(theme::text_faint()),
+            );
+        }
         ui.add_space(12.0);
 
         // --- raw Windows wake diagnostics ------------------------------------------
