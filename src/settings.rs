@@ -822,10 +822,11 @@ impl PowerModeApp {
         });
         ui.add_space(6.0);
 
-        // Fast Startup is a real toggle in both directions. Whichever way the
-        // user writes, the pre-write value is backed up first; rollback restores
-        // that exact value rather than guessing a factory default.
-        let fast_state = match caps.fast_startup_enabled {
+        // Fast Startup is a real toggle in both directions unless the
+        // administrator force-on policy owns it. Whichever way the user writes,
+        // the pre-write value is backed up first; rollback restores that exact
+        // local value rather than guessing a factory default.
+        let fast_state = match caps.fast_startup_effective_enabled() {
             Some(true) => strings.settings_sleep_state_enabled,
             Some(false) => strings.settings_sleep_state_disabled,
             None => strings.settings_sleep_state_unknown,
@@ -839,7 +840,7 @@ impl PowerModeApp {
                 .size(11.5)
                 .color(theme::text_primary()),
             );
-            if let Some(enabled) = caps.fast_startup_enabled {
+            if let Some(enabled) = caps.fast_startup_effective_enabled() {
                 let (operation, label) = if enabled {
                     (
                         RemediationOperation::FastStartupOff,
@@ -876,6 +877,9 @@ impl PowerModeApp {
             }
         });
         caption(ui, strings.settings_sleep_fast_startup_explain);
+        if caps.fast_startup_policy_forced_on == Some(true) {
+            caption(ui, strings.settings_sleep_fast_startup_policy);
+        }
         ui.add_space(8.0);
 
         // PlatformAoAcOverride is detection-gated. On this round's classic-S3

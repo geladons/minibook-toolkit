@@ -19,9 +19,11 @@
 //!   firmware/platform support, Windows enablement, and current usability.
 //!   `powercfg /a` reports usability; the reason text distinguishes
 //!   "disabled" from "unsupported" on canonical English systems.
-//! * Fast Startup capability comes from `/a`, while its effective on/off
-//!   state is the HKLM `HiberbootEnabled` DWORD. That value is read-only
-//!   here; changing it belongs to the consented elevated remediation path.
+//! * Fast Startup capability comes from `/a`. Its local on/off state is the
+//!   HKLM `HiberbootEnabled` DWORD, while Microsoft's documented "Require use
+//!   of fast startup" ADMX policy can force the behavior on independently.
+//!   Both inputs are read-only here; changing the local value belongs to the
+//!   consented elevated remediation path.
 //! * RTCWAKE (Allow wake timers) is part of capabilities because an
 //!   auto-hibernate guardian is impossible when the active power scheme
 //!   forbids wake timers on the current supply branch.
@@ -173,6 +175,10 @@ pub struct SleepCapabilities {
     pub states: SleepStates,
     pub hibernation: HibernationStatus,
     pub fast_startup_enabled: Option<bool>,
+    /// Whether the documented ADMX policy "Require use of fast startup"
+    /// forces Fast Startup on. `Some(false)` means the policy was verified
+    /// absent/disabled; `None` means the policy probe itself failed.
+    pub fast_startup_policy_forced_on: Option<bool>,
     /// Whether HKLM Control\\Power\\PlatformAoAcOverride exists. `None` means
     /// the registry probe itself failed, distinct from a verified absent value.
     pub aoac_override_present: Option<bool>,
@@ -199,6 +205,22 @@ impl SleepCapabilities {
 
     pub fn hibernate_usable(&self) -> bool {
         self.hibernation == HibernationStatus::Enabled
+    }
+
+    /// Fast Startup setting after the documented force-on policy override.
+    /// This is still only the control state: hibernation must also be usable
+    /// for hybrid shutdown to work. If the policy probe failed, a local `on`
+    /// remains meaningful because every possible policy outcome still leaves
+    /// the setting on; local `off` is then honestly unknown.
+    pub fn fast_startup_effective_enabled(&self) -> Option<bool> {
+        match self.fast_startup_policy_forced_on {
+            Some(true) => Some(true),
+            Some(false) => self.fast_startup_enabled,
+            None => match self.fast_startup_enabled {
+                Some(true) => Some(true),
+                _ => None,
+            },
+        }
     }
 
     /// Intrinsic requirements for automatic hibernation escalation. This
@@ -571,6 +593,35 @@ fn read_fast_startup_enabled(errors: &mut Vec<String>) -> Option<bool> {
     }
 }
 
+/// Probe Microsoft's documented ADMX-backed "Require use of fast startup"
+/// policy. Absence and an explicit zero both mean that the local setting is
+/// used; only a nonzero policy value is a force-on override. Probe errors are
+/// kept distinct because a hidden override must not be mistaken for absence.
+#[cfg(windows)]
+pub(crate) fn read_fast_startup_policy_forced_on(errors: &mut Vec<String>) -> Option<bool> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let key = match RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"Software\Policies\Microsoft\Windows\System")
+    {
+        Ok(key) => key,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(err) => {
+            errors.push(format!("open HKLM Windows System policy key for HiberbootEnabled: {err}"));
+            return None;
+        }
+    };
+    match key.get_value::<u32, _>("HiberbootEnabled") {
+        Ok(value) => Some(value != 0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(err) => {
+            errors.push(format!("read policy HiberbootEnabled: {err}"));
+            None
+        }
+    }
+}
+
 #[cfg(windows)]
 fn read_aoac_override(errors: &mut Vec<String>) -> (Option<bool>, Option<u32>) {
     use winreg::enums::HKEY_LOCAL_MACHINE;
@@ -637,6 +688,7 @@ pub fn probe() -> SleepCapabilities {
     let hibernate_policy = read_hibernate_policy_enabled(&mut errors);
     let hibernation = hibernation_status_with_policy(&states, hibernate_policy);
     let fast_startup_enabled = read_fast_startup_enabled(&mut errors);
+    let fast_startup_policy_forced_on = read_fast_startup_policy_forced_on(&mut errors);
     let (aoac_override_present, aoac_override_value) = read_aoac_override(&mut errors);
     let hardware = read_hardware_identity(&mut errors);
     let active_scheme = crate::backend::windows::active_scheme_guid_string().ok();
@@ -679,6 +731,7 @@ pub fn probe() -> SleepCapabilities {
         states,
         hibernation,
         fast_startup_enabled,
+        fast_startup_policy_forced_on,
         aoac_override_present,
         aoac_override_value,
         wake_timers,
@@ -699,6 +752,7 @@ pub fn probe() -> SleepCapabilities {
         states: SleepStates::default(),
         hibernation: HibernationStatus::Unknown,
         fast_startup_enabled: None,
+        fast_startup_policy_forced_on: None,
         aoac_override_present: None,
         aoac_override_value: None,
         wake_timers: WakeTimerSettings::default(),
@@ -819,6 +873,7 @@ mod tests {
             states,
             hibernation: HibernationStatus::Enabled,
             fast_startup_enabled: Some(true),
+            fast_startup_policy_forced_on: Some(false),
             aoac_override_present: Some(false),
             aoac_override_value: None,
             wake_timers: WakeTimerSettings {
@@ -842,6 +897,22 @@ mod tests {
         assert_eq!(caps.sleepstudy_supported(), Some(false));
         caps.states.s0_low_power_idle = CapabilityState::Available;
         assert_eq!(caps.sleepstudy_supported(), Some(true));
+    }
+
+    #[test]
+    fn fast_startup_policy_override_changes_effective_control_state() {
+        let mut caps = capable_caps();
+        caps.fast_startup_enabled = Some(false);
+        caps.fast_startup_policy_forced_on = Some(false);
+        assert_eq!(caps.fast_startup_effective_enabled(), Some(false));
+
+        caps.fast_startup_policy_forced_on = Some(true);
+        assert_eq!(caps.fast_startup_effective_enabled(), Some(true));
+
+        caps.fast_startup_policy_forced_on = None;
+        assert_eq!(caps.fast_startup_effective_enabled(), None);
+        caps.fast_startup_enabled = Some(true);
+        assert_eq!(caps.fast_startup_effective_enabled(), Some(true));
     }
 
     #[test]
@@ -911,6 +982,7 @@ mod tests {
             states: SleepStates::default(),
             hibernation: HibernationStatus::Enabled,
             fast_startup_enabled: None,
+            fast_startup_policy_forced_on: None,
             aoac_override_present: Some(false),
             aoac_override_value: None,
             wake_timers: WakeTimerSettings::default(),

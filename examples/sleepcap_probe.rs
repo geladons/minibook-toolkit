@@ -11,6 +11,14 @@ fn main() {
     println!("states: {:#?}", caps.states);
     println!("hibernation: {:?}", caps.hibernation);
     println!("fast_startup_enabled: {:?}", caps.fast_startup_enabled);
+    println!(
+        "fast_startup_policy_forced_on: {:?}",
+        caps.fast_startup_policy_forced_on
+    );
+    println!(
+        "fast_startup_effective_enabled: {:?}",
+        caps.fast_startup_effective_enabled()
+    );
     println!("wake_timers: {:?}", caps.wake_timers);
     println!("active_scheme: {:?}", caps.active_scheme);
     println!("active_actions: {:?}", caps.active_actions);

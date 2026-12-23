@@ -349,6 +349,9 @@ pub enum OperationAvailability {
     Available,
     AlreadySatisfied,
     PrerequisitesUnknown,
+    /// A system administrator policy owns the requested effective state, so
+    /// writing the user's local setting would be misleading or ineffective.
+    PolicyBlocked,
     NotApplicableToHardware,
 }
 
@@ -378,6 +381,20 @@ pub fn availability(
             }
         }
         RemediationOperation::FastStartupOn | RemediationOperation::FastStartupOff => {
+            let Some(policy_forced_on) = caps.fast_startup_policy_forced_on else {
+                return OperationAvailability::PrerequisitesUnknown;
+            };
+            if policy_forced_on {
+                // Microsoft's ADMX policy is force-on only. Under it the local
+                // DWORD remains backup-worthy but cannot make hybrid shutdown
+                // effective-off, so offering a forward disable write would be
+                // a false promise.
+                return if operation == RemediationOperation::FastStartupOn {
+                    OperationAvailability::AlreadySatisfied
+                } else {
+                    OperationAvailability::PolicyBlocked
+                };
+            }
             let Some(enabled) = caps.fast_startup_enabled else {
                 return OperationAvailability::PrerequisitesUnknown;
             };
@@ -422,6 +439,12 @@ pub fn prepare_operation(
         OperationAvailability::AlreadySatisfied => return Ok(PrepareOutcome::AlreadySatisfied),
         OperationAvailability::PrerequisitesUnknown => {
             return Err("current power capability state could not be read reliably".to_owned())
+        }
+        OperationAvailability::PolicyBlocked => {
+            return Err(
+                "Fast Startup is forced on by the system administrator policy; writing the local value cannot disable it"
+                    .to_owned(),
+            )
         }
         OperationAvailability::NotApplicableToHardware => {
             return Err(
@@ -979,6 +1002,7 @@ mod tests {
             states: SleepStates::default(),
             hibernation: HibernationStatus::Disabled,
             fast_startup_enabled: Some(true),
+            fast_startup_policy_forced_on: Some(false),
             aoac_override_present: Some(false),
             aoac_override_value: None,
             wake_timers: Default::default(),
@@ -1123,6 +1147,34 @@ mod tests {
         assert_eq!(
             prepare_operation(&caps, RemediationOperation::HibernateOn),
             Ok(PrepareOutcome::AlreadySatisfied)
+        );
+    }
+
+    #[test]
+    fn fast_startup_force_on_policy_blocks_forward_disable() {
+        let mut caps = caps();
+        assert_eq!(
+            availability(&caps, RemediationOperation::FastStartupOff),
+            OperationAvailability::Available
+        );
+
+        caps.fast_startup_policy_forced_on = Some(true);
+        assert_eq!(
+            availability(&caps, RemediationOperation::FastStartupOn),
+            OperationAvailability::AlreadySatisfied
+        );
+        assert_eq!(
+            availability(&caps, RemediationOperation::FastStartupOff),
+            OperationAvailability::PolicyBlocked
+        );
+        assert!(prepare_operation(&caps, RemediationOperation::FastStartupOff)
+            .expect_err("policy-blocked write must not be prepared")
+            .contains("administrator policy"));
+
+        caps.fast_startup_policy_forced_on = None;
+        assert_eq!(
+            availability(&caps, RemediationOperation::FastStartupOff),
+            OperationAvailability::PrerequisitesUnknown
         );
     }
 
