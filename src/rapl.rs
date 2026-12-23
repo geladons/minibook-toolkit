@@ -158,6 +158,18 @@ fn replace_limit_fields(
     raw
 }
 
+/// Mask covering exactly the bit fields power-mode writes per domain: limit
+/// value (bits 14:0), enable (15), clamping (16) and time window (23:17),
+/// duplicated for the PL2 domain at +32 bits. Readback verification compares
+/// only these semantics: reserved bits are not power-mode's to interpret and
+/// the lock bit is deliberately excluded so that a firmware lock applied
+/// after a write is reported as lock state rather than as a write mismatch.
+pub const PKG_POWER_LIMIT_SEMANTIC_MASK: u64 = 0x00FF_FFFF_00FF_FFFF;
+
+pub fn semantic_fields_equal(a: u64, b: u64) -> bool {
+    (a & PKG_POWER_LIMIT_SEMANTIC_MASK) == (b & PKG_POWER_LIMIT_SEMANTIC_MASK)
+}
+
 /// Compose a complete MSR_PKG_POWER_LIMIT value from an existing read value,
 /// replacing only the documented PL1/PL2 limit/enable/clamp/time fields. All
 /// unrelated bits — critically including the lock bit — are preserved exactly.
@@ -353,6 +365,38 @@ mod tests {
         assert_eq!(wrapped_u32_delta(u32::MAX - 3, 5), 9);
         assert_eq!(average_power_mw(8_000_000, 1_000), Some(8_000));
         assert_eq!(average_power_mw(8_000_000, 0), None);
+    }
+
+    #[test]
+    fn semantic_mask_covers_exactly_the_written_domain_fields() {
+        // PL1 fields: bits 0..=23; PL2 fields: bits 32..=55. Bit 24..=31,
+        // 56..=63 (including the lock bit 63) are outside the mask.
+        assert_eq!(PKG_POWER_LIMIT_SEMANTIC_MASK & 1, 1);
+        assert_eq!(PKG_POWER_LIMIT_SEMANTIC_MASK & (1 << 23), 1 << 23);
+        assert_eq!(PKG_POWER_LIMIT_SEMANTIC_MASK & (1 << 24), 0);
+        assert_eq!(PKG_POWER_LIMIT_SEMANTIC_MASK & (1 << 31), 0);
+        assert_eq!(PKG_POWER_LIMIT_SEMANTIC_MASK & (1_u64 << 32), 1_u64 << 32);
+        assert_eq!(PKG_POWER_LIMIT_SEMANTIC_MASK & (1_u64 << 55), 1_u64 << 55);
+        assert_eq!(PKG_POWER_LIMIT_SEMANTIC_MASK & (1_u64 << 56), 0);
+        assert_eq!(PKG_POWER_LIMIT_SEMANTIC_MASK & (1_u64 << 63), 0);
+    }
+
+    #[test]
+    fn semantic_equality_ignores_reserved_and_lock_bits_but_not_written_fields() {
+        let base = compose_pkg_power_limit(
+            0,
+            RaplProfileWire {
+                pl1_mw: 8_000,
+                pl2_mw: 15_000,
+                pl1_tau_ms: 28_000,
+                pl2_tau_ms: 10,
+            },
+            units(),
+        );
+        assert!(semantic_fields_equal(base, base | (1_u64 << 63) | (0xFF_u64 << 24)));
+        // A single written-field bit of difference (PL2 enable, bit 47) is a mismatch.
+        assert!(!semantic_fields_equal(base, base ^ (1_u64 << 47)));
+        assert!(!semantic_fields_equal(base, base ^ 1));
     }
 
     #[test]

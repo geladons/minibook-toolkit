@@ -23,9 +23,10 @@ use crate::pawnio::{
     SignedModuleSpec,
 };
 use crate::rapl::{
-    self, RaplUnits, MSR_IA32_PACKAGE_THERM_STATUS, MSR_IA32_TEMPERATURE_TARGET,
-    MSR_PKG_ENERGY_STATUS, MSR_PKG_POWER_LIMIT, MSR_RAPL_POWER_UNIT,
+    self, MSR_IA32_PACKAGE_THERM_STATUS, MSR_IA32_TEMPERATURE_TARGET,
+    MSR_PKG_ENERGY_STATUS, MSR_PKG_POWER_LIMIT,
 };
+use crate::raplctl::{MsrIo, RaplController};
 use crate::throttlestop;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{
@@ -234,15 +235,33 @@ fn read_ec_whitelist(
     })
 }
 
-fn read_msr(device: &PawnIoDevice, msr: u32) -> Result<u64, String> {
-    let out = device
-        .execute("ioctl_read_msr", &[u64::from(msr)], 1)
-        .map_err(|error| error.to_string())?;
-    if out.len() != 1 {
-        return Err(format!("IntelMSR read returned {} cells instead of 1", out.len()));
+impl MsrIo for PawnIoDevice {
+    fn read_msr(&mut self, msr: u32) -> Result<u64, String> {
+        let out = self
+            .execute("ioctl_read_msr", &[u64::from(msr)], 1)
+            .map_err(|error| error.to_string())?;
+        if out.len() != 1 {
+            return Err(format!("IntelMSR read returned {} cells instead of 1", out.len()));
+        }
+        Ok(out[0])
     }
-    Ok(out[0])
+
+    fn write_msr(&mut self, msr: u32, value: u64) -> Result<(), String> {
+        // Defense in depth below three other layers (IPC schema, controller
+        // policy, the signed module's own whitelist): power-mode's client
+        // only ever writes one register, MSR_PKG_POWER_LIMIT. Any future code
+        // path asking for anything else fails here no matter how it arose.
+        if msr != MSR_PKG_POWER_LIMIT {
+            return Err(format!(
+                "refusing MSR write outside the power-mode write whitelist: 0x{msr:X}"
+            ));
+        }
+        self.execute("ioctl_write_msr", &[u64::from(msr), value], 0)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }
+
 
 fn load_module(
     module_dir: &std::path::Path,
@@ -300,7 +319,8 @@ pub struct PawnIoBackend {
     driver_version: Option<u32>,
     driver_error: Option<String>,
     ec_device: Option<PawnIoDevice>,
-    msr_device: Option<PawnIoDevice>,
+    rapl: Option<RaplController<PawnIoDevice>>,
+    resync_events: Vec<String>,
     ec_module_error: Option<String>,
     msr_module_error: Option<String>,
     ec_snapshot_error: Option<String>,
@@ -309,7 +329,6 @@ pub struct PawnIoBackend {
     initial_ec_snapshot: Option<EcWhitelistSnapshot>,
     ec_qualification: Option<EcQualification>,
     last_runtime_error: Option<String>,
-    rapl_units: Option<RaplUnits>,
     last_energy_sample: Option<(u32, i64)>,
 }
 
@@ -321,7 +340,8 @@ impl PawnIoBackend {
             driver_version: None,
             driver_error: None,
             ec_device: None,
-            msr_device: None,
+            rapl: None,
+            resync_events: Vec::new(),
             ec_module_error: None,
             msr_module_error: None,
             ec_snapshot_error: None,
@@ -330,7 +350,6 @@ impl PawnIoBackend {
             initial_ec_snapshot: None,
             ec_qualification: None,
             last_runtime_error: None,
-            rapl_units: None,
             last_energy_sample: None,
         }
     }
@@ -363,7 +382,21 @@ impl PawnIoBackend {
         match load_module(&self.module_dir, INTEL_MSR_MODULE) {
             Ok((device, version)) => {
                 self.driver_version = self.driver_version.or(Some(version));
-                self.msr_device = Some(device);
+                let mut controller = match crate::hwstate::ensure_secure_hwstate_dir() {
+                    Ok(dir) => RaplController::new(device, dir),
+                    Err(error) => {
+                        self.resync_events.push(format!(
+                            "hardened hardware-state directory unavailable: {error}"
+                        ));
+                        RaplController::read_only(device, error)
+                    }
+                };
+                let events = controller.resync_on_start();
+                for event in &events {
+                    crate::hwservice::service_log_line(&format!("rapl resync: {event}"));
+                }
+                self.resync_events.extend(events);
+                self.rapl = Some(controller);
             }
             Err(error) => self.msr_module_error = Some(error),
         }
@@ -424,28 +457,21 @@ impl PawnIoBackend {
         }
     }
 
-    fn ensure_rapl_units(&mut self) -> Result<RaplUnits, String> {
+    fn rapl_controller_mut(&mut self) -> Result<&mut RaplController<PawnIoDevice>, String> {
         self.probe_once();
-        if let Some(units) = self.rapl_units {
-            return Ok(units);
+        if self.rapl.is_none() {
+            return Err(Self::unavailable_reason(
+                &self.msr_module_error,
+                "IntelMSR module is not loaded",
+            ));
         }
-        let raw = {
-            let device = self
-                .msr_device
-                .as_ref()
-                .ok_or_else(|| Self::unavailable_reason(&self.msr_module_error, "IntelMSR module is not loaded"))?;
-            read_msr(device, MSR_RAPL_POWER_UNIT)?
-        };
-        let units = rapl::decode_rapl_units(raw);
-        self.rapl_units = Some(units);
-        Ok(units)
+        Ok(self.rapl.as_mut().expect("checked above"))
     }
 
-    fn read_energy_power_mw(&mut self, units: RaplUnits) -> Option<u32> {
-        let raw = {
-            let device = self.msr_device.as_ref()?;
-            read_msr(device, MSR_PKG_ENERGY_STATUS).ok()?
-        };
+    fn read_energy_power_mw(&mut self) -> Option<u32> {
+        let controller = self.rapl.as_mut()?;
+        let units = controller.units().ok()?;
+        let raw = controller.msr_io().read_msr(MSR_PKG_ENERGY_STATUS).ok()?;
         let counter = raw as u32;
         let now_ms = unix_ms_now();
         let previous = self.last_energy_sample.replace((counter, now_ms));
@@ -513,7 +539,7 @@ impl HardwareBackend for PawnIoBackend {
                 )),
             )
         };
-        let msr_module = if self.msr_device.is_some() {
+        let msr_module = if self.rapl.is_some() {
             capability(
                 CapabilityState::Available,
                 format!(
@@ -565,11 +591,18 @@ impl HardwareBackend for PawnIoBackend {
             capability(CapabilityState::NotProbed, "EC whitelist not yet read")
         };
 
-        let rapl_control = if self.msr_device.is_some() {
-            capability(
-                CapabilityState::Disabled,
-                "MSR read path available; power-limit writes disabled until stock baseline and controlled-write validation complete",
-            )
+        let rapl_control = if let Some(controller) = self.rapl.as_ref() {
+            if controller.state_dir().is_none() {
+                capability(
+                    CapabilityState::Disabled,
+                    "power-limit writes disabled: hardened state directory unavailable; telemetry remains read-only",
+                )
+            } else {
+                capability(
+                    CapabilityState::Available,
+                    "power-limit writes enabled: capture-once stock baseline, readback verification, shutdown restore; writes are refused while ThrottleStop runs",
+                )
+            }
         } else {
             capability(
                 CapabilityState::Unavailable,
@@ -595,6 +628,9 @@ impl HardwareBackend for PawnIoBackend {
             "keyboard backlight investigation has not established a supported control path",
         );
         let mut conflicts = Vec::new();
+        for event in &self.resync_events {
+            conflicts.push(format!("rapl startup: {event}"));
+        }
         if throttlestop_active {
             conflicts.push(
                 "ThrottleStop.exe is running and may apply competing MSR/RAPL settings".to_owned(),
@@ -636,13 +672,12 @@ impl HardwareBackend for PawnIoBackend {
             }
         }
 
-        if let Ok(units) = self.ensure_rapl_units() {
-            telemetry.package_power_mw = self.read_energy_power_mw(units);
-        }
-        if let Some(device) = self.msr_device.as_ref() {
+        telemetry.package_power_mw = self.read_energy_power_mw();
+        if let Some(controller) = self.rapl.as_mut() {
+            let msr = controller.msr_io();
             if let (Ok(target), Ok(status)) = (
-                read_msr(device, MSR_IA32_TEMPERATURE_TARGET),
-                read_msr(device, MSR_IA32_PACKAGE_THERM_STATUS),
+                msr.read_msr(MSR_IA32_TEMPERATURE_TARGET),
+                msr.read_msr(MSR_IA32_PACKAGE_THERM_STATUS),
             ) {
                 telemetry.cpu_package_centic =
                     rapl::decode_package_temperature_centic(target, status);
@@ -652,49 +687,57 @@ impl HardwareBackend for PawnIoBackend {
     }
 
     fn rapl_state(&mut self) -> BackendResult<RaplState> {
-        let units = self
-            .ensure_rapl_units()
-            .map_err(BackendError::unavailable)?;
-        let raw = {
-            let device = self.msr_device.as_ref().ok_or_else(|| {
-                BackendError::unavailable("IntelMSR module is not loaded")
-            })?;
-            read_msr(device, MSR_PKG_POWER_LIMIT).map_err(BackendError::unavailable)?
-        };
-        let decoded = rapl::decode_pkg_power_limit(raw, units);
         let throttlestop_active = Self::throttlestop_active();
-        Ok(RaplState {
-            power_unit_shift: units.power_shift,
-            time_unit_shift: units.time_shift,
-            pl1: Some(decoded.pl1),
-            pl2: Some(decoded.pl2),
-            locked: decoded.locked,
-            stock_captured: false,
-            active_mode: None,
-            applied_profile: None,
-            readback_matches: None,
-            conflict_detail: if throttlestop_active {
-                "ThrottleStop.exe is running; current limits cannot be assumed stock or power-mode-owned".to_owned()
-            } else {
-                "read-only state; no verified stock baseline has been captured yet".to_owned()
-            },
-        })
+        let controller = self
+            .rapl_controller_mut()
+            .map_err(BackendError::unavailable)?;
+        controller.wire_state(throttlestop_active)
     }
 
     fn apply_rapl_profile(
         &mut self,
-        _mode: HwMode,
-        _profile: RaplProfileWire,
+        mode: HwMode,
+        profile: RaplProfileWire,
     ) -> BackendResult<String> {
-        Err(BackendError::disabled(
-            "RAPL writes are disabled until verified stock baseline, readback and controlled-write validation complete",
-        ))
+        let throttlestop_active = Self::throttlestop_active();
+        let controller = self
+            .rapl_controller_mut()
+            .map_err(BackendError::unavailable)?;
+        let result = controller.apply(mode, profile, throttlestop_active);
+        if let Ok(detail) = &result {
+            crate::hwservice::service_log_line(&format!("rapl apply: {detail}"));
+        }
+        result
     }
 
     fn reset_rapl_to_stock(&mut self) -> BackendResult<String> {
-        Err(BackendError::disabled(
-            "RAPL reset is disabled because no verified stock baseline has been captured",
-        ))
+        let controller = self
+            .rapl_controller_mut()
+            .map_err(BackendError::unavailable)?;
+        let result = controller.reset_to_stock();
+        match &result {
+            Ok(detail) => crate::hwservice::service_log_line(&format!("rapl reset: {detail}")),
+            Err(error) => crate::hwservice::service_log_line(&format!(
+                "rapl reset failed: {}",
+                error.detail
+            )),
+        }
+        result
+    }
+
+    fn release_on_shutdown(&mut self) {
+        if let Some(controller) = self.rapl.as_mut() {
+            let detail = controller.release_on_shutdown();
+            crate::hwservice::service_log_line(&format!("rapl {detail}"));
+        }
+    }
+
+    fn resumed_from_power_transition(&mut self) {
+        if let Some(controller) = self.rapl.as_mut() {
+            let throttlestop_active = Self::throttlestop_active();
+            let detail = controller.reapply_after_resume(throttlestop_active);
+            crate::hwservice::service_log_line(&format!("rapl {detail}"));
+        }
     }
 
     fn fan_state(&mut self) -> BackendResult<FanState> {

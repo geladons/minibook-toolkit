@@ -477,6 +477,17 @@ fn service_main_inner() -> windows_service::Result<()> {
                 }
                 service_control_handler::ServiceControlHandlerResult::NoError
             }
+            ServiceControl::PowerEvent(PowerEventParam::ResumeAutomatic)
+            | ServiceControl::PowerEvent(PowerEventParam::ResumeSuspend) => {
+                // Firmware may reset power-limit registers across sleep. Owned
+                // state is re-verified and restored through the same bounded
+                // direct path; the backend decides per-feature whether any
+                // write is needed at all.
+                if let Ok(mut guard) = event_backend.lock() {
+                    guard.resumed_from_power_transition();
+                }
+                service_control_handler::ServiceControlHandlerResult::NoError
+            }
             _ => service_control_handler::ServiceControlHandlerResult::NotImplemented,
         }
     };

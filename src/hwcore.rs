@@ -70,6 +70,13 @@ pub trait HardwareBackend: Send {
     /// manual hardware state.
     fn prepare_for_power_transition(&mut self) {}
 
+    /// Post-resume maintenance hook for state the backend owns. Firmware may
+    /// reset hardware registers across sleep; owned state is re-verified and,
+    /// where the safety contract allows, restored. Implementations must stay
+    /// within the power-event time budget: a handful of bounded register
+    /// transactions, never retry storms.
+    fn resumed_from_power_transition(&mut self) {}
+
     /// Last-chance release path for orderly service stop/shutdown. The marker
     /// contract requires this to be attempted before reporting stopped.
     fn release_on_shutdown(&mut self) {}

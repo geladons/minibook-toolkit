@@ -16,6 +16,7 @@ pub mod hwqual;
 pub mod hwbackend;
 #[cfg(windows)]
 pub mod hwservice;
+pub mod hwstate;
 pub mod i18n;
 pub mod icon_render;
 pub mod lid;
@@ -25,6 +26,7 @@ pub mod panel;
 pub mod pawnio;
 pub mod power_button;
 pub mod rapl;
+pub mod raplctl;
 pub mod powercfgparse;
 pub(crate) mod process;
 pub mod rtcwake;
