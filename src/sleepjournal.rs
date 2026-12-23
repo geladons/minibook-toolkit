@@ -145,13 +145,20 @@ impl SleepJournalRecord {
         }
     }
 
-    fn event_record_id(&self) -> Option<u64> {
+    fn event_key(&self) -> Option<(u64, i64, i64)> {
         match self {
             Self::EventLogSession {
-                event_record_id, ..
-            } => Some(*event_record_id),
+                event_record_id,
+                sleep_unix_ms,
+                wake_unix_ms,
+                ..
+            } => Some((*event_record_id, *sleep_unix_ms, *wake_unix_ms)),
             _ => None,
         }
+    }
+
+    fn event_record_id(&self) -> Option<u64> {
+        self.event_key().map(|key| key.0)
     }
 }
 
@@ -571,6 +578,16 @@ impl SleepJournal {
             .any(|record| record.event_record_id() == Some(event_record_id))
     }
 
+    /// EventRecordID is unique only inside one live event log generation. If
+    /// a user clears the System log, IDs can restart; the endpoint timestamps
+    /// are therefore part of the dedupe key. This still prevents repeated
+    /// imports of the same event without collateral loss after a log clear.
+    pub fn has_event_session(&self, key: (u64, i64, i64)) -> bool {
+        self.records
+            .iter()
+            .any(|record| record.event_key() == Some(key))
+    }
+
     /// Append one record and update the in-memory view only after the write
     /// has been flushed. `sync_data` is intentional: the sleep-enter write is
     /// the last user-space evidence before the machine may freeze for hours.
@@ -599,10 +616,10 @@ impl SleepJournal {
         &mut self,
         record: SleepJournalRecord,
     ) -> Result<bool, String> {
-        let Some(id) = record.event_record_id() else {
+        let Some(key) = record.event_key() else {
             return Err("append_event_session_once requires an event log record".to_owned());
         };
-        if self.has_event_record(id) {
+        if self.has_event_session(key) {
             return Ok(false);
         }
         self.append(record)?;
@@ -857,6 +874,14 @@ mod tests {
         assert_eq!(loaded.records().len(), 1);
         assert_eq!(loaded.malformed_lines(), 0);
         assert!(loaded.has_event_record(7));
+
+        // Same EventRecordID after a log clear is not a duplicate when the
+        // endpoint timestamps differ; composite dedupe preserves that session.
+        let mut loaded = loaded;
+        assert!(loaded
+            .append_event_session_once(event_record(7, 10_000, 20_000))
+            .unwrap());
+        assert_eq!(loaded.records().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

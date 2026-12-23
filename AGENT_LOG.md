@@ -750,3 +750,34 @@ Important parser trap: the event's `SleepDuration` field read `2271` for a 77 s 
 - Focused sleepcap tests: **9/9 passed**. Full Windows suite after the addition: **89/89 passed**. Linux `cargo check --target x86_64-unknown-linux-gnu`: **clean** after gating a Windows-only GUID constant; this check was run immediately as required by the round-7 regression lesson.
 - `examples/sleepcap_probe.rs` is read-only and tracked intentionally as support tooling: it prints structured capabilities plus probe errors for diagnostics.
 - Process trap encountered: running repository-wide `cargo fmt` reformatted many inherited round-7 files because the installed rustfmt version formats them differently. The unrelated churn was fully reverted; round-8 formatting is applied only to newly touched files with direct `rustfmt` invocations. Do not commit repository-wide formatting noise in feature rounds.
+
+## Round 8 — drain journal and Power-Troubleshooter ingestion implemented
+
+### Drain measurement design facts
+
+- `src/sysmon.rs` now exposes kernel `SYSTEM_BATTERY_STATE` capacity endpoints (`remaining_mwh`, `max_mwh`) in addition to watts. This was required because integer percent is too coarse: on this machine one firmware capacity step is 289 mWh = exactly 1% of the 28,880 mWh full-charge scale.
+- `src/sleepjournal.rs` implements the spec's append-only journal as JSON Lines (`sleep-journal.jsonl`, schema `v=1`) using `serde_json`. A hand-rolled escaping format was deliberately rejected; malformed individual lines are counted and isolated instead of invalidating the whole file, and invalid UTF-8 is lossily decoded for the same reason.
+- The journal is event-sourced: live `sleep_enter`/`sleep_exit` records and forensic `event_log_session` records are separate facts. `rebuild_sessions` merges them only when live endpoints fall within measured-safe tolerances (2 min at sleep entry, 5 min at wake) and uses event-log timestamps as authoritative in merged sessions. Nothing is rewritten in place.
+- Live enter appends flush with `sync_data` before the machine can freeze. This is a deliberate durability/performance tradeoff: the cost is once per sleep transition, not UI polling.
+- Drain math is mWh-based and preserves honesty flags: drain/no-measured-drop/charge direction, short-session (<15 min), AC-powered. `NoMeasuredDrop` is never presented as proof of zero drain because the capacity register is quantized.
+- Rolling statistics use duration/energy weighting (`sum(percent_per_hour * hours) / total_hours`) as the primary average; the unweighted mean is retained only as a diagnostic. AC-powered and charge-gaining sessions are excluded from battery-drain averages but counted. EventRecordID dedupe uses the composite key `(id, sleep, wake)` because IDs can restart after a user clears the System log.
+
+### Power-Troubleshooter ingestion facts
+
+- `src/sleepevents.rs` implements the event-log importer. Source remains System channel + provider `Microsoft-Windows-Power-Troubleshooter` + EventID 1, chosen empirically over Kernel-Power pairing because one record contains both endpoints and wake metadata.
+- Fixture `tests/fixtures/power-troubleshooter-events.xml` preserves two real event structures from this machine, including the positive wake-timer experiment. Computer name and user-path fragments are sanitized because repository rules prohibit private machine data; timestamps, state values, durations and field ordering are real.
+- Redirected `wevtutil` output measured as UTF-16LE with BOM (`ff fe 3c 00 ...`). The importer decodes UTF-16LE/BE explicitly and accepts UTF-8 for forward compatibility.
+- The XML reader handles adjacent `<Event>` documents, single/double-quoted attributes, empty `<Data>` elements and predefined/numeric XML entities. Events missing provider identity, EventID 1, EventRecordID or endpoints are counted malformed, never guessed.
+- ISO-8601 UTC conversion is implemented and tested against the exact experiment timestamp: `2026-12-22T22:55:16.7920123Z` = Unix ms `1797980116792`. The event's `SleepDuration` field remains unused; duration is always `WakeTime - SleepTime`.
+
+### Live validation (`cargo run --example sleepimport_probe`, temp journal)
+
+- First run: `parsed_events=5`, `malformed_events=0`, `appended=5`, `duplicates=0`.
+- Immediate second run: `parsed_events=5`, `malformed_events=0`, `appended=0`, `duplicates=5` — idempotence confirmed empirically.
+- Newest reconstructed sessions included the 77,024 ms wake-timer experiment with `wake_source_type=6` / `waketimer_probe.exe`, a 2,959,371 ms USB wake session, and a 25,331,579 ms prior long session. These match the event XML endpoints.
+- The probe writes only `%TEMP%\power-mode-sleepimport-probe.jsonl` (or an explicit argv path), never the production config. Production instance remains untouched.
+
+### Validation state
+
+- Full Windows suite after journal + event ingestion: **106/106 passed** (10 sleepjournal tests, 7 sleepevents tests included).
+- Linux `cargo check --target x86_64-unknown-linux-gnu`: **clean** immediately after the module addition.
