@@ -8,7 +8,10 @@ pub mod execstate;
 pub mod fonts;
 pub mod hooks;
 pub mod hwclient;
+pub mod hwcore;
 pub mod hwproto;
+#[cfg(windows)]
+pub mod hwservice;
 pub mod i18n;
 pub mod icon_render;
 pub mod lid;

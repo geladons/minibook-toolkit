@@ -1,0 +1,667 @@
+//! Windows service and ACL'd named-pipe runtime for the hardware broker.
+//!
+//! Security properties implemented here:
+//!
+//! * the pipe has an explicit protected DACL: full access for SYSTEM and
+//!   Builtin Administrators, read/write for Authenticated Users, no remote
+//!   clients;
+//! * payloads are length-bounded strict versioned whitelist messages from
+//!   `hwproto` — malformed input gets a shaped error and the connection closes;
+//! * all backend operations serialize through one mutex, because hardware
+//!   read-modify-write transactions must never race;
+//! * SCM stop/preshutdown/power events are real service events, not UI poll
+//!   inferences.
+
+use crate::hwcore::{HardwareBackend, UnavailableHardwareBackend, dispatch_request};
+use crate::hwproto::{self, HwErrorCode, HwResponse, HwResponseEnvelope};
+use std::ffi::OsString;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Storage::FileSystem::{PIPE_ACCESS_DUPLEX, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE};
+use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT};
+use windows::core::PCWSTR;
+use windows_service::service::{
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceControlAccept, ServiceDependency,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
+    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+};
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+use windows_service::{define_windows_service, service_control_handler, service_dispatcher};
+
+pub const SERVICE_NAME: &str = "power-mode-hw";
+pub const SERVICE_DISPLAY_NAME: &str = "power-mode hardware service";
+pub const SERVICE_DESCRIPTION: &str =
+    "Privileged hardware broker for power-mode. Exposes only versioned whitelist operations over an ACL'd local named pipe.";
+/// Protected DACL. Generic read/write for authenticated local users is the
+/// intended UI boundary; no Everyone, Anonymous or network principal appears.
+pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
+const MAX_PIPE_CLIENTS: usize = 8;
+const MAX_REQUESTS_PER_CONNECTION: usize = 64;
+
+fn wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn program_data_dir() -> PathBuf {
+    let root = std::env::var_os("PROGRAMDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    root.join("power-mode")
+}
+
+pub fn service_log_line(message: &str) {
+    let dir = program_data_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("hw-service.log"))
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "[{millis}] {message}");
+    }
+}
+
+/// Construct the hardware backend. Later phases replace the unavailable shell
+/// with the qualified PawnIO backend; keeping construction centralized means
+/// transport validation can proceed before any driver access exists.
+pub fn create_backend() -> Box<dyn HardwareBackend> {
+    Box::new(UnavailableHardwareBackend::new(
+        "PawnIO backend is not yet qualified/loaded",
+    ))
+}
+
+pub type SharedBackend = Arc<Mutex<Box<dyn HardwareBackend>>>;
+
+pub fn shared_backend() -> SharedBackend {
+    Arc::new(Mutex::new(create_backend()))
+}
+
+struct PipeSecurity {
+    descriptor: PSECURITY_DESCRIPTOR,
+    attributes: SECURITY_ATTRIBUTES,
+}
+
+// The descriptor is immutable after creation and lives in process memory until
+// pipe-server shutdown. Moving it to the accept thread is therefore sound;
+// Drop is still owned by that thread.
+unsafe impl Send for PipeSecurity {}
+
+impl PipeSecurity {
+    fn new() -> windows::core::Result<Self> {
+        let sddl = wide_null(PIPE_SDDL);
+        let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR::from_raw(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )?;
+        }
+        Ok(Self {
+            descriptor,
+            attributes: SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: false.into(),
+            },
+        })
+    }
+}
+
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        if !self.descriptor.is_invalid() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.descriptor.0)));
+            }
+        }
+    }
+}
+
+use windows::Win32::Foundation::LocalFree;
+
+struct PipeHandle(HANDLE);
+
+// A pipe handle is a kernel handle, not a borrowed memory pointer. The RAII
+// owner moves exactly once to the client worker thread.
+unsafe impl Send for PipeHandle {}
+
+impl PipeHandle {
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for PipeHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLastError() -> u32;
+}
+
+fn create_pipe_instance(
+    security: &PipeSecurity,
+    first_instance: bool,
+) -> windows::core::Result<PipeHandle> {
+    let name = wide_null(hwproto::PIPE_NAME);
+    let mut open_mode = PIPE_ACCESS_DUPLEX;
+    if first_instance {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR::from_raw(name.as_ptr()),
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            (hwproto::MAX_FRAME_PAYLOAD + 4) as u32,
+            (hwproto::MAX_FRAME_PAYLOAD + 4) as u32,
+            0,
+            Some(&security.attributes),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
+        Err(windows::core::Error::from_thread())
+    } else {
+        Ok(PipeHandle(handle))
+    }
+}
+
+fn connect_pipe(pipe: &PipeHandle) -> io::Result<()> {
+    let result = unsafe { ConnectNamedPipe(pipe.raw(), None) };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // ConnectNamedPipe uses the odd documented FALSE+ERROR_PIPE_CONNECTED
+            // success case when the client beat us to the connection.
+            if unsafe { GetLastError() } == ERROR_PIPE_CONNECTED.0 {
+                Ok(())
+            } else {
+                Err(io::Error::other(error))
+            }
+        }
+    }
+}
+
+fn read_exact_pipe(pipe: &PipeHandle, buffer: &mut [u8]) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < buffer.len() {
+        let mut read = 0_u32;
+        let result = unsafe {
+            ReadFile(
+                pipe.raw(),
+                Some(&mut buffer[offset..]),
+                Some(&mut read),
+                None,
+            )
+        };
+        match result {
+            Ok(()) if read > 0 => offset += read as usize,
+            Ok(()) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "named pipe returned zero bytes",
+                ));
+            }
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_pipe(pipe: &PipeHandle, buffer: &[u8]) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < buffer.len() {
+        let mut written = 0_u32;
+        let result = unsafe {
+            WriteFile(
+                pipe.raw(),
+                Some(&buffer[offset..]),
+                Some(&mut written),
+                None,
+            )
+        };
+        match result {
+            Ok(()) if written > 0 => offset += written as usize,
+            Ok(()) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "named pipe accepted zero bytes",
+                ));
+            }
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+    Ok(())
+}
+
+fn protocol_error_response(error: hwproto::ProtocolError) -> HwResponse {
+    match error {
+        hwproto::ProtocolError::UnsupportedVersion(version) => HwResponse::error(
+            HwErrorCode::UnsupportedVersion,
+            format!("unsupported IPC version {version}; service supports {}", hwproto::PROTOCOL_VERSION),
+        ),
+        hwproto::ProtocolError::Validation(reason) => {
+            HwResponse::error(HwErrorCode::ValidationFailed, reason)
+        }
+        hwproto::ProtocolError::TooLarge => HwResponse::error(
+            HwErrorCode::MalformedRequest,
+            "IPC frame exceeds the fixed size bound",
+        ),
+        hwproto::ProtocolError::Malformed | hwproto::ProtocolError::Serialize => {
+            HwResponse::error(
+                HwErrorCode::MalformedRequest,
+                "IPC frame does not match the strict schema",
+            )
+        }
+    }
+}
+
+fn handle_pipe_client(pipe: PipeHandle, backend: SharedBackend, active: Arc<AtomicUsize>) {
+    for _ in 0..MAX_REQUESTS_PER_CONNECTION {
+        let mut prefix = [0_u8; 4];
+        if read_exact_pipe(&pipe, &mut prefix).is_err() {
+            break;
+        }
+        let Some(length) = hwproto::parse_frame_length(prefix) else {
+            service_log_line("ipc: closing client after invalid frame length");
+            break;
+        };
+        let mut payload = vec![0_u8; length];
+        if read_exact_pipe(&pipe, &mut payload).is_err() {
+            break;
+        }
+        let (response, malformed) = match hwproto::decode_request_payload(&payload) {
+            Ok(envelope) => {
+                let response = match backend.lock() {
+                    Ok(mut guard) => dispatch_request(guard.as_mut(), envelope.request),
+                    Err(_) => HwResponse::error(
+                        HwErrorCode::Internal,
+                        "hardware backend lock is poisoned; service requires restart",
+                    ),
+                };
+                (response, false)
+            }
+            Err(error) => (protocol_error_response(error), true),
+        };
+        let envelope = HwResponseEnvelope::new(response);
+        let Ok(frame) = hwproto::encode_response(&envelope) else {
+            service_log_line("ipc: backend produced an invalid response; closing client");
+            break;
+        };
+        if write_all_pipe(&pipe, &frame).is_err() {
+            break;
+        }
+        if malformed {
+            // Strict fail-fast behavior makes protocol probing/debugging
+            // unambiguous and prevents a malformed stream from being reparsed
+            // at an attacker-chosen boundary.
+            break;
+        }
+    }
+    active.fetch_sub(1, Ordering::SeqCst);
+}
+
+fn pipe_accept_loop(
+    first_pipe: PipeHandle,
+    security: PipeSecurity,
+    backend: SharedBackend,
+    stop: Arc<AtomicBool>,
+) {
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut pending = Some(first_pipe);
+    while !stop.load(Ordering::SeqCst) {
+        let Some(pipe) = pending.take() else {
+            match create_pipe_instance(&security, false) {
+                Ok(pipe) => {
+                    pending = Some(pipe);
+                    continue;
+                }
+                Err(error) => {
+                    service_log_line(&format!("ipc: pipe instance creation failed: {error}"));
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+            }
+        };
+        if connect_pipe(&pipe).is_err() {
+            continue;
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if active.load(Ordering::SeqCst) >= MAX_PIPE_CLIENTS {
+            service_log_line("ipc: rejecting client because the bounded worker cap is full");
+            continue;
+        }
+        active.fetch_add(1, Ordering::SeqCst);
+        let client_backend = Arc::clone(&backend);
+        let client_active = Arc::clone(&active);
+        let _ = std::thread::Builder::new()
+            .name("power-mode-hw-ipc-client".to_owned())
+            .spawn(move || handle_pipe_client(pipe, client_backend, client_active));
+    }
+    service_log_line("ipc: accept loop stopped");
+}
+
+pub struct PipeServer {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PipeServer {
+    pub fn start(backend: SharedBackend) -> Result<Self, String> {
+        let security = PipeSecurity::new()
+            .map_err(|error| format!("pipe security descriptor creation failed: {error}"))?;
+        // First-instance creation doubles as a broker single-instance check:
+        // a second broker cannot silently attach additional pipe instances and
+        // race hardware access.
+        let first_pipe = create_pipe_instance(&security, true)
+            .map_err(|error| format!("named pipe creation failed: {error}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("power-mode-hw-ipc-accept".to_owned())
+            .spawn(move || pipe_accept_loop(first_pipe, security, backend, thread_stop))
+            .map_err(|error| format!("failed to spawn IPC accept thread: {error}"))?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the blocking ConnectNamedPipe by making one harmless connection.
+        // The accept loop checks the stop flag before spawning a client.
+        if let Ok(_file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(hwproto::PIPE_NAME)
+        {
+            // Dropping it immediately is sufficient.
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for PipeServer {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.stop();
+        }
+    }
+}
+
+fn service_status(state: ServiceState, controls: ServiceControlAccept, exit_code: u32) -> ServiceStatus {
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: controls,
+        exit_code: ServiceExitCode::Win32(exit_code),
+        checkpoint: 0,
+        wait_hint: if state == ServiceState::StopPending {
+            Duration::from_secs(5)
+        } else {
+            Duration::default()
+        },
+        process_id: None,
+    }
+}
+
+pub fn run_console() -> Result<(), String> {
+    service_log_line("console: starting hardware broker pipe");
+    let backend = shared_backend();
+    let _server = PipeServer::start(Arc::clone(&backend))?;
+    service_log_line("console: broker ready");
+    println!("power-mode-hw console broker running on {}; press Ctrl+C to exit", hwproto::PIPE_NAME);
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+define_windows_service!(ffi_service_main, service_main);
+
+pub fn run_service() -> windows_service::Result<()> {
+    service_dispatcher::start(SERVICE_NAME, ffi_service_main)
+}
+
+fn service_main(_arguments: Vec<OsString>) {
+    if let Err(error) = service_main_inner() {
+        service_log_line(&format!("service: fatal error: {error}"));
+    }
+}
+
+fn service_main_inner() -> windows_service::Result<()> {
+    service_log_line("service: starting");
+    let backend = shared_backend();
+    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+    let event_backend = Arc::clone(&backend);
+    let event_handler = move |control_event| -> service_control_handler::ServiceControlHandlerResult {
+        use windows_service::service::{PowerEventParam, ServiceControl};
+        match control_event {
+            ServiceControl::Interrogate => service_control_handler::ServiceControlHandlerResult::NoError,
+            ServiceControl::Stop | ServiceControl::Preshutdown | ServiceControl::Shutdown => {
+                let _ = shutdown_tx.send(());
+                service_control_handler::ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::PowerEvent(PowerEventParam::Suspend) => {
+                // Hardware release must not travel through the IPC queue. This
+                // is the prepared direct path with the serialized backend lock;
+                // backend implementations bound their transaction deadlines.
+                if let Ok(mut guard) = event_backend.lock() {
+                    guard.prepare_for_power_transition();
+                }
+                service_control_handler::ServiceControlHandlerResult::NoError
+            }
+            _ => service_control_handler::ServiceControlHandlerResult::NotImplemented,
+        }
+    };
+    let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)?;
+    let controls = ServiceControlAccept::STOP
+        | ServiceControlAccept::PRESHUTDOWN
+        | ServiceControlAccept::POWER_EVENT;
+    status_handle.set_service_status(service_status(ServiceState::Running, controls, 0))?;
+
+    let server_result = PipeServer::start(Arc::clone(&backend));
+    let mut server = match server_result {
+        Ok(server) => {
+            service_log_line("service: IPC broker ready");
+            Some(server)
+        }
+        Err(error) => {
+            service_log_line(&format!("service: IPC broker failed to start: {error}"));
+            status_handle.set_service_status(service_status(
+                ServiceState::Stopped,
+                ServiceControlAccept::empty(),
+                1,
+            ))?;
+            return Err(windows_service::Error::Winapi(io::Error::other(
+                "hardware broker IPC pipe failed to start",
+            )));
+        }
+    };
+
+    loop {
+        match shutdown_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Later phases use this cadence for heartbeat supervision.
+            }
+        }
+    }
+
+    service_log_line("service: stop requested; releasing hardware before stopped state");
+    status_handle.set_service_status(service_status(
+        ServiceState::StopPending,
+        ServiceControlAccept::empty(),
+        0,
+    ))?;
+    if let Some(server) = server.as_mut() {
+        server.stop();
+    }
+    if let Ok(mut guard) = backend.lock() {
+        guard.release_on_shutdown();
+    }
+    status_handle.set_service_status(service_status(
+        ServiceState::Stopped,
+        ServiceControlAccept::empty(),
+        0,
+    ))?;
+    service_log_line("service: stopped");
+    Ok(())
+}
+
+fn open_service_for_change(service_manager: &ServiceManager) -> windows_service::Result<windows_service::service::Service> {
+    service_manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_CONFIG
+            | ServiceAccess::CHANGE_CONFIG
+            | ServiceAccess::QUERY_STATUS
+            | ServiceAccess::START
+            | ServiceAccess::STOP
+            | ServiceAccess::DELETE,
+    )
+}
+
+pub fn install_service() -> windows_service::Result<()> {
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )?;
+    let executable_path = std::env::current_exe()
+        .map_err(windows_service::Error::Winapi)?;
+    let service_info = ServiceInfo {
+        name: OsString::from(SERVICE_NAME),
+        display_name: OsString::from(SERVICE_DISPLAY_NAME),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type: ServiceStartType::OnDemand,
+        error_control: ServiceErrorControl::Normal,
+        executable_path,
+        launch_arguments: vec![OsString::from("--service")],
+        // PawnIO is demand-start. Depending on it makes driver startup part of
+        // broker startup rather than racing first use; the service still treats
+        // device absence as a degraded capability after bounded probing.
+        dependencies: vec![ServiceDependency::Service(OsString::from("PawnIO"))],
+        account_name: None,
+        account_password: None,
+    };
+    let access = ServiceAccess::QUERY_CONFIG
+        | ServiceAccess::CHANGE_CONFIG
+        | ServiceAccess::QUERY_STATUS
+        | ServiceAccess::START
+        | ServiceAccess::STOP
+        | ServiceAccess::DELETE;
+    let service = manager
+        .create_service(&service_info, access)
+        .or_else(|_| open_service_for_change(&manager))?;
+    service.set_description(SERVICE_DESCRIPTION)?;
+    service.set_preshutdown_timeout(Duration::from_secs(8))?;
+    service.update_failure_actions(ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(3600)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(2),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(5),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::None,
+                delay: Duration::default(),
+            },
+        ]),
+    })?;
+    service.set_failure_actions_on_non_crash_failures(true)?;
+    println!("installed service {SERVICE_NAME}");
+    Ok(())
+}
+
+fn wait_for_stopped(service: &windows_service::service::Service, timeout: Duration) -> windows_service::Result<()> {
+    let started = Instant::now();
+    loop {
+        let status = service.query_status()?;
+        if status.current_state == ServiceState::Stopped {
+            return Ok(());
+        }
+        if started.elapsed() >= timeout {
+            return Err(windows_service::Error::Winapi(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "service did not reach stopped state before the bounded deadline",
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub fn uninstall_service() -> windows_service::Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = open_service_for_change(&manager)?;
+    if let Ok(status) = service.query_status() {
+        if status.current_state != ServiceState::Stopped {
+            let _ = service.stop();
+            let _ = wait_for_stopped(&service, Duration::from_secs(12));
+        }
+    }
+    service.delete()?;
+    println!("uninstalled service {SERVICE_NAME}; ownership evidence under %ProgramData%\\power-mode was preserved");
+    Ok(())
+}
+
+pub fn start_service() -> windows_service::Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = open_service_for_change(&manager)?;
+    service.start::<&str>(&[])?;
+    println!("start requested for {SERVICE_NAME}");
+    Ok(())
+}
+
+pub fn stop_service() -> windows_service::Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = open_service_for_change(&manager)?;
+    service.stop()?;
+    println!("stop requested for {SERVICE_NAME}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pipe_acl_has_no_anonymous_everyone_or_remote_grant() {
+        assert!(super::PIPE_SDDL.contains("(A;;GA;;;SY)"));
+        assert!(super::PIPE_SDDL.contains("(A;;GA;;;BA)"));
+        assert!(super::PIPE_SDDL.contains("(A;;GRGW;;;AU)"));
+        assert!(!super::PIPE_SDDL.contains(";;;AN"));
+        assert!(!super::PIPE_SDDL.contains(";;;WD"));
+        assert!(super::PIPE_SDDL.starts_with("D:P"));
+    }
+}

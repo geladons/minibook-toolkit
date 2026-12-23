@@ -36,6 +36,10 @@ eframe = { version = "0.38.1", default-features = false, features = ["glow", "de
 # Round-6 debugging proved this necessary: a silent immediate-viewport window
 # creation failure was invisible until the bridge existed.
 log = "0.4"
+# SHA-256 is required to pin the exact upstream-signed PawnIO module blobs
+# before asking the driver to load them. The driver performs signature
+# enforcement; the hash pin protects versioning/provenance on our side.
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 # Small, focused binding used only for the per-user Run registry key.
@@ -45,7 +49,19 @@ winreg = "0.56"
 wmi = { version = "0.18", default-features = false }
 # The rustup GNU self-contained import set has no libpdh.a, so PDH is called
 # through the windows crate's own import libraries instead of manual #[link].
-windows = { version = "0.62.2", default-features = false, features = ["Win32_System_Performance"] }
+windows = { version = "0.62.2", default-features = false, features = [
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+] }
+# MIT/Apache Windows-service infrastructure. The broker must speak correctly
+# to SCM (including power events), so hand-rolling the service-control
+# dispatcher would add risk rather than remove it.
+windows-service = "0.8.1"
 
 [profile.release]
 # The UI is event-driven and computationally trivial, so optimize for size rather than peak speed.
