@@ -1056,9 +1056,21 @@ impl PowerModeApp {
                     captured.values.len()
                 ));
                 // This save is the crash-safety boundary: originals must be on
-                // disk before any RTCWAKE write happens.
-                self.save_config();
-                if self.store.config.windows.rtcwake_backup.is_empty() {
+                // disk before any RTCWAKE write happens. A failed save is not
+                // a soft warning here; it refuses the write phase because a
+                // crash afterwards would otherwise leave no truthful restore.
+                let backup_durable = self.save_config();
+                if !backup_durable {
+                    self.rtcwake_op_in_progress = false;
+                    let strings = crate::i18n::strings(self.lang);
+                    let message = strings
+                        .status_sleep_guardian_backup_save_failed
+                        .to_owned();
+                    crate::logging::log_line(&format!(
+                        "rtcwake apply refused: {message}"
+                    ));
+                    self.status_message = Some(message);
+                } else if self.store.config.windows.rtcwake_backup.is_empty() {
                     self.rtcwake_op_in_progress = false;
                     let message = crate::i18n::strings(self.lang)
                         .status_sleep_guardian_no_capture
@@ -1194,14 +1206,32 @@ impl PowerModeApp {
                         if self.persist_remediation_backup(area, original) {
                             // Crash-safety boundary: the original is durable before
                             // the UAC prompt/helper can exist. Never overwrite an
-                            // older backup inside this method.
-                            self.save_config();
-                            crate::logging::log_line(&format!(
-                                "sleep remediation {} original {original:?} persisted; starting elevated write {}",
-                                area.stable_label(),
-                                operation.stable_label()
-                            ));
-                            self.spawn_sleep_remediation_execution(area, operation, false);
+                            // older backup inside this method, and never treat a
+                            // failed config write as durable merely because the
+                            // in-memory value was updated.
+                            if self.save_config() {
+                                crate::logging::log_line(&format!(
+                                    "sleep remediation {} original {original:?} persisted; starting elevated write {}",
+                                    area.stable_label(),
+                                    operation.stable_label()
+                                ));
+                                self.spawn_sleep_remediation_execution(area, operation, false);
+                            } else {
+                                self.sleep_remediation_in_progress = None;
+                                let detail = crate::i18n::strings(self.lang)
+                                    .status_sleep_remediation_backup_save_failed
+                                    .to_owned();
+                                crate::logging::log_line(&format!(
+                                    "sleep remediation {} write refused: backup was not durable",
+                                    area.stable_label()
+                                ));
+                                self.sleep_remediation_status = Some(SleepRemediationUiStatus {
+                                    area,
+                                    kind: SleepRemediationStatusKind::Failed,
+                                    rollback: false,
+                                    detail,
+                                });
+                            }
                         } else {
                             self.sleep_remediation_in_progress = None;
                             self.sleep_remediation_status = Some(SleepRemediationUiStatus {
@@ -2505,11 +2535,17 @@ impl PowerModeApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    pub(crate) fn save_config(&mut self) {
+    /// Persist the config and report whether the durable write succeeded.
+    /// Most preference callers only log failure, but backup/state-machine
+    /// boundaries must use the boolean and refuse the following system write
+    /// when the original state is not durable.
+    pub(crate) fn save_config(&mut self) -> bool {
         if let Err(err) = self.store.save() {
             crate::logging::log_line(&format!("config save failed: {err}"));
+            false
         } else {
             self.config_file_stamp = config_stamp(self.store.path());
+            true
         }
     }
 
