@@ -29,4 +29,4 @@ if ($existing) {
 }
 
 Get-Service -Name 'power-mode-hw' | Format-List Name, Status, StartType
-"install script finished; service is NOT started — start it explicitly for validation"
+"install script finished; service is NOT started - start it explicitly for validation"

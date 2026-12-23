@@ -1,7 +1,7 @@
 # power-mode round-9 phase-2/3 CONSOLIDATED live-validation harness (elevated).
 #
 # UNLIKE the phase-1 harness, this round intentionally performs hardware
-# writes — strictly through the power-mode service whitelist, every one
+# writes - strictly through the power-mode service whitelist, every one
 # verified by readback, every phase ending in the safe end state:
 #
 #   * RAPL: one mild power-limit profile (PL1 20 W / PL2 40 W) is applied,
@@ -11,7 +11,7 @@
 #     control and the release is verified.
 #
 # Safety notes for the user approving this elevation:
-#   * If ThrottleStop is running, RAPL writes are REFUSED by design — close
+#   * If ThrottleStop is running, RAPL writes are REFUSED by design - close
 #     ThrottleStop first if you want the write path validated (the refusal
 #     itself is also valid evidence of conflict honesty).
 #   * The service releases all ownership on shutdown, and startup recovery
@@ -54,7 +54,7 @@ cmd /c "`"$diagExe`" > `"$diagOut`" 2>&1"
 
 # 2. Start the console broker in this elevated session.
 $broker = Start-Process -PassThru -NoNewWindow `
-    -FilePath (Join-Path $root 'target\debug\power-mode-hw.exe') `
+    -FilePath (Join-Path $root 'target\release\power-mode-hw.exe') `
     -ArgumentList '--console' `
     -RedirectStandardOutput (Join-Path $out 'broker-stdout.txt') `
     -RedirectStandardError (Join-Path $out 'broker-stderr.txt')
