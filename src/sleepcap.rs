@@ -429,35 +429,29 @@ pub fn hibernation_status_with_policy(
     parsed
 }
 
-/// Parse RTCWAKE AC/DC indices from `powercfg /qh <scheme> SUB_SLEEP` output.
-/// GUID matching is language-independent; the "Current AC/DC Power Setting
-/// Index" lines are canonical powercfg English on Windows systems and are
-/// already relied on by the existing backend parser.
+/// Parse RTCWAKE AC/DC indices from targeted `powercfg /qh` output. The
+/// setting GUID anchors the relevant region without localized labels; the
+/// shared scalar parser then uses powercfg's stable AC-then-DC hex-value
+/// ordering. If a whole subgroup rather than a single setting is ever passed,
+/// parsing stops before the next foreign GUID-shaped row instead of leaking
+/// values from another setting.
 pub fn parse_wake_timer_qh(text: &str) -> Option<(u32, u32)> {
     let lower = text.to_ascii_lowercase();
     let start = lower.find(RTCWAKE_GUID)?;
-    let mut ac = None;
-    let mut dc = None;
-    for line in lower[start..].lines() {
-        if line.contains("power setting guid:")
-            && !line.contains(RTCWAKE_GUID)
-            && ac.is_some()
-            && dc.is_some()
-        {
-            break;
+    let region = &text[start..];
+    let mut scoped = String::new();
+    for (index, line) in region.lines().enumerate() {
+        if index != 0 {
+            if let Some(guid) = crate::powercfgparse::extract_guid(line) {
+                if !guid.eq_ignore_ascii_case(RTCWAKE_GUID) {
+                    break;
+                }
+            }
         }
-        if let Some(pos) = line.find("current ac power setting index:") {
-            ac = parse_hex_index(&line[pos..]);
-        } else if let Some(pos) = line.find("current dc power setting index:") {
-            dc = parse_hex_index(&line[pos..]);
-        }
+        scoped.push_str(line);
+        scoped.push('\n');
     }
-    Some((ac?, dc?))
-}
-
-fn parse_hex_index(text: &str) -> Option<u32> {
-    let hex = text.split("0x").nth(1)?.get(..8)?;
-    u32::from_str_radix(hex, 16).ok()
+    crate::powercfgparse::parse_setting_indices(&scoped)
 }
 
 #[cfg(windows)]
@@ -789,6 +783,18 @@ mod tests {
         assert_eq!(parse_wake_timer_qh("no such guid"), None);
         let malformed = "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d\nCurrent AC Power Setting Index: potato\nCurrent DC Power Setting Index: 0x00000000\n";
         assert_eq!(parse_wake_timer_qh(malformed), None);
+    }
+
+    #[test]
+    fn wake_timer_parser_survives_localized_value_labels() {
+        let text = "  Power Setting GUID: bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d  (localized name)\n    localized AC row: 0x00000001\n    localized DC row: 0x00000000\n";
+        assert_eq!(parse_wake_timer_qh(text), Some((1, 0)));
+    }
+
+    #[test]
+    fn wake_timer_parser_does_not_leak_next_setting_values() {
+        let text = "  Power Setting GUID: bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d  (localized name)\n    localized AC row: 0x00000001\n    localized DC row: 0x00000000\n  Power Setting GUID: 29f6c1db-86da-48c5-9fdb-f2b67b1f44da  (other)\n    localized AC row: 0x00000002\n    localized DC row: 0x00000002\n";
+        assert_eq!(parse_wake_timer_qh(text), Some((1, 0)));
     }
 
     #[test]

@@ -479,31 +479,12 @@ pub fn reactivate_active_scheme() -> Result<()> {
     }
 }
 
-/// Parse the `Current AC/DC Power Setting Index` hex lines of a targeted
-/// `powercfg /qh` power-setting query. Possible-value lines are ignored by
-/// keying on the exact `Current` prefixes.
+/// Parse the AC/DC hex values of a targeted `powercfg /qh` power-setting
+/// query. The shared parser uses powercfg's stable value shape and AC-then-DC
+/// ordering rather than localized row labels; this matters for RTCWAKE and
+/// lid/power-button backups on non-English Windows installations.
 fn parse_power_setting_indices(text: &str) -> Option<(u32, u32)> {
-    let mut ac = None;
-    let mut dc = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(value) = trimmed.strip_prefix("Current AC Power Setting Index:") {
-            ac = parse_hex_index(value.trim());
-        } else if let Some(value) = trimmed.strip_prefix("Current DC Power Setting Index:") {
-            dc = parse_hex_index(value.trim());
-        }
-    }
-    match (ac, dc) {
-        (Some(ac), Some(dc)) => Some((ac, dc)),
-        _ => None,
-    }
-}
-
-fn parse_hex_index(text: &str) -> Option<u32> {
-    let hex = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))?;
-    u32::from_str_radix(hex, 16).ok()
+    crate::powercfgparse::parse_setting_indices(text)
 }
 
 fn run_powercfg(args: &[&str]) -> Result<String> {
@@ -601,6 +582,12 @@ mod tests {
             parse_power_setting_indices("Current AC Power Setting Index: 0x00000001"),
             None
         );
+    }
+
+    #[test]
+    fn power_setting_indices_parser_is_label_localization_independent() {
+        let text = "localized AC row: 0x00000001\r\nlocalized DC row: 0x00000000\r\n";
+        assert_eq!(parse_power_setting_indices(text), Some((1, 0)));
     }
 
     #[test]

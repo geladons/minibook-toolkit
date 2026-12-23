@@ -14,6 +14,7 @@ pub mod logging;
 pub mod mode;
 pub mod panel;
 pub mod power_button;
+pub mod powercfgparse;
 pub(crate) mod process;
 pub mod rtcwake;
 pub mod settings;
