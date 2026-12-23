@@ -24,6 +24,7 @@ pub enum Section {
     General,
     Modes,
     PowerButton,
+    SleepBattery,
     AgentDisplay,
     Widget,
     ThrottleStop,
@@ -197,6 +198,7 @@ impl PowerModeApp {
             (Section::General, strings.settings_section_general),
             (Section::Modes, strings.settings_section_modes),
             (Section::PowerButton, strings.settings_section_power_button),
+            (Section::SleepBattery, strings.settings_section_sleep),
             (Section::AgentDisplay, strings.settings_section_agent),
             (Section::Widget, strings.settings_section_widget),
             (Section::ThrottleStop, strings.settings_section_throttlestop),
@@ -265,6 +267,7 @@ impl PowerModeApp {
                     Section::General => self.render_settings_general(ui),
                     Section::Modes => self.render_settings_modes(ui),
                     Section::PowerButton => self.render_settings_power_button(ui),
+                    Section::SleepBattery => self.render_settings_sleep(ui),
                     Section::AgentDisplay => self.render_settings_agent(ui),
                     Section::Widget => self.render_settings_widget(ui),
                     Section::ThrottleStop => self.render_settings_throttlestop(ui),
@@ -633,6 +636,387 @@ impl PowerModeApp {
         caption(ui, strings.settings_lid_precedence_note);
     }
 
+    fn render_settings_sleep(&mut self, ui: &mut egui::Ui) {
+        use crate::sleepremediate::{OperationAvailability, RemediationArea, RemediationOperation};
+
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_sleep);
+        caption(ui, strings.settings_sleep_intro);
+        ui.add_space(4.0);
+        note_box(ui, strings.settings_sleep_data_note);
+        ui.add_space(8.0);
+
+        // Snapshot cloning is deliberate and cheap: at most eight UI sessions
+        // plus capability structs. It keeps this render free of long-lived
+        // borrows while buttons mutate app state and spawn workers.
+        let snapshot = self.sleep_snapshot.clone();
+        let remediation_busy = self.sleep_remediation_in_progress.is_some();
+
+        // --- guardian thresholds ------------------------------------------------
+        subheading(ui, strings.settings_sleep_thresholds_header);
+        for ac_branch in [true, false] {
+            let mut minutes = if ac_branch {
+                self.store.config.hibernate_after_sleep_minutes_ac
+            } else {
+                self.store.config.hibernate_after_sleep_minutes_dc
+            };
+            let label = if ac_branch {
+                strings.settings_sleep_ac_label
+            } else {
+                strings.settings_sleep_dc_label
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(label).color(theme::text_primary()).size(11.5));
+                let response = ui.add(
+                    egui::DragValue::new(&mut minutes)
+                        .range(0..=1440)
+                        .speed(1.0)
+                        .suffix(format!(" {}", strings.settings_sleep_minutes_suffix)),
+                );
+                if response.changed() {
+                    if ac_branch {
+                        self.store.config.hibernate_after_sleep_minutes_ac = minutes;
+                    } else {
+                        self.store.config.hibernate_after_sleep_minutes_dc = minutes;
+                    }
+                    crate::logging::log_line(&format!(
+                        "sleep guardian {} threshold changed to {minutes} min",
+                        if ac_branch { "AC" } else { "battery" }
+                    ));
+                    self.reconfigure_sleep_guardian();
+                }
+            });
+        }
+        caption(ui, strings.settings_sleep_never_hint);
+        if let Some(snapshot) = snapshot.as_ref() {
+            let blockers = snapshot.capabilities.auto_hibernate_blockers();
+            if !blockers.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(strings.settings_sleep_guardian_blockers)
+                        .size(11.0)
+                        .color(Color32::from_rgb(235, 170, 90)),
+                );
+                for blocker in blockers {
+                    ui.label(
+                        egui::RichText::new(format!("• {}", blocker_text(blocker, strings)))
+                            .size(10.5)
+                            .color(theme::text_secondary()),
+                    );
+                }
+            }
+        }
+        ui.add_space(12.0);
+
+        // --- capabilities and remediation ----------------------------------------
+        subheading(ui, strings.settings_sleep_capabilities_header);
+        let Some(snapshot) = snapshot.as_ref() else {
+            if let Some(error) = self.sleep_snapshot_error.as_deref() {
+                ui.label(
+                    egui::RichText::new(format!("{}: {error}", strings.settings_sleep_error))
+                        .size(11.0)
+                        .color(Color32::from_rgb(235, 120, 90)),
+                );
+            } else {
+                caption(ui, strings.settings_sleep_loading);
+            }
+            ui.add_space(10.0);
+            self.render_sleep_report_controls(ui, strings);
+            return;
+        };
+        let caps = &snapshot.capabilities;
+
+        // Hibernation: one-click enable when disabled, exact rollback when a
+        // power-mode backup exists. Disabling hibernation is never offered as
+        // a "fix"; it exists only as rollback of our enable write.
+        let hibernate_state = match caps.hibernation {
+            crate::sleepcap::HibernationStatus::Enabled => strings.settings_sleep_state_enabled,
+            crate::sleepcap::HibernationStatus::Disabled => strings.settings_sleep_state_disabled,
+            crate::sleepcap::HibernationStatus::Unsupported => strings.settings_sleep_state_unsupported,
+            crate::sleepcap::HibernationStatus::Unknown => strings.settings_sleep_state_unknown,
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {hibernate_state}",
+                    strings.settings_sleep_hibernation_label
+                ))
+                .size(11.5)
+                .color(theme::text_primary()),
+            );
+            let availability = crate::sleepremediate::availability(caps, RemediationOperation::HibernateOn);
+            if availability == OperationAvailability::Available {
+                let button = ui.add_enabled(
+                    !remediation_busy,
+                    egui::Button::new(strings.settings_sleep_enable_hibernate),
+                );
+                if button.clicked() {
+                    self.start_sleep_remediation_forward(RemediationArea::Hibernate);
+                }
+            }
+            if self
+                .store
+                .config
+                .windows
+                .remediation_hibernate_original_enabled
+                .is_some()
+            {
+                let rollback = ui.add_enabled(
+                    !remediation_busy,
+                    egui::Button::new(strings.settings_sleep_rollback),
+                );
+                if rollback.clicked() {
+                    self.start_sleep_remediation_rollback(RemediationArea::Hibernate);
+                }
+            }
+        });
+        ui.add_space(6.0);
+
+        // Fast Startup is a real toggle in both directions. Whichever way the
+        // user writes, the pre-write value is backed up first; rollback restores
+        // that exact value rather than guessing a factory default.
+        let fast_state = match caps.fast_startup_enabled {
+            Some(true) => strings.settings_sleep_state_enabled,
+            Some(false) => strings.settings_sleep_state_disabled,
+            None => strings.settings_sleep_state_unknown,
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {fast_state}",
+                    strings.settings_sleep_fast_startup_label
+                ))
+                .size(11.5)
+                .color(theme::text_primary()),
+            );
+            if let Some(enabled) = caps.fast_startup_enabled {
+                let (operation, label) = if enabled {
+                    (
+                        RemediationOperation::FastStartupOff,
+                        strings.settings_sleep_fast_startup_off,
+                    )
+                } else {
+                    (
+                        RemediationOperation::FastStartupOn,
+                        strings.settings_sleep_fast_startup_on,
+                    )
+                };
+                let availability = crate::sleepremediate::availability(caps, operation);
+                if availability == OperationAvailability::Available {
+                    let button = ui.add_enabled(!remediation_busy, egui::Button::new(label));
+                    if button.clicked() {
+                        self.start_sleep_remediation_operation(RemediationArea::FastStartup, operation);
+                    }
+                }
+            }
+            if self
+                .store
+                .config
+                .windows
+                .remediation_fast_startup_original_enabled
+                .is_some()
+            {
+                let rollback = ui.add_enabled(
+                    !remediation_busy,
+                    egui::Button::new(strings.settings_sleep_rollback),
+                );
+                if rollback.clicked() {
+                    self.start_sleep_remediation_rollback(RemediationArea::FastStartup);
+                }
+            }
+        });
+        caption(ui, strings.settings_sleep_fast_startup_explain);
+        ui.add_space(8.0);
+
+        // PlatformAoAcOverride is detection-gated. On this round's classic-S3
+        // machine the control is intentionally absent and the reason is visible.
+        if caps.aoac_override_relevant() {
+            let aoac_state = match (caps.aoac_override_present, caps.aoac_override_value) {
+                (Some(true), Some(value)) => format!("{} ({value})", strings.settings_sleep_state_present),
+                (Some(false), _) => strings.settings_sleep_state_absent.to_owned(),
+                _ => strings.settings_sleep_state_unknown.to_owned(),
+            };
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}: {aoac_state}",
+                        strings.settings_sleep_aoac_label
+                    ))
+                    .size(11.5)
+                    .color(theme::text_primary()),
+                );
+                let availability = crate::sleepremediate::availability(
+                    caps,
+                    RemediationOperation::AoAcOverrideApply,
+                );
+                if availability == OperationAvailability::Available {
+                    let button = ui.add_enabled(
+                        !remediation_busy,
+                        egui::Button::new(strings.settings_sleep_apply_aoac),
+                    );
+                    if button.clicked() {
+                        self.start_sleep_remediation_forward(RemediationArea::AoAcOverride);
+                    }
+                }
+                if self.store.config.windows.remediation_aoac_backup().is_some() {
+                    let rollback = ui.add_enabled(
+                        !remediation_busy,
+                        egui::Button::new(strings.settings_sleep_rollback),
+                    );
+                    if rollback.clicked() {
+                        self.start_sleep_remediation_rollback(RemediationArea::AoAcOverride);
+                    }
+                }
+            });
+            note_box(ui, strings.settings_sleep_aoac_explain);
+        } else {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {}",
+                    strings.settings_sleep_aoac_label, strings.settings_sleep_aoac_not_needed
+                ))
+                .size(10.5)
+                .color(theme::text_faint()),
+            );
+        }
+        if remediation_busy {
+            ui.label(
+                egui::RichText::new(strings.settings_sleep_in_progress)
+                    .size(10.5)
+                    .color(Color32::from_rgb(126, 190, 235)),
+            );
+        }
+        if let Some(status) = self.sleep_remediation_status.as_deref() {
+            ui.label(
+                egui::RichText::new(status)
+                    .size(10.0)
+                    .color(theme::text_faint()),
+            );
+        }
+        ui.add_space(12.0);
+
+        self.render_sleep_report_controls(ui, strings);
+        ui.add_space(12.0);
+
+        // --- sessions -------------------------------------------------------------
+        subheading(ui, strings.settings_sleep_recent_header);
+        if snapshot.recent_sessions.is_empty() {
+            caption(ui, strings.panel_sleep_no_sessions);
+        } else {
+            for session in snapshot.recent_sessions.iter() {
+                ui.label(
+                    egui::RichText::new(detailed_sleep_session_line(session, strings))
+                        .color(theme::text_secondary())
+                        .font(FontId::monospace(10.2)),
+                );
+            }
+        }
+        ui.add_space(12.0);
+
+        // --- raw Windows wake diagnostics ------------------------------------------
+        subheading(ui, strings.settings_sleep_wake_diagnostics_header);
+        let mut any_diagnostics = false;
+        if let Some(text) = snapshot.wake_diagnostics.lastwake_text.as_deref() {
+            any_diagnostics = true;
+            egui::CollapsingHeader::new(strings.settings_sleep_lastwake)
+                .id_salt("sleep-lastwake")
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(text)
+                            .color(theme::text_secondary())
+                            .font(FontId::monospace(10.0)),
+                    );
+                });
+        }
+        if let Some(text) = snapshot.wake_diagnostics.waketimers_text.as_deref() {
+            any_diagnostics = true;
+            egui::CollapsingHeader::new(strings.settings_sleep_waketimers)
+                .id_salt("sleep-waketimers")
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(text)
+                            .color(theme::text_secondary())
+                            .font(FontId::monospace(10.0)),
+                    );
+                });
+        }
+        for error in &snapshot.wake_diagnostics.errors {
+            ui.label(
+                egui::RichText::new(error)
+                    .size(10.0)
+                    .color(Color32::from_rgb(235, 150, 90)),
+            );
+        }
+        if !any_diagnostics && snapshot.wake_diagnostics.errors.is_empty() {
+            caption(ui, strings.settings_sleep_no_wake_diagnostics);
+        }
+    }
+
+    fn render_sleep_report_controls(&mut self, ui: &mut egui::Ui, strings: &crate::i18n::Strings) {
+        subheading(ui, strings.settings_sleep_report_button);
+        if self.detailed_report_in_progress {
+            ui.label(
+                egui::RichText::new(strings.settings_sleep_report_in_progress)
+                    .size(11.0)
+                    .color(Color32::from_rgb(126, 190, 235)),
+            );
+        } else if ui.button(strings.settings_sleep_report_button).clicked() {
+            self.generate_detailed_sleep_report();
+        }
+        match self.detailed_report_result.as_ref() {
+            None => caption(ui, strings.settings_sleep_report_notrun),
+            Some(Err(err)) => {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}: {err}",
+                        strings.settings_sleep_report_failed
+                    ))
+                    .size(10.5)
+                    .color(Color32::from_rgb(235, 120, 90)),
+                );
+            }
+            Some(Ok(report)) => {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}: {}",
+                        strings.settings_sleep_report_output,
+                        report.output_dir.display()
+                    ))
+                    .size(10.0)
+                    .color(theme::text_faint()),
+                );
+                for (name, outcome) in [
+                    ("SleepStudy", &report.sleepstudy),
+                    ("Energy", &report.energy),
+                ] {
+                    ui.label(
+                        egui::RichText::new(format!("{name}: {}", report_outcome_text(outcome, strings)))
+                            .size(10.2)
+                            .color(theme::text_secondary()),
+                    );
+                }
+                if !report.opened.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {}",
+                            strings.settings_sleep_report_opened,
+                            report.opened.len()
+                        ))
+                        .size(10.0)
+                        .color(theme::text_faint()),
+                    );
+                }
+                for error in &report.open_errors {
+                    ui.label(
+                        egui::RichText::new(error)
+                            .size(10.0)
+                            .color(Color32::from_rgb(235, 150, 90)),
+                    );
+                }
+            }
+        }
+    }
+
     fn render_settings_agent(&mut self, ui: &mut egui::Ui) {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_agent);
@@ -881,6 +1265,72 @@ fn slug_label(slug: &str, strings: &crate::i18n::Strings) -> String {
         .find(|mode| mode.slug() == slug)
         .map(|mode| localized_mode_name(mode, strings).to_owned())
         .unwrap_or_else(|| slug.to_owned())
+}
+
+fn blocker_text(
+    blocker: crate::sleepcap::AutoHibernateBlocker,
+    strings: &crate::i18n::Strings,
+) -> &'static str {
+    use crate::sleepcap::AutoHibernateBlocker;
+    match blocker {
+        AutoHibernateBlocker::WindowsOnly => strings.sleep_blocker_windows_only,
+        AutoHibernateBlocker::NoSleepState => strings.sleep_blocker_no_sleep,
+        AutoHibernateBlocker::HibernateDisabled => strings.sleep_blocker_hibernate_disabled,
+        AutoHibernateBlocker::HibernateUnsupported => strings.sleep_blocker_hibernate_unsupported,
+        AutoHibernateBlocker::HibernateUnknown => strings.sleep_blocker_hibernate_unknown,
+        AutoHibernateBlocker::NoBattery => strings.sleep_blocker_no_battery,
+        AutoHibernateBlocker::BatteryUnknown => strings.sleep_blocker_battery_unknown,
+    }
+}
+
+fn report_outcome_text(
+    outcome: &crate::sleepreport::ReportOutcome,
+    strings: &crate::i18n::Strings,
+) -> String {
+    match outcome {
+        crate::sleepreport::ReportOutcome::Generated { path } => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+        crate::sleepreport::ReportOutcome::SkippedUnsupported { reason } => {
+            format!("{} — {reason}", strings.settings_sleep_report_skipped)
+        }
+        crate::sleepreport::ReportOutcome::Failed { error } => {
+            format!("{} — {error}", strings.settings_sleep_report_failed)
+        }
+    }
+}
+
+fn detailed_sleep_session_line(
+    session: &crate::sleepjournal::SleepSession,
+    strings: &crate::i18n::Strings,
+) -> String {
+    let mut parts = vec![
+        crate::sleepforensics::format_unix_ms_utc(session.sleep_unix_ms),
+        crate::panel::sleep_duration_text(session.duration_ms(), strings),
+    ];
+    if let Some(measurement) = crate::sleepjournal::assess_drain(session) {
+        parts.push(format!(
+            "{} {:+.1}% ({:+.2}%/h)",
+            strings.panel_sleep_lost, measurement.percent_points, measurement.percent_per_hour
+        ));
+    } else {
+        parts.push(format!("{} —", strings.panel_sleep_lost));
+    }
+    parts.push(crate::panel::wake_source_text(session, strings));
+    if crate::sleepforensics::is_hibernate_session(session) {
+        parts.push(strings.panel_sleep_hibernate.to_owned());
+    }
+    parts.join(" · ")
+}
+
+fn subheading(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(13.0)
+            .color(theme::text_primary()),
+    );
+    ui.add_space(4.0);
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {

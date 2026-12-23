@@ -988,7 +988,7 @@ fn utc_clock(unix_ms: i64) -> String {
     format!("{:02}:{:02}Z", minute_of_day / 60, minute_of_day % 60)
 }
 
-fn sleep_duration_text(duration_ms: i64, strings: &crate::i18n::Strings) -> String {
+pub(crate) fn sleep_duration_text(duration_ms: i64, strings: &crate::i18n::Strings) -> String {
     let (hours, minutes) = crate::sleepforensics::duration_hours_minutes(duration_ms);
     if hours > 0 {
         format!(
@@ -1000,7 +1000,7 @@ fn sleep_duration_text(duration_ms: i64, strings: &crate::i18n::Strings) -> Stri
     }
 }
 
-fn wake_source_text(
+pub(crate) fn wake_source_text(
     session: &crate::sleepjournal::SleepSession,
     strings: &crate::i18n::Strings,
 ) -> String {

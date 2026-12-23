@@ -114,6 +114,7 @@ enum BackendEvent {
     /// rollback state.
     SleepRemediationProbeFinished {
         area: crate::sleepremediate::RemediationArea,
+        operation: crate::sleepremediate::RemediationOperation,
         prepared: Result<crate::sleepremediate::PrepareOutcome, String>,
     },
     /// Elevated remediation helper finished. `rollback` means the operation
@@ -1122,7 +1123,11 @@ impl PowerModeApp {
                     }
                 }
             }
-            BackendEvent::SleepRemediationProbeFinished { area, prepared } => {
+            BackendEvent::SleepRemediationProbeFinished {
+                area,
+                operation,
+                prepared,
+            } => {
                 match prepared {
                     Ok(crate::sleepremediate::PrepareOutcome::AlreadySatisfied) => {
                         self.sleep_remediation_in_progress = None;
@@ -1145,13 +1150,9 @@ impl PowerModeApp {
                             crate::logging::log_line(&format!(
                                 "sleep remediation {} original {original:?} persisted; starting elevated write {}",
                                 area.stable_label(),
-                                area.forward_operation().stable_label()
+                                operation.stable_label()
                             ));
-                            self.spawn_sleep_remediation_execution(
-                                area,
-                                area.forward_operation(),
-                                false,
-                            );
+                            self.spawn_sleep_remediation_execution(area, operation, false);
                         } else {
                             self.sleep_remediation_in_progress = None;
                             self.sleep_remediation_status = Some(format!(
@@ -1771,12 +1772,23 @@ impl PowerModeApp {
         }
     }
 
-    /// Begin a forward one-click remediation. A fresh unelevated probe runs
-    /// first; the exact original it returns is persisted before the elevated
-    /// helper is launched. This ordering is the crash-safety invariant.
+    /// Begin the product's canonical forward remediation for an area.
     pub(crate) fn start_sleep_remediation_forward(
         &mut self,
         area: crate::sleepremediate::RemediationArea,
+    ) {
+        self.start_sleep_remediation_operation(area, area.forward_operation());
+    }
+
+    /// Begin one explicit low-level remediation write. A fresh unelevated
+    /// probe runs first; the exact original it returns is persisted before
+    /// the elevated helper is launched. This ordering is the crash-safety
+    /// invariant. Fast Startup uses this general entry point in both
+    /// directions because it is a user-facing toggle, not merely a fix.
+    pub(crate) fn start_sleep_remediation_operation(
+        &mut self,
+        area: crate::sleepremediate::RemediationArea,
+        operation: crate::sleepremediate::RemediationOperation,
     ) {
         if self.sleep_remediation_in_progress.is_some() {
             self.status_message = Some("Sleep remediation is already in progress".to_owned());
@@ -1785,18 +1797,22 @@ impl PowerModeApp {
         self.sleep_remediation_in_progress = Some(area);
         self.sleep_remediation_status = Some(format!("{}: probing current state", area.stable_label()));
         crate::logging::log_line(&format!(
-            "sleep remediation {} requested; probing before elevation",
-            area.stable_label()
+            "sleep remediation {} ({}) requested; probing before elevation",
+            area.stable_label(),
+            operation.stable_label()
         ));
-        let forward = area.forward_operation();
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
             .name("power-mode-sleepfix-probe".to_owned())
             .spawn(move || {
                 let caps = crate::sleepcap::probe();
-                let prepared = crate::sleepremediate::prepare_operation(&caps, forward);
-                let _ = tx.send(BackendEvent::SleepRemediationProbeFinished { area, prepared });
+                let prepared = crate::sleepremediate::prepare_operation(&caps, operation);
+                let _ = tx.send(BackendEvent::SleepRemediationProbeFinished {
+                    area,
+                    operation,
+                    prepared,
+                });
                 egui_ctx.request_repaint();
             });
         if let Err(err) = spawn_result {
