@@ -973,6 +973,18 @@ impl PowerModeApp {
                     );
                 });
         }
+        if let Some(text) = snapshot.wake_diagnostics.wake_armed_devices_text.as_deref() {
+            any_diagnostics = true;
+            egui::CollapsingHeader::new(strings.settings_sleep_wake_armed_devices)
+                .id_salt("sleep-wake-armed-devices")
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(text)
+                            .color(theme::text_secondary())
+                            .font(FontId::monospace(10.0)),
+                    );
+                });
+        }
         for error in &snapshot.wake_diagnostics.errors {
             ui.label(
                 egui::RichText::new(error)

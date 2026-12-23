@@ -34,6 +34,10 @@ const GUARDIAN_HIBERNATE_MATCH_WINDOW_MS: i64 = 180_000;
 pub struct WakeDiagnostics {
     pub lastwake_text: Option<String>,
     pub waketimers_text: Option<String>,
+    /// Devices currently armed to wake the machine (`powercfg /devicequery
+    /// wake_armed`). Raw text is localized by Windows and therefore not
+    /// machine-parsed.
+    pub wake_armed_devices_text: Option<String>,
     pub errors: Vec<String>,
 }
 
@@ -336,6 +340,12 @@ fn collect_wake_diagnostics() -> WakeDiagnostics {
         Ok(text) => result.waketimers_text = condense_powercfg_text(&text, 16),
         Err(err) => result.errors.push(format!("powercfg /waketimers: {err}")),
     }
+    match run_powercfg_readonly(&["/devicequery", "wake_armed"]) {
+        Ok(text) => result.wake_armed_devices_text = condense_powercfg_text(&text, 20),
+        Err(err) => result
+            .errors
+            .push(format!("powercfg /devicequery wake_armed: {err}")),
+    }
     result
 }
 
@@ -344,6 +354,7 @@ fn collect_wake_diagnostics() -> WakeDiagnostics {
     WakeDiagnostics {
         lastwake_text: None,
         waketimers_text: None,
+        wake_armed_devices_text: None,
         errors: vec!["powercfg wake diagnostics exist only on Windows".to_owned()],
     }
 }
