@@ -1054,9 +1054,9 @@ impl PowerModeApp {
                 self.save_config();
                 if self.store.config.windows.rtcwake_backup.is_empty() {
                     self.rtcwake_op_in_progress = false;
-                    let message =
-                        "Sleep guardian: no RTCWAKE values could be captured; schemes untouched"
-                            .to_owned();
+                    let message = crate::i18n::strings(self.lang)
+                        .status_sleep_guardian_no_capture
+                        .to_owned();
                     crate::logging::log_line(&message);
                     self.status_message = Some(message);
                     self.continue_rtcwake_ops_if_needed(thresholds);
