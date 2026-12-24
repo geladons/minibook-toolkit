@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod appautomate;
 pub mod app;
 pub mod autostart;
 pub mod backend;
