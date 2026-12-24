@@ -436,7 +436,7 @@ pub fn hwstate_dir() -> PathBuf {
 /// (RX, which does not exist) disables every hardware write path behind
 /// the fail-closed gate. Regression-covered by a Win32 conversion test.
 #[cfg(windows)]
-pub(crate) const STATE_DIR_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)";
+pub(crate) const STATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;AU)";
 
 /// Create the state directory if needed and (on Windows) harden its DACL.
 /// The hardened descriptor is a protected DACL: SYSTEM and Builtin
@@ -446,6 +446,18 @@ pub(crate) const STATE_DIR_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;A
 /// degradation that must remain visible.
 #[cfg(windows)]
 pub fn ensure_secure_hwstate_dir() -> Result<PathBuf, String> {
+    let dir = hwstate_dir();
+    harden_state_dir(&dir)?;
+    Ok(dir)
+}
+
+/// The testable core: create-if-needed, apply the hardened DACL, verify by
+/// read-back. Split from ensure_secure_hwstate_dir so the regression test
+/// can exercise a temporary directory - the descriptor-base-as-DACL defect
+/// only ever surfaces on a real object, which is exactly why it survived
+/// every pre-live-round test.
+#[cfg(windows)]
+fn harden_state_dir(dir: &std::path::Path) -> Result<(), String> {
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         SetNamedSecurityInfoW, SE_FILE_OBJECT,
@@ -456,8 +468,7 @@ pub fn ensure_secure_hwstate_dir() -> Result<PathBuf, String> {
     };
     use windows::core::PCWSTR;
 
-    let dir = hwstate_dir();
-    std::fs::create_dir_all(&dir)
+    std::fs::create_dir_all(dir)
         .map_err(|error| format!("create {}: {error}", dir.display()))?;
 
     let wide: Vec<u16> = STATE_DIR_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
@@ -470,6 +481,32 @@ pub fn ensure_secure_hwstate_dir() -> Result<PathBuf, String> {
             None,
         )
         .map_err(|error| format!("state directory SDDL conversion: {error}"))?;
+    }
+    // Extract the DACL from inside the security descriptor. The live round
+    // proved why this step exists: passing the descriptor base pointer as
+    // the DACL makes SetNamedSecurityInfo interpret the descriptor header
+    // as an ACL, producing incoherent access control that silently denied
+    // even the write paths it meant to permit. A SECURITY_DESCRIPTOR is a
+    // structured blob, never the DACL itself.
+    let mut dacl_present = windows::core::BOOL(0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted = windows::core::BOOL(0);
+    unsafe {
+        windows::Win32::Security::GetSecurityDescriptorDacl(
+            descriptor,
+            &mut dacl_present,
+            &mut dacl,
+            &mut dacl_defaulted,
+        )
+        .map_err(|error| format!("state directory DACL extraction: {error}"))?;
+    }
+    if dacl_present.as_bool() == false || dacl.is_null() {
+        unsafe {
+            let _ = windows::Win32::Foundation::LocalFree(Some(
+                windows::Win32::Foundation::HLOCAL(descriptor.0),
+            ));
+        }
+        return Err("state directory SDDL produced no DACL".to_owned());
     }
     let path_wide: Vec<u16> = dir
         .as_os_str()
@@ -484,7 +521,7 @@ pub fn ensure_secure_hwstate_dir() -> Result<PathBuf, String> {
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             None,
             None,
-            Some(descriptor.0 as *const ACL),
+            Some(dacl as *const ACL),
             None,
         )
     };
@@ -500,7 +537,80 @@ pub fn ensure_secure_hwstate_dir() -> Result<PathBuf, String> {
             result.0
         ));
     }
-    Ok(dir)
+
+    // Read-back verification, same philosophy as hardware writes: the
+    // effective descriptor is re-read and re-converted, and must round-trip
+    // to exactly the intended SDDL. Applying access control without
+    // verification is how the descriptor-base-as-DACL defect survived every
+    // synthetic test - they never exercised a real object.
+    let applied = unsafe {
+        let mut security_descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        let status = windows::Win32::Security::Authorization::GetNamedSecurityInfoW(
+            PCWSTR::from_raw(path_wide.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            &mut security_descriptor,
+        );
+        if status.0 != 0 {
+            return Err(format!(
+                "GetNamedSecurityInfoW verification on {} failed with win32 error {}",
+                dir.display(),
+                status.0
+            ));
+        }
+        let mut sddl_out = windows::core::PWSTR::null();
+        let converted = windows::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            security_descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut sddl_out,
+            None,
+        );
+        let text = if converted.is_ok() && !sddl_out.is_null() {
+            let value = sddl_out.to_string().unwrap_or_default();
+            let _ = windows::Win32::Foundation::LocalFree(Some(
+                windows::Win32::Foundation::HLOCAL(sddl_out.0 as *mut _),
+            ));
+            value
+        } else {
+            String::new()
+        };
+        let _ = windows::Win32::Foundation::LocalFree(Some(
+            windows::Win32::Foundation::HLOCAL(security_descriptor.0),
+        ));
+        text
+    };
+    // Generic rights aliases do not survive round-tripping: application
+    // maps GRGX through the file-object generic mapping and the read-back
+    // shows the resulting numeric mask 0x1200a9 (FILE_GENERIC_READ |
+    // FILE_GENERIC_EXECUTE). Verification therefore checks the object-local
+    // semantic form of each ACE, not the source spelling.
+    let lowered = applied.to_lowercase();
+    for ace in ["(a;oici;fa;;;sy)", "(a;oici;fa;;;ba)"] {
+        if !lowered.contains(ace) {
+            return Err(format!(
+                "state directory DACL verification failed: applied descriptor '{applied}' lacks intended ACE {ace}"
+            ));
+        }
+    }
+    // Windows canonically splits an inheritable generic-rights ACE into
+    // two: a direct-object ACE carrying the object-mapped numeric mask and
+    // an inherit-only propagation ACE carrying the unmapped generic rights
+    // (children map them per their own object type). Both halves of the
+    // split must be present for the design to be what it claims.
+    let has_direct_au = lowered.contains("(a;;0x1200a9;;;au)");
+    let has_inherited_au = lowered.contains("(a;oiciio;gxgr;;;au)")
+        || lowered.contains("(a;oiciio;grgx;;;au)");
+    if !has_direct_au || !has_inherited_au {
+        return Err(format!(
+            "state directory DACL verification failed: applied descriptor '{applied}' lacks the authenticated-users split ACE pair (direct={has_direct_au} inherited={has_inherited_au})"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -652,6 +762,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Regression test for the live-round defect where the security
+    /// descriptor base pointer was passed as the DACL: application silently
+    /// produced incoherent access control and every write failed with
+    /// access denied. Only a real filesystem object surfaces this class -
+    /// the test hardens a temporary directory end-to-end, and the built-in
+    /// read-back verification inside harden_state_dir is the assertion.
+    #[cfg(windows)]
+    #[test]
+    fn harden_state_dir_roundtrips_on_real_object() {
+        let dir = std::env::temp_dir().join("power-mode-hwstate-harden-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        super::harden_state_dir(&dir)
+            .expect("hardening must succeed with valid SDDL and correct DACL extraction");
+        // Service restart re-application must be idempotent.
+        super::harden_state_dir(&dir).expect("re-application must be idempotent");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

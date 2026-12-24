@@ -1054,3 +1054,30 @@ The diagnostic probe gained section E0: cold-start characterization (single-shot
 ## UAC WAIT MARKER — round 2 (2026-12-23)
 
 The agent is waiting for user approval of the SECOND consolidated elevated round (same scripts/live-round-r2.ps1, rebuilt binaries). Round 1 validated the read/driver/conflict/fail-closed surfaces live and exposed three defects (invalid SDDL keyword, EC cold-start qualification design, service registration missing --service argument); all three are fixed with 278/278 tests green. Round 2 additionally carries the E0 cold-start characterization measurement. No elevation has been requested for round 2 yet.
+
+## Round 9 — SECOND elevated round: state-dir unblocked, write paths attempted, three further defects found and fixed (2026-12-24)
+
+Round 2 (evidence in target/hwqual-results, same consolidated harness):
+
+### Progress validated live
+
+- SDDL fix confirmed working: rapl_control and fan_control both report Available - the hardened directory now constructs. The fail-closed gate opened exactly as designed once its precondition was met.
+- RAPL apply reached the NEXT defense layer and was refused for a new precise reason: baseline persistence failed with access denied writing rapl-baseline.json. Zero writes happened - the evidence chain held again.
+- Fan engage refused with typed Conflict: foreign/unknown manual ownership - the startup reconciliation could not establish clean automatic state. Again zero writes.
+- E0 cold-start measurement: NO cold-start effect this run (0x4A answered correctly from the very first transaction). The round-1 cold-start theory weakened; intermittent mid-operation failure is the real shape.
+
+### Defect 4: descriptor-base-passed-as-DACL - FIXED with read-back verification
+
+The rounds root-cause chain continued: ConvertStringSecurityDescriptorToSecurityDescriptorW produces a SECURITY_DESCRIPTOR blob, and the DACL lives INSIDE it at an offset - the code passed the blob base pointer as the DACL. SetNamedSecurityInfoW interpreted the descriptor header bytes as an ACL, producing incoherent access control that denied everything including the intended writes. Discovered because even unprivileged ls failed despite the GRGX ACE. Fix: extract the DACL properly with GetSecurityDescriptorDacl. Crucially, hardening now ends with READ-BACK VERIFICATION - the effective descriptor is re-read, re-converted and must contain the intended ACE semantics, the same trust-but-verify philosophy as hardware writes. The verification design itself took two honest iterations caught by the new real-object test: generic rights do not round-trip as aliases (GRGX maps to the numeric 0x1200a9), and Windows canonically splits inheritable generic ACEs into a direct numeric ACE plus an inherit-only generic propagation ACE. A third design fix rode along: ACEs now carry OICI inheritance so files inside hwstate (ownership markers, baselines) are protected like the directory itself rather than falling back to creator-default DACLs. Regression test: hardening a real temp dir end-to-end runs inside cargo test (279/279 green). This defect class is now impossible to reintroduce silently.
+
+### Defect 5: EC intermittent transaction failure is the remaining hard blocker - measurement experiment built
+
+The fan foreign/unknown verdict was fail-closed correctness on unreliable reads, not a logic bug. The EC cpu-temp byte is no longer batch-critical (diagnostic-only signal; MSR is the control input). The decisive mechanism experiment E2 is now in the diagnostic probe: per-transaction latency distributions, and the theft-versus-slow discriminator - after each timed-out transaction the status port is watched passively for 1000 ms: a late OBF means slow EC (fix: longer timeouts), no late OBF means the response byte was consumed by a racer (fix: faster pickup, different retry design). Passive OBF/SCI noise rate is measured as the racing background. Round 3 carries this experiment plus the unblocked write validation.
+
+### Round-2 loose end verified harmless
+
+hwstate ended empty again: nothing was ever owned. ThrottleStop killed and restarted cleanly both rounds.
+
+## UAC WAIT MARKER - round 3 (2026-12-24)
+
+Waiting for user approval of the THIRD consolidated elevated round. Round 2 unblocked the state directory and attempted writes, exposing defect 4 (descriptor-base-as-DACL, now fixed with read-back verification plus inheritance) and confirming defect 5 (intermittent EC transaction failure) as the remaining hard blocker. Round 3 carries: the unblocked RAPL write/readback/reset validation, fan takeover attempt, fixed SCM lifecycle validation, and the decisive E2 theft-versus-slow EC mechanism experiment.

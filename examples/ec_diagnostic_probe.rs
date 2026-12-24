@@ -264,6 +264,103 @@ mod imp {
             Err(error) => out.push(format!("D_ecproto_mutex: mutex error {error}")),
         }
 
+        // Section E2: transaction-reliability characterization. Round-2
+        // evidence showed the service-path reads failing intermittently even
+        // with the cooperative mutex held, while inline bursts mostly
+        // succeed. This experiment discriminates the two candidate
+        // mechanisms - byte theft by a racing ACPI driver versus a genuinely
+        // slow EC - because they demand opposite fixes (faster response
+        // pickup versus longer timeouts):
+        //
+        //   * 15 single-shot transactions per representative register,
+        //     each timed in microseconds: the success-latency distribution
+        //     shows whether healthy responses are microseconds or tens of
+        //     milliseconds.
+        //   * POST-TIMEOUT WATCH: after each timed-out transaction the
+        //     status port is watched for another 1000 ms WITHOUT issuing
+        //     anything. If OBF raises late, the EC was merely slow. If OBF
+        //     never raises, the response byte was consumed by someone else
+        //     or the command never executed - theft/race, not slowness.
+        //   * A passive-noise baseline: OBF/SCI raises observed while we
+        //     touch nothing, measuring the background event rate our
+        //     transactions race against.
+        for (register, name) in [(0x4B_u8, "fan_duty"), (0x70_u8, "cpu_temp")] {
+            let mut success_us: Vec<u128> = Vec::new();
+            let mut failures: Vec<String> = Vec::new();
+            let mut watched = 0_usize;
+            for _ in 0..15 {
+                let started = Instant::now();
+                let result = inline_read(&device, register);
+                let elapsed = started.elapsed().as_micros();
+                if result.starts_with("ok:") {
+                    success_us.push(elapsed);
+                } else {
+                    failures.push(format!("{result}@{elapsed}us"));
+                    if result.contains("timeout") && watched < 3 {
+                        watched += 1;
+                        // Post-timeout watch: observe, never issue.
+                        let watch_start = Instant::now();
+                        let mut late = String::from("no-late-obf");
+                        while watch_start.elapsed() < Duration::from_millis(1000) {
+                            if let Ok(status) = device.raw_read(0x66) {
+                                if status & 0x01 != 0 {
+                                    late = format!(
+                                        "LATE-OBF at +{}ms",
+                                        watch_start.elapsed().as_millis()
+                                    );
+                                    break;
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        out.push(format!(
+                            "E2_posttimeout reg=0x{register:02X} watch={late}"
+                        ));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let latency = if success_us.is_empty() {
+                "none".to_owned()
+            } else {
+                let mut sorted = success_us.clone();
+                sorted.sort();
+                format!(
+                    "min={}us med={}us max={}us n={}",
+                    sorted[0],
+                    sorted[sorted.len() / 2],
+                    sorted[sorted.len() - 1],
+                    sorted.len()
+                )
+            };
+            out.push(format!(
+                "E2_stats reg=0x{register:02X} ({name}): success[{latency}] failures={} [{}]",
+                failures.len(),
+                failures.join(" ")
+            ));
+        }
+
+        // Passive noise baseline: 2 seconds of pure status observation.
+        let noise_start = Instant::now();
+        let mut obf_events = 0_u32;
+        let mut sci_events = 0_u32;
+        let mut last_status = 0_u8;
+        while noise_start.elapsed() < Duration::from_millis(2000) {
+            if let Ok(status) = device.raw_read(0x66) {
+                if status & 0x01 != 0 && last_status & 0x01 == 0 {
+                    obf_events += 1;
+                }
+                if status & 0x20 != 0 && last_status & 0x20 == 0 {
+                    sci_events += 1;
+                }
+                last_status = status;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        out.push(format!(
+            "E2_passive_noise obf_raises={obf_events} sci_raises={sci_events} in 2000ms"
+        ));
+
         Ok(out.join("\n"))
     }
 }

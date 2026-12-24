@@ -290,11 +290,17 @@ fn read_ec_whitelist(
             .map_err(|error| format!("EC register 0x{register:02X}: {error}"))
     };
 
+    // The EC cpu-temperature byte is diagnostic cross-check only (the MSR
+    // package temperature is the independent control input) and is one of
+    // the flakiest registers on this machine in the live evidence. It must
+    // never fail the batch that control-critical reads depend on; 0 means
+    // unreadable here, and nothing in qualification consumes it.
+    let cpu_temperature_c = read(EC_REG_CPU_TEMP).unwrap_or(0);
     let runtime = EcRuntimeReadings {
         pwm_period: read(EC_REG_PWM_PERIOD)?,
         fan_duty_raw: read(EC_REG_FAN_DUTY)?,
         fan_flags: read(EC_REG_FAN_FLAGS)?,
-        cpu_temperature_c: read(EC_REG_CPU_TEMP)?,
+        cpu_temperature_c,
         fan_speed_high: read(EC_REG_FAN_SPEED_HIGH)?,
         fan_speed_low: read(EC_REG_FAN_SPEED_LOW)?,
         fan_speed_high_again: read(EC_REG_FAN_SPEED_HIGH)?,
