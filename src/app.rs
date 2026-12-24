@@ -246,6 +246,15 @@ enum BackendEvent {
         kind: crate::syscontrol::QuickControlKind,
         result: Result<String, String>,
     },
+    /// One-shot startup presence probe completed. Runs once per process at
+    /// startup — NOT a panel-open trigger — because the first probe pays
+    /// ~640 ms of cold COM/WMI initialization (measured) and the panel's
+    /// anchored position depends on row count being known BEFORE open;
+    /// sizing the window for rows that pop in a second later grows the
+    /// panel past the screen edge (round-10 validation defect).
+    QuickPresenceProbed {
+        presence: [bool; 4],
+    },
 }
 
 /// UI-facing hardware-service snapshot: capabilities plus live fan state.
@@ -502,6 +511,40 @@ impl PowerModeApp {
             initial_bindings,
             cc.egui_ctx.clone(),
         ));
+
+        // One-shot quick-control presence probe (round 10). The first
+        // radio/brightness/volume probe pays ~640 ms of cold COM+WMI
+        // initialization (measured) — far too slow to run synchronously at
+        // panel open, and async-after-open growth breaks the tray anchoring
+        // (the panel is bottom-anchored, so late rows push the window past
+        // the screen edge). Probing once at startup means the presence bits
+        // are virtually always settled before the first tray click. This
+        // is a terminating worker, not a hidden periodic poll: zero idle
+        // cost after completion.
+        {
+            let tx = backend_tx.clone();
+            let egui_ctx = cc.egui_ctx.clone();
+            let spawn_result = thread::Builder::new()
+                .name("power-mode-quick-presence".to_owned())
+                .spawn(move || {
+                    let snapshot = crate::syscontrol::read_snapshot();
+                    let presence = [
+                        snapshot.wifi.is_some(),
+                        snapshot.bluetooth.is_some(),
+                        snapshot.brightness.is_some(),
+                        snapshot.volume.is_some(),
+                    ];
+                    crate::logging::log_line(&format!(
+                        "quick control presence probe: wifi={} bt={} brightness={} volume={}",
+                        presence[0], presence[1], presence[2], presence[3]
+                    ));
+                    let _ = tx.send(BackendEvent::QuickPresenceProbed { presence });
+                    egui_ctx.request_repaint();
+                });
+            if let Err(err) = spawn_result {
+                crate::logging::log_line(&format!("quick presence probe spawn failed: {err}"));
+            }
+        }
 
         // The tray power-button menu expresses one action for both supply
         // branches. When the branches diverge (configurable per-branch in
@@ -2271,6 +2314,15 @@ impl PowerModeApp {
                             "{}: {error}",
                             strings.status_fan_override_failed
                         ));
+                    }
+                }
+            }
+            BackendEvent::QuickPresenceProbed { presence } => {
+                // Merge monotonically: later telemetry can only add to the
+                // set, and the probe itself never clears anything.
+                for (slot, probed) in self.quick_presence.iter_mut().zip(presence) {
+                    if probed {
+                        *slot = true;
                     }
                 }
             }

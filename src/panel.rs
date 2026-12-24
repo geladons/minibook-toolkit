@@ -492,6 +492,12 @@ pub struct PanelState {
     /// this the switch would appear dead right after the click.
     pub wifi_optimistic: Option<(bool, Instant)>,
     pub bluetooth_optimistic: Option<(bool, Instant)>,
+    /// Last height the viewport was sized/positioned for. The panel is
+    /// bottom-anchored above the tray, so a height change (telemetry rows
+    /// appearing, display items toggled) must recompute the anchor — a
+    /// fixed anchor plus a growing window overflows the screen bottom
+    /// (round-10 validation defect, screenshot-verified).
+    pub last_height: f32,
 }
 
 impl PanelState {
@@ -522,6 +528,7 @@ impl PanelState {
             volume_ctl: SliderChannel::default(),
             wifi_optimistic: None,
             bluetooth_optimistic: None,
+            last_height: 0.0,
         }
     }
 }
@@ -754,6 +761,29 @@ impl PowerModeApp {
                 ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::OuterPosition(anchor));
             }
             ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
+        }
+
+        // Height-change re-anchor: the panel hangs bottom-up from the tray
+        // icon, so any growth must move the window UP, not overflow the
+        // screen bottom. Recomputed only on change (the probe involves a
+        // shell API call) and applied outside the creation window as well —
+        // row pop-in typically lands inside it, but display-item edits in
+        // settings can resize a long-open panel too.
+        let height_changed = self
+            .panel
+            .as_ref()
+            .is_some_and(|panel| (panel.last_height - size[1]).abs() > 0.5);
+        if height_changed {
+            if let Some(panel) = self.panel.as_mut() {
+                panel.last_height = size[1];
+            }
+            self.position_panel_viewport(ctx);
+            if let Some(anchor) = self.panel_anchor {
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::from_hash_of(PANEL_VIEWPORT_ID),
+                    egui::ViewportCommand::OuterPosition(anchor),
+                );
+            }
         }
 
         ctx.show_viewport_immediate(
