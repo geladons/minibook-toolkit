@@ -42,7 +42,7 @@
 ;   features off before uninstalling restores the system, and the
 ;   uninstaller says so. This is documented in README.md.
 
-#define MyAppVersion "0.9.0"
+#define MyAppVersion "0.10.0"
 ; ^^^ Keep in sync with Cargo.toml `version` and power-mode.rc. The release
 ; checklist in docs/RELEASING.md includes this line explicitly.
 
@@ -60,7 +60,7 @@ AppPublisherURL=https://github.com/geladons/power-mode
 AppSupportURL=https://github.com/geladons/power-mode/issues
 AppUpdatesURL=https://github.com/geladons/power-mode/releases
 AppCopyright=MIT License — clean-room implementation
-VersionInfoVersion=0.9.0.0
+VersionInfoVersion=0.10.0.0
 VersionInfoDescription=power-mode {#MyAppVersion} installer
 
 PrivilegesRequired=lowest
@@ -74,7 +74,7 @@ DirExistsWarning=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
-; Installer artifact naming: target\installer\power-mode-0.9.0-setup.exe
+; Installer artifact naming: target\installer\power-mode-0.10.0-setup.exe
 OutputDir=..\target\installer
 OutputBaseFilename=power-mode-{#MyAppVersion}-setup
 Compression=lzma2/ultra64
