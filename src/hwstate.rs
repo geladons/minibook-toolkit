@@ -429,6 +429,15 @@ pub fn hwstate_dir() -> PathBuf {
     root.join("power-mode").join(HWSTATE_DIR_NAME)
 }
 
+/// SDDL for the hardened state directory: protected DACL, SYSTEM and
+/// Builtin Administrators full control, Authenticated Users generic
+/// read/execute, nothing inherited. NOTE: rights keywords must be valid
+/// SDDL aliases - the live round proved that a silently invalid keyword
+/// (RX, which does not exist) disables every hardware write path behind
+/// the fail-closed gate. Regression-covered by a Win32 conversion test.
+#[cfg(windows)]
+pub(crate) const STATE_DIR_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)";
+
 /// Create the state directory if needed and (on Windows) harden its DACL.
 /// The hardened descriptor is a protected DACL: SYSTEM and Builtin
 /// Administrators full control, Authenticated Users read/execute, nothing
@@ -451,8 +460,7 @@ pub fn ensure_secure_hwstate_dir() -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("create {}: {error}", dir.display()))?;
 
-    const SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RX;;;AU)";
-    let wide: Vec<u16> = SDDL.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = STATE_DIR_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
     let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -600,6 +608,50 @@ mod tests {
             parse_baseline(json, path),
             Err(HwStateError::Malformed { .. })
         ));
+    }
+
+    /// Regression test for the live-round defect: `RX` is not a valid SDDL
+    /// rights keyword and made ConvertStringSecurityDescriptorToSecurityDescriptor
+    /// fail with ERROR_INVALID_ACL, which silently disabled ALL hardware write
+    /// paths behind the fail-closed state-directory gate. The SDDL strings used
+    /// for the state directory and the pipe must convert through the real Win32
+    /// API — string-shape tests cannot catch invalid keyword aliases.
+    #[cfg(windows)]
+    #[test]
+    fn state_dir_and_pipe_sddl_convert_through_win32() {
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::core::PCWSTR;
+
+        for sddl in [
+            super::STATE_DIR_SDDL,
+            crate::hwservice::PIPE_SDDL,
+        ] {
+            let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut descriptor = windows::Win32::Security::PSECURITY_DESCRIPTOR(
+                std::ptr::null_mut(),
+            );
+            let converted = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR::from_raw(wide.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    None,
+                )
+            };
+            assert!(
+                converted.is_ok(),
+                "SDDL must convert through the Win32 API: {sddl}"
+            );
+            if converted.is_ok() && !descriptor.0.is_null() {
+                unsafe {
+                    let _ = windows::Win32::Foundation::LocalFree(Some(
+                        windows::Win32::Foundation::HLOCAL(descriptor.0),
+                    ));
+                }
+            }
+        }
     }
 
     #[test]

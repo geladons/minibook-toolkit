@@ -299,15 +299,26 @@ fn read_ec_whitelist(
         fan_speed_low: read(EC_REG_FAN_SPEED_LOW)?,
         fan_speed_high_again: read(EC_REG_FAN_SPEED_HIGH)?,
     };
-    let battery_percent = include_qualification_extras
-        .then(|| read(EC_REG_BATTERY_PERCENT))
-        .transpose()?;
-    let ec_version_1 = include_qualification_extras
-        .then(|| read(EC_REG_VERSION_1))
-        .transpose()?;
-    let ec_version_2 = include_qualification_extras
-        .then(|| read(EC_REG_VERSION_2))
-        .transpose()?;
+    // Qualification extras are informational only: the version bytes are
+    // documented as flaky/absent on this EC generation (the live round
+    // showed them timing out even when every control-critical register read
+    // cleanly), and the battery byte is diagnostic context. None of them may
+    // fail the batch that the control-critical registers depend on.
+    let battery_percent = if include_qualification_extras {
+        read(EC_REG_BATTERY_PERCENT).ok()
+    } else {
+        None
+    };
+    let ec_version_1 = if include_qualification_extras {
+        read(EC_REG_VERSION_1).ok()
+    } else {
+        None
+    };
+    let ec_version_2 = if include_qualification_extras {
+        read(EC_REG_VERSION_2).ok()
+    } else {
+        None
+    };
     Ok(EcReadOutcome {
         runtime,
         battery_percent,
@@ -316,6 +327,44 @@ fn read_ec_whitelist(
         access_ec_mutex_preexisting: guard.preexisting,
         access_ec_mutex_abandoned: guard.abandoned,
     })
+}
+
+/// Cold-start-tolerant qualification read. The live round established that
+/// the first EC transaction after module load can time out even with the
+/// cooperative mutex held (the machine recovers within a second or two and
+/// every subsequent transaction is reliable). Qualification therefore first
+/// performs sacrificial warm-up reads whose outcome is discarded, then
+/// retries the batch itself at bounded cadence. The runtime read paths never
+/// pay this cost because they only run after qualification succeeded.
+fn read_ec_whitelist_cold_start_tolerant(
+    device: &PawnIoDevice,
+    include_qualification_extras: bool,
+) -> Result<EcReadOutcome, String> {
+    const BATCH_ATTEMPTS: usize = 3;
+    const RETRY_PAUSE_MS: u64 = 400;
+    let mut last_error = String::new();
+    for attempt in 1..=BATCH_ATTEMPTS {
+        // Sacrificial warm-up: one control-safe read whose result is thrown
+        // away. If the cold-start failure is a first-transaction effect it
+        // is absorbed here instead of inside the evidence batch. The fan
+        // duty register is the cheapest harmless choice: always present,
+        // never written by a read, already whitelisted.
+        if attempt == 1 {
+            let _ = read_ec_whitelist(device, false);
+        }
+        match read_ec_whitelist(device, include_qualification_extras) {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => {
+                last_error = error;
+                if attempt < BATCH_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(RETRY_PAUSE_MS));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "EC whitelist unreadable after {BATCH_ATTEMPTS} cold-start-tolerant attempts: {last_error}"
+    ))
 }
 
 impl MsrIo for PawnIoDevice {
@@ -404,6 +453,15 @@ pub struct PawnIoBackend {
     /// permanent ownership-recovery failure (dossier service contract);
     /// module hash/signature failures are permanent and never retried.
     probe_attempted_unix_ms: i64,
+    /// Bounded re-qualification cadence for the EC whitelist: the live round
+    /// proved the first transactions after module load can time out cold.
+    /// A failed qualification READ is therefore re-attempted at most once
+    /// per 15 seconds, capped at 8 attempts - enough to distinguish cold
+    /// start from genuine incompatibility without hot-looping the EC.
+    /// An incompatible (but successfully read) qualification is permanent
+    /// evidence and is never re-probed.
+    ec_requalify_attempts: u32,
+    ec_last_requalify_unix_ms: i64,
     driver_version: Option<u32>,
     driver_error: Option<String>,
     ec_device: Option<PawnIoDevice>,
@@ -428,6 +486,8 @@ impl PawnIoBackend {
             module_dir,
             probe_attempted: false,
             probe_attempted_unix_ms: 0,
+            ec_requalify_attempts: 0,
+            ec_last_requalify_unix_ms: 0,
             driver_version: None,
             driver_error: None,
             ec_device: None,
@@ -447,6 +507,62 @@ impl PawnIoBackend {
         }
     }
 
+    fn record_ec_outcome(&mut self, outcome: EcReadOutcome) {
+        self.access_ec_mutex_preexisting = Some(outcome.access_ec_mutex_preexisting);
+        self.access_ec_mutex_abandoned = Some(outcome.access_ec_mutex_abandoned);
+        let snapshot = EcWhitelistSnapshot {
+            pwm_period: outcome.runtime.pwm_period,
+            fan_duty_raw: outcome.runtime.fan_duty_raw,
+            fan_flags: outcome.runtime.fan_flags,
+            cpu_temperature_c: outcome.runtime.cpu_temperature_c,
+            fan_speed_high: outcome.runtime.fan_speed_high,
+            fan_speed_low: outcome.runtime.fan_speed_low,
+            fan_speed_high_again: outcome.runtime.fan_speed_high_again,
+            battery_percent: outcome.battery_percent.unwrap_or(0),
+            ec_version_1: outcome.ec_version_1.unwrap_or(0),
+            ec_version_2: outcome.ec_version_2.unwrap_or(0),
+        };
+        self.ec_qualification = Some(assess_u300_read_only(&snapshot));
+        self.initial_ec_snapshot = Some(snapshot);
+        self.ec_snapshot_error = None;
+    }
+
+    /// Bounded-cadence EC re-qualification after a failed read. Uses the
+    /// plain single-batch read deliberately: the cadence itself is the
+    /// retry mechanism, so one attempt costs at most ~1.5 s of backend-lock
+    /// time in the worst case instead of compounding batch retries under
+    /// the lock. Runs only
+    /// when the module is loaded, no qualification exists yet, the cap is
+    /// not exhausted and the cadence has elapsed. Never re-probes a
+    /// successfully read but incompatible qualification: incompatibility is
+    /// permanent fail-closed evidence, not a transient.
+    fn maybe_requalify_ec(&mut self) {
+        if self.ec_device.is_none() || self.ec_qualification.is_some() {
+            return;
+        }
+        if self.ec_requalify_attempts >= 8 {
+            return;
+        }
+        if unix_ms_now() - self.ec_last_requalify_unix_ms < 15_000 {
+            return;
+        }
+        self.ec_requalify_attempts += 1;
+        self.ec_last_requalify_unix_ms = unix_ms_now();
+        crate::hwservice::service_log_line(&format!(
+            "ec re-qualification attempt {} of 8 (cold-start tolerance cadence)",
+            self.ec_requalify_attempts
+        ));
+        let outcome = self
+            .ec_device
+            .as_ref()
+            .map(|device| read_ec_whitelist(device, true));
+        match outcome {
+            Some(Ok(outcome)) => self.record_ec_outcome(outcome),
+            Some(Err(error)) => self.ec_snapshot_error = Some(error),
+            None => {}
+        }
+    }
+
     fn probe_once(&mut self) {
         if self.probe_attempted {
             // Bounded retry of exactly one failure class: the driver device
@@ -458,6 +574,7 @@ impl PawnIoBackend {
                 && self.driver_error.is_some()
                 && unix_ms_now() - self.probe_attempted_unix_ms > 30_000;
             if !retryable {
+                self.maybe_requalify_ec();
                 return;
             }
             crate::hwservice::service_log_line(
@@ -478,6 +595,11 @@ impl PawnIoBackend {
                 self.driver_error = Some(error.clone());
                 self.ec_module_error = Some(format!("PawnIO device unavailable: {error}"));
                 self.msr_module_error = Some(format!("PawnIO device unavailable: {error}"));
+                if self.fan_controller_error.is_none() {
+                    self.fan_controller_error = Some(format!(
+                        "fan controller not constructed: PawnIO device unavailable: {error}"
+                    ));
+                }
                 return;
             }
         }
@@ -512,25 +634,8 @@ impl PawnIoBackend {
         }
 
         if let Some(device) = self.ec_device.as_ref() {
-            match read_ec_whitelist(device, true) {
-                Ok(outcome) => {
-                    self.access_ec_mutex_preexisting = Some(outcome.access_ec_mutex_preexisting);
-                    self.access_ec_mutex_abandoned = Some(outcome.access_ec_mutex_abandoned);
-                    let snapshot = EcWhitelistSnapshot {
-                        pwm_period: outcome.runtime.pwm_period,
-                        fan_duty_raw: outcome.runtime.fan_duty_raw,
-                        fan_flags: outcome.runtime.fan_flags,
-                        cpu_temperature_c: outcome.runtime.cpu_temperature_c,
-                        fan_speed_high: outcome.runtime.fan_speed_high,
-                        fan_speed_low: outcome.runtime.fan_speed_low,
-                        fan_speed_high_again: outcome.runtime.fan_speed_high_again,
-                        battery_percent: outcome.battery_percent.unwrap_or(0),
-                        ec_version_1: outcome.ec_version_1.unwrap_or(0),
-                        ec_version_2: outcome.ec_version_2.unwrap_or(0),
-                    };
-                    self.ec_qualification = Some(assess_u300_read_only(&snapshot));
-                    self.initial_ec_snapshot = Some(snapshot);
-                }
+            match read_ec_whitelist_cold_start_tolerant(device, true) {
+                Ok(outcome) => self.record_ec_outcome(outcome),
                 Err(error) => self.ec_snapshot_error = Some(error),
             }
         }

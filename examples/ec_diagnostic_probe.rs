@@ -183,6 +183,35 @@ mod imp {
         let mut out = Vec::new();
 
         // Passive status baseline.
+        // Section E0: cold-start characterization. MUST run before every
+        // other transaction: the round-1 live evidence showed the first EC
+        // transaction after module load timing out while later ones succeed,
+        // and this measurement pinpoints exactly when the EC starts
+        // responding after a cold open. Single-shot inline reads (one
+        // transaction each, no retries) at 200 ms spacing; the offset is
+        // relative to the first attempt. Status-port reads do not engage
+        // the EC command state machine, but even they are deferred until
+        // after this section so the measurement is perfectly cold.
+        let cold_start = Instant::now();
+        for attempt in 1..=10 {
+            let offset = cold_start.elapsed().as_millis();
+            let result = inline_read(&device, 0x4A);
+            out.push(format!(
+                "E0_coldstart attempt={attempt} offset_ms={offset} result={result}"
+            ));
+            if result.starts_with("ok:") && attempt >= 2 {
+                // Once responding, two consecutive successes are enough
+                // evidence of recovery; remaining attempts would be noise.
+                let confirm = inline_read(&device, 0x4A);
+                out.push(format!(
+                    "E0_coldstart confirm offset_ms={} result={confirm}",
+                    cold_start.elapsed().as_millis()
+                ));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+
         let mut samples = Vec::new();
         for _ in 0..20 {
             let value = device.raw_read(0x66).map_err(|e| format!("status read: {e}"))?;

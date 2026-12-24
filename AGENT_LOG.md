@@ -1018,3 +1018,35 @@ Everything is now one UAC approval away. The round is bounded (~2 minutes), self
 ## UAC WAIT MARKER (2026-12-23)
 
 The agent is now waiting for the user to approve ONE consolidated elevated round (scripts/live-round-r2.ps1). No elevation has been requested yet in this round; the user is being asked first, per protocol. ThrottleStop is currently running on the machine — the user has been told that closing it before the round enables the real RAPL write validation, while leaving it running validates the conflict-refusal path instead.
+
+## Round 9 — FIRST consolidated elevated live round: major positive validation plus three precisely characterized defects (2026-12-23)
+
+The user-approved consolidated round ran end-to-end (~3.5 minutes, one UAC). Evidence in target/hwqual-results. This is the round the entire architecture was built for, and it delivered exactly what validation is supposed to deliver: truth.
+
+### Positive live validation (hardware facts, not synthesis)
+
+- **Driver stack fully operational**: PawnIO device opens elevated, driver version 0x020200, both pinned signed modules load with SHA-256 verification passing (pawnio-modules-0.2.12).
+- **Signature enforcement re-confirmed live**: garbage blob rejected (0xC000000D), pristine signed blob accepted (positive control), bitflipped signed blob rejected (0xC000A000 STATUS_INVALID_SIGNATURE).
+- **MSR path live**: CPU package temperature 45-50C and package power 3.4-5.7 W read continuously through the round; RAPL limit decode live (PL1 20W/28s enabled, PL2 40W, unlocked - ThrottleStop-applied values).
+- **Conflict honesty validated end-to-end**: pass-1 RAPL apply refused with typed Conflict error while ThrottleStop ran; after the authorized kill, per-operation evaluation flipped conflict_detail live (throttlestop_active=false in post-kill probe). Detection, refusal, and per-operation re-evaluation all live-proven.
+- **Fail-closed safety architecture validated in the most important way possible**: with the state directory unavailable, EVERY write path (RAPL apply/reset, fan engage) refused cleanly across both passes. Zero unvalidated hardware writes occurred in the entire round. The machine was never at risk even though everything was broken.
+- **EC register truth established** (diagnostic, mutexed transactions): PWM period 0x4A = 0x5B = 91 exactly as qualified, automatic duty 0x2E = 46 inside validated 32..74, manual bit clear, fan tach 0x0C70 = 3184 rpm live, battery 100%. The hardware matches the dossier exactly.
+- **Mutex requirement empirically proven**: non-mutexed ecproto transactions intermittently timed out AND produced one corrupted read (0x70 cpu_temp read as 0x90 instead of 0x34); mutexed transactions read every control-critical register cleanly. The dossier serialization requirement is not ceremony.
+- ThrottleStop was force-killed inside the round per explicit user authorization (configuration file untouched) and restarted afterwards; the machine state is restored.
+- hwstate directory ended empty/absent: nothing was ever owned, nothing leaked.
+
+### Defect 1: SDDL invalid keyword silently disabled all writes - FIXED
+
+The hardened state directory SDDL used the rights keyword RX, which does not exist in the SDDL vocabulary. ConvertStringSecurityDescriptorToSecurityDescriptorW fails with ERROR_INVALID_ACL (0x80070538), the directory hardening fails, and the fail-closed design correctly refuses ALL writes. Reproduced and bisected unprivileged via ctypes: FA valid, RX invalid, FRFX/GRGX valid. Fix: RX -> GRGX (generic read+execute, consistent with the pipe SDDL style). Regression test added: both SDDL strings now convert through the real Win32 API inside cargo test (278/278 green). Root lesson recorded: string-shape tests cannot validate security descriptor languages; API-level conversion must be tested.
+
+### Defect 2: EC qualification could never succeed - FIXED by design change
+
+Two compounding causes found in evidence: (a) cold-start first-transaction timeouts - the diagnostic first read failed identically while later reads succeeded, and the service qualifies exactly once, cold, immediately after module load; (b) the qualification batch included version registers 0xC0/0xC1 with all-or-nothing propagation, and those registers are flaky/absent on this EC generation (timed out even in the mutexed diagnostic series while every control-critical register read cleanly). Fixes: extras (battery, versions) are now individually optional and can never fail the control-critical batch; initial qualification uses a cold-start-tolerant wrapper (sacrificial warm-up plus bounded batch retries); failed qualification READS re-probe at most once per 15 seconds capped at 8 attempts using the cheap single-batch read so the backend-lock worst case stays ~1.5 s per attempt. Incompatible-but-readable qualifications remain permanent fail-closed evidence, never re-probed - the safe direction.
+
+### Defect 3: SCM service start FAILED 1053 - FIXED
+
+scripts/install-service.ps1 reimplemented registration with raw sc.exe and silently dropped the --service launch argument: SCM started a process that printed usage and exited. The Rust-side install_service() always had it right (launch arguments, PawnIO dependency, description, preshutdown timeout, failure actions). Both scripts now delegate registration to the binary own --install/--uninstall; registration is single-source-of-truth in Rust, scripts only copy files and verify outcomes.
+
+### Round-2 preparation
+
+The diagnostic probe gained section E0: cold-start characterization (single-shot 0x4A reads at 200 ms spacing from perfectly cold module load) running before any other transaction, which will pinpoint exact recovery timing in the next round. All binaries rebuilt; the next consolidated round validates: write paths end-to-end (RAPL apply/readback/reset, fan takeover/ramp/release - now unblocked), service SCM lifecycle, EC cold-start truth.
