@@ -134,9 +134,7 @@ impl Automaton {
         rules: &[AutomationRule],
         current_mode: Option<Mode>,
     ) -> Option<SwitchRequest> {
-        let Some(process_name) = process else {
-            return None;
-        };
+        let process_name = process?;
         let process_lower = process_name.to_lowercase();
         // Suppression memory lifecycle: a genuinely different foreground
         // process ends the override episode; the same one extends it.
