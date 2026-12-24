@@ -8,7 +8,7 @@ A lightweight, user-level Windows and Linux tray utility for switching between t
 
 ## Status
 
-Clean-room implementation (`0.8.0`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
+Clean-room implementation (`0.9.0`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
 
 ## Screenshots
 
@@ -51,7 +51,7 @@ The settings window — power button and lid close actions with independent plug
 
 ## Download and install (Windows)
 
-Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `power-mode-0.8.0-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
+Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `power-mode-0.9.0-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
 
 - files into `%LOCALAPPDATA%\Programs\power-mode`,
 - a Start Menu shortcut in `Programs\power-mode`,
