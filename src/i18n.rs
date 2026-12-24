@@ -456,6 +456,33 @@ pub struct Strings {
     pub settings_hotkeys_fan_note: &'static str,
     pub status_fan_override_cycled: &'static str,
     pub status_fan_override_failed: &'static str,
+
+    // -- per-app automation settings/status (round 10 phase 5) --------------------
+    pub settings_section_automation: &'static str,
+    pub settings_automation_intro: &'static str,
+    pub settings_automation_enabled: &'static str,
+    pub settings_automation_unsupported: &'static str,
+    pub settings_automation_add_rule: &'static str,
+    /// Column header: executable file name the rule matches.
+    pub settings_automation_col_process: &'static str,
+    /// Column header: the mode the rule applies.
+    pub settings_automation_col_mode: &'static str,
+    /// Placeholder inside an empty process text field.
+    pub settings_automation_process_hint: &'static str,
+    /// Header above the list of rules dropped by validation, followed by lines.
+    pub settings_automation_rejected: &'static str,
+    /// Live status vocabulary: what the automation is doing right now.
+    pub settings_automation_state_idle: &'static str,
+    /// Followed by the process name — automation is holding a rule's mode.
+    pub settings_automation_state_engaged: &'static str,
+    /// Followed by the process name — user overrode manually inside a rule.
+    pub settings_automation_state_overridden: &'static str,
+    pub settings_automation_state_disabled: &'static str,
+    /// "Why this mode" vocabulary for panel/settings indication.
+    pub reason_manual: &'static str,
+    /// Followed by the process name — the mode came from a matching rule.
+    pub reason_rule: &'static str,
+    pub reason_restored: &'static str,
 }
 
 
@@ -991,6 +1018,23 @@ pub const EN: Strings = Strings {
     settings_hotkeys_fan_note: "Fan override cycles Auto → Quiet → Balanced → Performance as a temporary session preset: the next mode switch re-applies the configured per-mode fan intent.",
     status_fan_override_cycled: "Fan override",
     status_fan_override_failed: "Fan override failed",
+
+    settings_section_automation: "Per-app automation",
+    settings_automation_intro: "Switch power modes automatically by the application in the foreground. Automation acts only through the rules below — never by guessing. It engages when the foreground situation changes and never re-asserts in between: any manual mode choice wins instantly and stays until the foreground genuinely changes again. When the rule's application leaves the foreground, the previous mode is restored.",
+    settings_automation_enabled: "Enable per-app automation",
+    settings_automation_unsupported: "Per-app automation is implemented for Windows only in this build.",
+    settings_automation_add_rule: "Add rule",
+    settings_automation_col_process: "Process (exe name)",
+    settings_automation_col_mode: "Mode in foreground",
+    settings_automation_process_hint: "game.exe",
+    settings_automation_rejected: "Ignored rules (fix or remove):",
+    settings_automation_state_idle: "watching, no rule active",
+    settings_automation_state_engaged: "rule active:",
+    settings_automation_state_overridden: "manual override inside rule:",
+    settings_automation_state_disabled: "disabled",
+    reason_manual: "manual",
+    reason_rule: "rule:",
+    reason_restored: "restored",
 };
 
 pub const RU: Strings = Strings {
@@ -1358,6 +1402,23 @@ pub const RU: Strings = Strings {
     settings_hotkeys_fan_note: "Пресет вентилятора переключается по циклу Auto → Quiet → Balanced → Performance как временная сессионная установка: следующая смена режима заново применит настроенный per-mode профиль вентилятора.",
     status_fan_override_cycled: "Вентилятор",
     status_fan_override_failed: "Не удалось переключить вентилятор",
+
+    settings_section_automation: "Автоматика по приложениям",
+    settings_automation_intro: "Автоматическое переключение режимов по приложению в фокусе. Автоматика действует только по правилам ниже — никогда не угадывает. Она срабатывает при смене активного приложения и не навязывается между сменами: любой ручной выбор режима побеждает мгновенно и держится, пока фокус по-настоящему не сменится. Когда приложение из правила уходит из фокуса, прежний режим восстанавливается.",
+    settings_automation_enabled: "Включить автоматику по приложениям",
+    settings_automation_unsupported: "В этой сборке автоматика по приложениям реализована только для Windows.",
+    settings_automation_add_rule: "Добавить правило",
+    settings_automation_col_process: "Процесс (имя exe)",
+    settings_automation_col_mode: "Режим в фокусе",
+    settings_automation_process_hint: "game.exe",
+    settings_automation_rejected: "Проигнорированные правила (исправьте или удалите):",
+    settings_automation_state_idle: "наблюдение, правило не активно",
+    settings_automation_state_engaged: "активно правило:",
+    settings_automation_state_overridden: "ручной выбор внутри правила:",
+    settings_automation_state_disabled: "выключено",
+    reason_manual: "вручную",
+    reason_rule: "правило:",
+    reason_restored: "восстановлен",
 };
 
 #[cfg(test)]

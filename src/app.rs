@@ -373,6 +373,20 @@ pub struct PowerModeApp {
     /// coalesced while a query+apply roundtrip runs, matching every other
     /// blocking-IPC operation in the product.
     hotkey_fan_cycle_in_progress: bool,
+    // -- round-10 per-app automation ------------------------------------------------
+    /// The pure automation state machine — see appautomate.rs for the
+    /// transition-only / manual-always-wins contract. Lives on the UI
+    /// thread; all evaluations happen in the update loop.
+    pub(crate) automation_automaton: crate::appautomate::Automaton,
+    /// The foreground monitor thread — exists strictly while the feature
+    /// is enabled, so a disabled feature costs literally nothing.
+    automation_monitor: Option<crate::appautomate::ForegroundMonitor>,
+    automation_tx: mpsc::Sender<crate::appautomate::SettledForeground>,
+    automation_rx: mpsc::Receiver<crate::appautomate::SettledForeground>,
+    /// Why the machine runs the mode it runs — the spec-mandated "why"
+    /// indication. Reset to Manual by every manual switch; set to the
+    /// rule evidence or the restore explanation on automation switches.
+    pub(crate) mode_reason: crate::appautomate::ModeReason,
 
     // -- round-10 quick controls (panel radios/brightness/volume) --------------
     /// Which quick controls verifiably exist on this machine, indexed by
@@ -511,6 +525,13 @@ impl PowerModeApp {
             initial_bindings,
             cc.egui_ctx.clone(),
         ));
+
+        // Per-app automation monitor (round 10, phase 5): the channel always
+        // exists; the monitor thread spawns strictly when the feature is
+        // enabled, so an opted-out install carries zero automation cost.
+        // Rules are read live from config at each evaluation, so rule edits
+        // never require a monitor restart — only the enable switch does.
+        let (automation_tx, automation_rx) = mpsc::channel();
 
         // One-shot quick-control presence probe (round 10). The first
         // radio/brightness/volume probe pays ~640 ms of cold COM+WMI
@@ -660,6 +681,11 @@ impl PowerModeApp {
             hotkey_rx,
             hotkey_registration: Vec::new(),
             hotkey_fan_cycle_in_progress: false,
+            automation_automaton: crate::appautomate::Automaton::default(),
+            automation_monitor: None,
+            automation_tx,
+            automation_rx,
+            mode_reason: crate::appautomate::ModeReason::Manual,
             quick_presence: [false; 4],
             quick_in_flight: [false; 4],
             quick_error: None,
@@ -693,7 +719,87 @@ impl PowerModeApp {
             exit_requested: false,
         };
         app.reassert_power_toggles_at_startup();
+        app.reconfigure_automation_monitor();
         Ok(app)
+    }
+
+    /// Monitor lifecycle for the per-app automation (round 10, phase 5).
+    /// The thread exists strictly while the feature is enabled on Windows;
+    /// toggling the settings switch or reloading the config re-converges
+    /// here. Disabling also disengages the automaton quietly — turning the
+    /// feature off is itself a manual act, so nothing is restored. Rule
+    /// edits intentionally do NOT converge here: rules are read live at
+    /// every evaluation, so edits apply on the next settled foreground
+    /// situation with no thread restart.
+    fn reconfigure_automation_monitor(&mut self) {
+        // No backend gate: backend absence is itself a degraded state with a
+        // visible error, and the engagement bookkeeping must stay correct
+        // through backend reinitialization. The monitor cost is microscopic
+        // and bounded; missing transitions would corrupt the state machine.
+        let should_run = cfg!(windows) && self.store.config.automation.enabled;
+        let running = self.automation_monitor.is_some();
+        if should_run == running {
+            return;
+        }
+        if should_run {
+            let monitor = crate::appautomate::spawn_foreground_monitor(
+                self.automation_tx.clone(),
+                self.egui_ctx.clone(),
+                std::time::Duration::from_secs(2),
+            );
+            match monitor {
+                Some(monitor) => {
+                    crate::logging::log_line("automation: foreground monitor started");
+                    self.automation_monitor = Some(monitor);
+                }
+                None => {
+                    crate::logging::log_line("automation: monitor thread failed to spawn");
+                    self.automation_monitor = None;
+                }
+            }
+        } else {
+            crate::logging::log_line("automation: foreground monitor stopped");
+            self.automation_monitor = None;
+            self.automation_automaton.disengage();
+        }
+    }
+
+    /// One settled foreground evaluation from the monitor. The automaton
+    /// decides; any resulting switch rides the standard machinery through
+    /// apply_mode_inner with the automation reason recorded first — the
+    /// manual path is deliberately NOT taken here.
+    fn process_automation_event(&mut self, settled: crate::appautomate::SettledForeground) {
+        if !self.store.config.automation.enabled {
+            return;
+        }
+        let (rules, _) = self.store.config.automation.effective_rules();
+        let request = self.automation_automaton.foreground(
+            settled.process.as_deref(),
+            &rules,
+            self.effective_mode,
+        );
+        let Some(request) = request else {
+            return;
+        };
+        match request {
+            crate::appautomate::SwitchRequest::Apply { mode, process } => {
+                crate::logging::log_line(&format!(
+                    "automation: rule {} in foreground; applying {}",
+                    process,
+                    mode.label()
+                ));
+                self.mode_reason = crate::appautomate::ModeReason::AutomationRule { process };
+                self.apply_mode_inner(mode);
+            }
+            crate::appautomate::SwitchRequest::Restore { mode } => {
+                crate::logging::log_line(&format!(
+                    "automation: rule disengaged; restoring baseline {}",
+                    mode.label()
+                ));
+                self.mode_reason = crate::appautomate::ModeReason::AutomationRestore;
+                self.apply_mode_inner(mode);
+            }
+        }
     }
 
     /// Startup re-assertion of the two independent power toggles. The
@@ -763,7 +869,21 @@ impl PowerModeApp {
         }
     }
 
+    /// Manual mode entry point — every tray/panel/widget/hotkey/lid-action
+    /// caller funnels through here. Two consequences beyond the switch
+    /// itself: the per-app automation yields instantly and unconditionally
+    /// (manual override always wins, round-10 phase-5 contract), and the
+    /// "why this mode" reason resets to Manual.
     pub(crate) fn apply_mode(&mut self, mode: Mode) {
+        self.automation_automaton.manual_mode();
+        self.mode_reason = crate::appautomate::ModeReason::Manual;
+        self.apply_mode_inner(mode);
+    }
+
+    /// The switch machinery without the manual-override bookkeeping. The
+    /// ONLY legitimate non-manual caller is the per-app automation, which
+    /// sets its own reason before delegating here.
+    fn apply_mode_inner(&mut self, mode: Mode) {
         if self.backend.is_none() {
             let err = self
                 .backend_error
@@ -3832,6 +3952,44 @@ impl PowerModeApp {
             SettingsAction::SetHotkeyCapture(capturing) => {
                 self.suspend_hotkeys_for_capture(capturing);
             }
+            SettingsAction::SetAutomationEnabled(enabled) => {
+                self.store.config.automation.enabled = enabled;
+                self.save_config();
+                crate::logging::log_line(&format!(
+                    "per-app automation {} via settings",
+                    if enabled { "enabled" } else { "disabled" }
+                ));
+                self.reconfigure_automation_monitor();
+            }
+            SettingsAction::AddAutomationRule => {
+                self.store
+                    .config
+                    .automation
+                    .rules
+                    .push(crate::config::AutomationRuleConfig {
+                        process: String::new(),
+                        mode: Mode::Normal.slug().to_owned(),
+                    });
+                self.save_config();
+            }
+            SettingsAction::RemoveAutomationRule(index) => {
+                if index < self.store.config.automation.rules.len() {
+                    self.store.config.automation.rules.remove(index);
+                    self.save_config();
+                }
+            }
+            SettingsAction::SetAutomationRuleProcess(index, process) => {
+                if let Some(rule) = self.store.config.automation.rules.get_mut(index) {
+                    rule.process = process.clone();
+                    self.save_config();
+                }
+            }
+            SettingsAction::SetAutomationRuleMode(index, mode) => {
+                if let Some(rule) = self.store.config.automation.rules.get_mut(index) {
+                    rule.mode = mode.slug().to_owned();
+                    self.save_config();
+                }
+            }
         }
     }
 
@@ -4021,6 +4179,12 @@ impl PowerModeApp {
             crate::logging::log_line("hotkey configuration externally edited; rebinding");
             self.rebind_hotkeys();
         }
+        // Automation edits converge the monitor thread (enable switch only —
+        // rules are read live per evaluation, so they apply by themselves).
+        if parsed.automation.enabled != old.automation.enabled {
+            crate::logging::log_line("automation enable state externally edited; reconverging");
+            self.reconfigure_automation_monitor();
+        }
         // widget_opacity needs no command: it is a render-time alpha read from
         // the config on every frame, and this pass already repaints.
         if let Some(state) = self.settings.as_mut() {
@@ -4030,6 +4194,12 @@ impl PowerModeApp {
             state.hook_max = parsed.hooks.on_max.clone();
             state.initialize_brightness(&parsed.modes);
             state.lid_command_edit = parsed.lid_custom_command.clone();
+            state.automation_process_edits = parsed
+                .automation
+                .rules
+                .iter()
+                .map(|rule| rule.process.clone())
+                .collect();
         }
     }
 
@@ -4088,6 +4258,9 @@ impl eframe::App for PowerModeApp {
         }
         while let Ok(event) = self.hotkey_rx.try_recv() {
             self.process_hotkey_event(ctx, event);
+        }
+        while let Ok(settled) = self.automation_rx.try_recv() {
+            self.process_automation_event(settled);
         }
         // Sleep records are durable before these notifications arrive. Drain
         // the channel regardless, and use any durable transition/decision as

@@ -465,6 +465,11 @@ pub struct Config {
     /// the master switch defaults on but every binding defaults empty, so
     /// an upgraded install captures zero keys until the user binds them.
     pub hotkeys: HotkeysConfig,
+    /// Per-application power automation (round 10, phase 5). Additive
+    /// schema-7 section; the master switch defaults OFF — automation
+    /// changing power modes without an explicit opt-in would violate the
+    /// whitelist principle the feature is built on.
+    pub automation: AutomationConfig,
 }
 
 /// Current config schema version. Version 2 introduced per-branch power
@@ -479,8 +484,11 @@ pub struct Config {
 /// defaults false), so loading a schema-4 file needs no data migration
 /// beyond the marker. Version 6 adds the round-10 hotkeys section; it is
 /// additive with zero-capture defaults, so loading a schema-5 file needs
-/// no data migration beyond the marker.
-pub const SCHEMA_VERSION: u32 = 6;
+/// no data migration beyond the marker. Version 7 adds the round-10
+/// per-app automation section; it is additive with a disabled-empty
+/// default, so loading a schema-6 file needs no data migration beyond
+/// the marker.
+pub const SCHEMA_VERSION: u32 = 7;
 
 impl Default for Config {
     fn default() -> Self {
@@ -511,6 +519,7 @@ impl Default for Config {
             hibernate_after_sleep_minutes_ac: 0,
             hibernate_after_sleep_minutes_dc: 120,
             hotkeys: HotkeysConfig::default(),
+            automation: AutomationConfig::default(),
         }
     }
 }
@@ -765,6 +774,81 @@ impl HotkeysConfig {
     }
 }
 
+/// One raw automation rule as stored in TOML (round 10, phase 5). `mode`
+/// is a slug string rather than a typed enum so a hand-edited typo cannot
+/// fail the whole config parse — validation happens at the use site and
+/// drops exactly the broken rule with an explanation, same discipline as
+/// the hotkey specs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationRuleConfig {
+    pub process: String,
+    pub mode: String,
+}
+
+/// Per-application automation configuration. `enabled` defaults FALSE:
+/// automation silently changing power modes on a machine where the user
+/// never opted in would violate the whitelist principle the feature is
+/// built on — even though it can only ever act through the user's own
+/// explicit rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutomationConfig {
+    pub enabled: bool,
+    pub rules: Vec<AutomationRuleConfig>,
+}
+
+impl Default for AutomationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rules: Vec::new(),
+        }
+    }
+}
+
+impl AutomationConfig {
+    /// The validated, normalized rule set the automaton consumes. Invalid
+    /// entries (empty/path-bearing process names, unknown mode slugs) are
+    /// dropped — never silently reinterpreted — and reported in the second
+    /// return element as human-readable lines so the settings UI can show
+    /// exactly which rule was rejected and why. Duplicate process names
+    /// collapse first-wins, the same deterministic policy hotkeys use.
+    pub fn effective_rules(&self) -> (Vec<crate::appautomate::AutomationRule>, Vec<String>) {
+        let mut rules = Vec::new();
+        let mut rejected = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for raw in &self.rules {
+            let process = match crate::appautomate::validate_process_name(&raw.process) {
+                Ok(process) => process,
+                Err(reason) => {
+                    rejected.push(format!("'{}': {reason}", raw.process));
+                    continue;
+                }
+            };
+            let mode = match crate::mode::Mode::from_slug(&raw.mode) {
+                Some(mode) => mode,
+                None => {
+                    rejected.push(format!(
+                        "'{}': unknown mode '{}' (use eco, normal or max)",
+                        raw.process, raw.mode
+                    ));
+                    continue;
+                }
+            };
+            if seen.contains(&process) {
+                rejected.push(format!(
+                    "'{}': duplicate rule — the first entry wins",
+                    raw.process
+                ));
+                continue;
+            }
+            seen.push(process.clone());
+            rules.push(crate::appautomate::AutomationRule { process, mode });
+        }
+        (rules, rejected)
+    }
+}
+
 pub struct ConfigStore {
     pub config: Config,
     path: PathBuf,
@@ -880,6 +964,73 @@ pub fn default_config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automation_defaults_disabled_and_empty() {
+        let cfg = Config::default();
+        assert!(!cfg.automation.enabled, "automation is opt-in by principle");
+        assert!(cfg.automation.rules.is_empty());
+    }
+
+    #[test]
+    fn automation_effective_rules_drop_invalid_with_explanations() {
+        let config = AutomationConfig {
+            enabled: true,
+            rules: vec![
+                AutomationRuleConfig {
+                    process: "game.exe".to_owned(),
+                    mode: "max".to_owned(),
+                },
+                AutomationRuleConfig {
+                    process: String::new(),
+                    mode: "eco".to_owned(),
+                },
+                AutomationRuleConfig {
+                    process: r"C:\games\game.exe".to_owned(),
+                    mode: "max".to_owned(),
+                },
+                AutomationRuleConfig {
+                    process: "browser.exe".to_owned(),
+                    mode: "ludicrous".to_owned(),
+                },
+                AutomationRuleConfig {
+                    process: "GAME.EXE".to_owned(),
+                    mode: "eco".to_owned(),
+                },
+            ],
+        };
+        let (rules, rejected) = config.effective_rules();
+        assert_eq!(rules.len(), 1, "only the fully valid rule survives");
+        assert_eq!(rules[0].process, "game.exe");
+        assert_eq!(rules[0].mode, Mode::Max);
+        assert_eq!(rejected.len(), 4, "every invalid rule is explained");
+        assert!(rejected.iter().any(|line| line.contains("duplicate")));
+        assert!(rejected.iter().any(|line| line.contains("unknown mode")));
+    }
+
+    #[test]
+    fn automation_mode_slugs_roundtrip() {
+        for mode in Mode::ALL {
+            assert_eq!(Mode::from_slug(mode.slug()), Some(mode));
+        }
+        assert_eq!(Mode::from_slug(" MAX "), Some(Mode::Max));
+        assert_eq!(Mode::from_slug(""), None);
+        assert_eq!(Mode::from_slug("turbo"), None);
+    }
+
+    #[test]
+    fn automation_rules_serialize_as_toml_array() {
+        let mut cfg = Config::default();
+        cfg.automation.enabled = true;
+        cfg.automation.rules.push(AutomationRuleConfig {
+            process: "game.exe".to_owned(),
+            mode: "max".to_owned(),
+        });
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("[automation]"), "section exists: {text}");
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.automation, cfg.automation);
+    }
 
     #[test]
     fn defaults_are_zero_config_and_autostart_enabled() {

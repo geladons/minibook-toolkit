@@ -338,21 +338,32 @@ mod monitor {
         stop: Arc<AtomicBool>,
     ) {
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-        let mut last_hwnd_bits = 0usize;
+        // Identity semantics: the automaton reasons about PROCESSES, not
+        // window handles — so the monitor tracks the resolved process name
+        // directly. This is immune to hwnd recycling (a closed window's
+        // handle value reused by a new one would silently fake stability
+        // in a hwnd-keyed design) and to same-process window hopping. The
+        // resolution cost (one OpenProcess+QueryFullProcessImageName pair
+        // at 2 Hz) measures in tens of microseconds — documented noise.
+        let mut last_name: Option<Option<String>> = None;
         let mut stable_since: Option<Instant> = None;
-        let mut reported_hwnd_bits = usize::MAX;
+        let mut reported_name: Option<Option<String>> = None;
         while !stop.load(Ordering::Relaxed) {
             let hwnd = unsafe { GetForegroundWindow() };
-            let bits = hwnd.0 as usize;
-            if bits != last_hwnd_bits {
-                last_hwnd_bits = bits;
+            let name = if hwnd.0.is_null() {
+                None
+            } else {
+                process_name_for_window(hwnd)
+            };
+            if last_name.as_ref() != Some(&name) {
                 stable_since = Some(Instant::now());
+                last_name = Some(name.clone());
             }
             if let Some(since) = stable_since {
-                if since.elapsed() >= debounce && bits != reported_hwnd_bits {
-                    reported_hwnd_bits = bits;
-                    let process = process_name_for_window(hwnd);
-                    if tx.send(SettledForeground { process }).is_err() {
+                let settled_report = Some(name.clone());
+                if since.elapsed() >= debounce && reported_name != settled_report {
+                    reported_name = settled_report;
+                    if tx.send(SettledForeground { process: name }).is_err() {
                         return;
                     }
                     egui_ctx.request_repaint();

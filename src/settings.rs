@@ -28,6 +28,7 @@ pub enum Section {
     Hardware,
     Devices,
     Hotkeys,
+    Automation,
     AgentDisplay,
     Widget,
     ThrottleStop,
@@ -54,6 +55,11 @@ pub struct SettingsState {
     /// same ownership constraint as the hook fields — egui text edits must
     /// own stable state across frames.
     pub lid_command_edit: String,
+    /// Per-row process-name edit mirrors for the automation rules (round 10
+    /// phase 5). Committed to config on focus loss / Enter only — half-typed
+    /// names must never reach the disk or the live rule set. Resynced from
+    /// config whenever the row count diverges (add/remove/external edit).
+    pub automation_process_edits: Vec<String>,
     /// Hotkey capture state: which action is currently recording a combo.
     /// While set, global registration is suspended so the old binding cannot
     /// fire into the settings window mid-edit; resumed on completion,
@@ -83,6 +89,7 @@ impl SettingsState {
             hooks_initialized: false,
             brightness_edits: [String::new(), String::new(), String::new()],
             lid_command_edit: String::new(),
+            automation_process_edits: Vec::new(),
             hotkey_capture: None,
             hotkey_capture_error: None,
             opened_at: std::time::Instant::now(),
@@ -108,6 +115,14 @@ impl PowerModeApp {
         state.hooks_initialized = true;
         state.initialize_brightness(&self.store.config.modes);
         state.lid_command_edit = self.store.config.lid_custom_command.clone();
+        state.automation_process_edits = self
+            .store
+            .config
+            .automation
+            .rules
+            .iter()
+            .map(|rule| rule.process.clone())
+            .collect();
         self.settings = Some(state);
         // The Sleep section consumes the same immutable snapshot as the panel.
         // Loading starts only because a window is actually open.
@@ -227,6 +242,7 @@ impl PowerModeApp {
             (Section::Hardware, strings.settings_section_hardware),
             (Section::Devices, strings.settings_section_devices),
             (Section::Hotkeys, strings.settings_section_hotkeys),
+            (Section::Automation, strings.settings_section_automation),
             (Section::AgentDisplay, strings.settings_section_agent),
             (Section::Widget, strings.settings_section_widget),
             (Section::ThrottleStop, strings.settings_section_throttlestop),
@@ -299,6 +315,7 @@ impl PowerModeApp {
                     Section::Hardware => self.render_settings_hardware(ui),
                     Section::Devices => self.render_settings_devices(ui),
                     Section::Hotkeys => self.render_settings_hotkeys(ui),
+                    Section::Automation => self.render_settings_automation(ui),
                     Section::AgentDisplay => self.render_settings_agent(ui),
                     Section::Widget => self.render_settings_widget(ui),
                     Section::ThrottleStop => self.render_settings_throttlestop(ui),
@@ -1433,6 +1450,170 @@ impl PowerModeApp {
         }
     }
 
+    /// Per-app automation section (round 10, phase 5). The honest contract
+    /// is spelled out in the intro string itself: whitelist-only rules,
+    /// transition-only action, manual override always wins, baseline
+    /// restore on disengage. The live status line shows exactly what the
+    /// automaton currently believes — idle, engaged (which process) or
+    /// manually overridden (which process) — so the machine behavior is
+    /// never a mystery the user has to guess at.
+    fn render_settings_automation(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_automation);
+
+        if !cfg!(windows) {
+            caption(ui, strings.settings_automation_unsupported);
+            return;
+        }
+        caption(ui, strings.settings_automation_intro);
+        ui.add_space(6.0);
+
+        let mut enabled = self.store.config.automation.enabled;
+        if checkbox(ui, &mut enabled, strings.settings_automation_enabled) {
+            self.settings_actions
+                .push(SettingsAction::SetAutomationEnabled(enabled));
+        }
+        ui.add_space(6.0);
+
+        // Live automaton state — direct reads, zero caching, always exact.
+        let status_text = if !self.store.config.automation.enabled {
+            strings.settings_automation_state_disabled.to_owned()
+        } else if let Some(engagement) = self.automation_automaton.engagement() {
+            format!(
+                "{} {} → {}",
+                strings.settings_automation_state_engaged,
+                engagement.process,
+                localized_mode_name(engagement.applied, strings)
+            )
+        } else if let Some(suppressed) = self.automation_automaton.suppressed() {
+            format!(
+                "{} {}",
+                strings.settings_automation_state_overridden, suppressed
+            )
+        } else {
+            strings.settings_automation_state_idle.to_owned()
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(status_text)
+                    .size(11.0)
+                    .color(theme::text_faint()),
+            );
+        });
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(strings.settings_automation_col_process)
+                    .size(10.5)
+                    .color(theme::text_faint()),
+            );
+        });
+
+        // Rule rows. Text edits commit on focus loss or Enter through the
+        // per-row mirrors; mode combos write directly.
+        let rule_count = self.store.config.automation.rules.len();
+        if let Some(state) = self.settings.as_mut() {
+            if state.automation_process_edits.len() != rule_count {
+                state.automation_process_edits = self
+                    .store
+                    .config
+                    .automation
+                    .rules
+                    .iter()
+                    .map(|rule| rule.process.clone())
+                    .collect();
+            }
+        }
+        let mut remove_index: Option<usize> = None;
+        for index in 0..rule_count {
+            ui.horizontal(|ui| {
+                let committed = {
+                    let Some(state) = self.settings.as_mut() else {
+                        return;
+                    };
+                    let Some(buffer) = state.automation_process_edits.get_mut(index) else {
+                        return;
+                    };
+                    let response = ui.add_sized(
+                        [170.0, 20.0],
+                        egui::TextEdit::singleline(buffer)
+                            .hint_text(strings.settings_automation_process_hint)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    // Focus loss commits (Enter included); per-keystroke writes
+                    // never happen because half-typed names are not real rules.
+                    if response.lost_focus() && !buffer.trim().is_empty() {
+                        Some(buffer.trim().to_owned())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(process) = committed {
+                    self.settings_actions
+                        .push(SettingsAction::SetAutomationRuleProcess(index, process));
+                }
+
+                // Mode combo straight from the stored rule (invalid stored
+                // slugs render as Normal visually but are inert in the
+                // validated rule set — the rejected list explains).
+                let stored = self.store.config.automation.rules[index].mode.clone();
+                let current_mode = Mode::from_slug(&stored).unwrap_or(Mode::Normal);
+                let mut chosen = current_mode;
+                egui::ComboBox::from_id_salt(("automation-mode", index))
+                    .selected_text(localized_mode_name(current_mode, strings))
+                    .show_ui(ui, |ui| {
+                        for mode in Mode::ALL {
+                            ui.selectable_value(
+                                &mut chosen,
+                                mode,
+                                localized_mode_name(mode, strings),
+                            );
+                        }
+                    });
+                if chosen != current_mode {
+                    self.settings_actions
+                        .push(SettingsAction::SetAutomationRuleMode(index, chosen));
+                }
+
+                if ui
+                    .add(egui::Button::new(egui::RichText::new("×").size(13.0)))
+                    .clicked()
+                {
+                    remove_index = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove_index {
+            self.settings_actions
+                .push(SettingsAction::RemoveAutomationRule(index));
+        }
+
+        ui.add_space(4.0);
+        if ui.button(strings.settings_automation_add_rule).clicked() {
+            self.settings_actions.push(SettingsAction::AddAutomationRule);
+        }
+
+        // Validation fallout, honestly enumerated: rules that parse but do
+        // not validate never silently apply — and never silently vanish.
+        let (_, rejected) = self.store.config.automation.effective_rules();
+        if !rejected.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(strings.settings_automation_rejected)
+                    .size(10.5)
+                    .color(Color32::from_rgb(235, 120, 90)),
+            );
+            for line in rejected {
+                ui.label(
+                    egui::RichText::new(line)
+                        .size(10.5)
+                        .color(Color32::from_rgb(235, 120, 90)),
+                );
+            }
+        }
+    }
+
     fn render_settings_agent(&mut self, ui: &mut egui::Ui) {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_agent);
@@ -2236,6 +2417,17 @@ pub enum SettingsAction {
     /// Capture lifecycle: true suspends global registration while recording,
     /// false resumes it. Suspend/resume ride the same rebind channel.
     SetHotkeyCapture(bool),
+    /// Master enable of the per-app automation (round 10, phase 5).
+    SetAutomationEnabled(bool),
+    /// Append one empty rule row (process empty, mode Normal) for the user
+    /// to fill in. The empty process fails validation and is inert until
+    /// the user types a real name — adding a row never activates anything.
+    AddAutomationRule,
+    RemoveAutomationRule(usize),
+    /// Committed process text for one row (on focus loss / Enter, never
+    /// per keystroke — half-typed names must not hit the disk).
+    SetAutomationRuleProcess(usize, String),
+    SetAutomationRuleMode(usize, Mode),
 }
 
 /// Localized label of a hotkey action — fixed mapping over the action enum.

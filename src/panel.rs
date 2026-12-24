@@ -1207,6 +1207,19 @@ impl PowerModeApp {
         if self.es_effective == Some(true) {
             parts.push(strings.panel_es_on.to_owned());
         }
+        // The spec-mandated "why this mode" indication (round 10, phase 5):
+        // automation-driven modes carry their evidence inline. Manual is
+        // the default state and stays unannotated — noise would drown the
+        // signal exactly when the automation is not involved.
+        match &self.mode_reason {
+            crate::appautomate::ModeReason::AutomationRule { process } => {
+                parts.push(format!("{} {}", strings.reason_rule, process));
+            }
+            crate::appautomate::ModeReason::AutomationRestore => {
+                parts.push(strings.reason_restored.to_owned());
+            }
+            crate::appautomate::ModeReason::Manual => {}
+        }
         parts.join(" · ")
     }
 

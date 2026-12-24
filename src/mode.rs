@@ -52,6 +52,18 @@ impl Mode {
         }
     }
 
+    /// Inverse of `slug`, tolerant of case and surrounding whitespace —
+    /// hand-edited config files and UI combo boxes both produce slugs, and
+    /// an unrecognized value must be rejected rather than silently mapped.
+    pub fn from_slug(text: &str) -> Option<Mode> {
+        match text.trim().to_lowercase().as_str() {
+            "eco" => Some(Mode::Eco),
+            "normal" => Some(Mode::Normal),
+            "max" => Some(Mode::Max),
+            _ => None,
+        }
+    }
+
     /// RGB color used consistently by the tray icon and the widget.
     pub fn rgb(self) -> (u8, u8, u8) {
         match self {
