@@ -189,6 +189,7 @@ pub struct Strings {
     pub settings_section_hooks: &'static str,
     pub settings_section_about: &'static str,
     pub settings_section_hardware: &'static str,
+    pub settings_section_devices: &'static str,
 
     // -- hardware service / fan / RAPL settings (round 9) ------------------------
     pub settings_hw_intro: &'static str,
@@ -383,6 +384,196 @@ pub struct Strings {
     pub status_detailed_report_in_progress: &'static str,
     pub status_detailed_report_generated: &'static str,
     pub status_detailed_report_failed: &'static str,
+
+    // -- driver hub / device health settings (round 10) --------------------------
+    pub settings_devices_intro: &'static str,
+    pub settings_devices_scanning: &'static str,
+    pub settings_devices_enriching: &'static str,
+    pub settings_devices_rescan: &'static str,
+    /// Parameterized: {total} {problems} {disabled} {phantom}.
+    pub settings_devices_summary: &'static str,
+    pub settings_devices_problems_header: &'static str,
+    pub settings_devices_no_problems: &'static str,
+    pub settings_devices_disabled_header: &'static str,
+    pub settings_devices_expected_header: &'static str,
+    pub settings_devices_role_notfound: &'static str,
+    pub settings_devices_role_working: &'static str,
+    pub settings_devices_role_problem: &'static str,
+    pub settings_devices_role_disabled: &'static str,
+    /// Parameterized: {ver} {date} {provider}.
+    pub settings_devices_driver_line: &'static str,
+    pub settings_devices_no_driver_service: &'static str,
+    pub settings_devices_export: &'static str,
+    /// Parameterized: {path}.
+    pub settings_devices_export_done: &'static str,
+    /// Parameterized: {error}.
+    pub settings_devices_export_failed: &'static str,
+    /// Parameterized: {error}.
+    pub settings_devices_scan_failed: &'static str,
+    pub settings_devices_unsupported: &'static str,
+    pub settings_devices_source_link: &'static str,
+    pub settings_devices_exporting: &'static str,
+}
+
+
+// ---------------------------------------------------------------------------
+// Keyed lookup tables (round 10 driver hub). These are indexed by machine
+// keys rather than being flat fields, so they live outside `Strings` while
+// following the same both-languages-in-one-place rule.
+// ---------------------------------------------------------------------------
+
+/// Human explanation of a CM_PROB problem code, localized. Covers the codes
+/// the pain map actually produces on MiniBook-class machines plus the common
+/// Windows set; unknown codes return None and the UI renders the raw number.
+pub fn cm_explanation(lang: Lang, key: &str) -> Option<&'static str> {
+    let table: &[(&str, &str, &str)] = &[
+        // key, EN, RU
+        ("cm1", "The device is not configured correctly. Usually a broken or mismatched driver install.", "Устройство настроено неправильно. Обычно сломанная или неподходящая установка драйвера."),
+        ("cm3", "The driver for this device might be corrupted, or the system is low on memory.", "Драйвер устройства повреждён или системе не хватает памяти."),
+        ("cm9", "The device firmware did not report complete identification.", "Прошивка устройства не сообщила полную идентификацию."),
+        ("cm10", "The device cannot start. The driver loaded but the hardware refused — the classic I2C touchpad/digitizer failure on MiniBook after wrong driver packs.", "Устройство не может запуститься. Драйвер загружен, но оборудование отказало — классический отказ I2C-тачпада/дигитайзера MiniBook после неправильных драйвер-паков."),
+        ("cm12", "Not enough free resources. Firmware/BIOS resource conflict, often after missing chipset drivers.", "Недостаточно свободных ресурсов. Конфликт ресурсов прошивки/BIOS, часто из-за отсутствующих драйверов чипсета."),
+        ("cm14", "The device cannot work properly until the computer is restarted.", "Устройство не заработает правильно до перезагрузки компьютера."),
+        ("cm18", "The drivers for this device need to be reinstalled.", "Драйверы этого устройства нужно переустановить."),
+        ("cm19", "The registry entry for this device is damaged.", "Запись реестра для этого устройства повреждена."),
+        ("cm21", "Windows is removing this device.", "Windows удаляет это устройство."),
+        ("cm22", "The device is disabled.", "Устройство отключено."),
+        ("cm24", "The device is not present, not working properly, or does not have all its drivers installed.", "Устройство отсутствует, работает неправильно или не все его драйверы установлены."),
+        ("cm28", "The drivers for this device are not installed — the signature state after a clean Windows install.", "Драйверы этого устройства не установлены — характерное состояние после чистой установки Windows."),
+        ("cm29", "The device is disabled in firmware. Check BIOS settings (locked-down MiniBook BIOS rarely exposes this).", "Устройство отключено в прошивке. Проверьте настройки BIOS (залоченный BIOS MiniBook редко это показывает)."),
+        ("cm31", "Windows cannot load the driver for this device.", "Windows не может загрузить драйвер этого устройства."),
+        ("cm32", "The driver is disabled by policy or safe-mode state.", "Драйвер отключён политикой или состоянием безопасного режима."),
+        ("cm33", "The driver service could not start because of a translation failure.", "Служба драйвера не смогла запуститься из-за ошибки трансляции."),
+        ("cm34", "The device needs manual configuration of resources.", "Устройству требуется ручная настройка ресурсов."),
+        ("cm37", "Windows cannot initialize the device driver (entry point failure).", "Windows не может инициализировать драйвер устройства (сбой точки входа)."),
+        ("cm39", "The driver file is missing or corrupted.", "Файл драйвера отсутствует или повреждён."),
+        ("cm41", "A driver was loaded for a device that has been removed.", "Драйвер загружен для уже удалённого устройства."),
+        ("cm43", "The device reported a failure/reset — the hardware itself answered with an error.", "Устройство сообщило о сбое/сбросе — само оборудование ответило ошибкой."),
+        ("cm44", "The device was stopped by an application or service.", "Устройство остановлено приложением или службой."),
+        ("cm45", "Currently not present — normal for unplugged peripherals, not a defect.", "Сейчас отсутствует — нормально для отключённой периферии, не дефект."),
+        ("cm47", "The device is prepared for safe removal.", "Устройство подготовлено к безопасному извлечению."),
+        ("cm48", "The driver is blocked from loading by Windows policy.", "Загрузка драйвера заблокирована политикой Windows."),
+        ("cm49", "The driver stack is damaged or incomplete.", "Стек драйверов повреждён или неполон."),
+        ("cm50", "The device cannot start because of an untrusted driver signing state.", "Устройство не может запуститься из-за недоверенной подписи драйвера."),
+        ("cm51", "The device is waiting for a parent device to start.", "Устройство ожидает запуска родительского устройства."),
+        ("cm52", "The driver is not digitally signed — blocked by signature enforcement.", "Драйвер не имеет цифровой подписи — заблокирован проверкой подписи."),
+        ("cm54", "The device failed a restart during power state transition.", "Устройство не перезапустилось при переходе состояния питания."),
+    ];
+    table
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map(|(_, en, ru)| if lang == Lang::Ru { *ru } else { *en })
+}
+
+/// Localized display name of a curated device role.
+pub fn role_name(lang: Lang, slug: &str) -> &'static str {
+    let table: &[(&str, &str, &str)] = &[
+        ("touchpad", "Touchpad", "Тачпад"),
+        ("touchscreen", "Touchscreen digitizer", "Сенсорный экран"),
+        ("accelerometer", "G-sensor / accelerometer", "G-сенсор / акселерометр"),
+        ("audio", "Audio codec (Realtek/SST)", "Аудиокодек (Realtek/SST)"),
+        ("wifi", "Wi-Fi adapter", "Wi-Fi адаптер"),
+        ("bluetooth", "Bluetooth adapter", "Bluetooth адаптер"),
+        ("camera", "Webcam", "Веб-камера"),
+        ("i2c_host", "I2C host controllers (Intel Serial IO)", "Хост-контроллеры I2C (Intel Serial IO)"),
+        ("graphics", "GPU (Intel UHD)", "Графика (Intel UHD)"),
+        ("chipset", "Chipset / platform devices", "Чипсет / платформенные устройства"),
+    ];
+    table
+        .iter()
+        .find(|(k, _, _)| *k == slug)
+        .map(|(_, en, ru)| if lang == Lang::Ru { *ru } else { *en })
+        .unwrap_or("—")
+}
+
+/// Localized advice for a curated role: what the owner of a MiniBook needs to
+/// know when this device is broken or missing after a clean install.
+pub fn role_advice(lang: Lang, slug: &str) -> &'static str {
+    let table: &[(&str, &str, &str)] = &[
+        (
+            "touchpad",
+            "The touchpad rides on the Intel Serial IO I2C host. If I2C host controllers are broken, the touchpad dies with them — fix Serial IO first, the pad itself needs no vendor driver.",
+            "Тачпад работает через хост Intel Serial IO I2C. Если хост-контроллеры I2C сломаны, тачпад умирает вместе с ними — сначала чините Serial IO, самому тачпаду вендорный драйвер не нужен.",
+        ),
+        (
+            "touchscreen",
+            "Inbox HID usually drives the digitizer, but MiniBook revisions differ and wrong community packs have irreversibly broken touch before. Prefer Windows Update / the official update catalog over forum rar archives.",
+            "Обычно дигитайзер обслуживает встроенный HID, но ревизии MiniBook различаются, а неправильные пакеты с форумов уже необратимо ломали тачскрин. Предпочитайте Windows Update / официальный каталог обновлений архивам с форумов.",
+        ),
+        (
+            "accelerometer",
+            "Without this driver auto-rotation and tablet-mode sensing die. MEMSIC/Bosch sensor drivers ship in the vendor package set; Microsoft Update Catalog often carries them too.",
+            "Без этого драйвера умирают автоповорот экрана и определение режима планшета. Драйверы MEMSIC/Bosch идут в вендорском наборе; каталог Microsoft Update тоже часто их содержит.",
+        ),
+        (
+            "audio",
+            "Realtek codec behind Intel SST: BOTH the SST bus driver and the Realtek codec driver are required. Install Intel SST first — a codec without its bus is the classic no-audio state.",
+            "Кодек Realtek за шиной Intel SST: нужны ОБА драйвера — шины SST и кодека. Сначала ставьте Intel SST — кодек без шины это классическое состояние «нет звука».",
+        ),
+        (
+            "wifi",
+            "Intel wireless drivers are freely available from Intel's official download center — never take them from repack sites.",
+            "Драйверы беспроводных адаптеров Intel свободно доступны в официальном центре загрузки Intel — никогда не берите их с сайтов-перепаковщиков.",
+        ),
+        (
+            "bluetooth",
+            "Intel Bluetooth rides the same USB bus as the wireless card; the official Intel package covers it.",
+            "Intel Bluetooth работает на той же USB-шине, что и беспроводная карта; официальный пакет Intel покрывает его.",
+        ),
+        (
+            "camera",
+            "UVC cameras are inbox-supported. If the camera is missing entirely, suspect a cable/BIOS state rather than a driver.",
+            "UVC-камеры поддерживаются встроенно. Если камера отсутствует полностью, подозревайте шлейф/состояние BIOS, а не драйвер.",
+        ),
+        (
+            "i2c_host",
+            "Intel Serial IO is the backbone for touchpad, touchscreen and sensors. On a clean install this is the FIRST driver to install — most input-device chaos is just missing Serial IO.",
+            "Intel Serial IO — основа для тачпада, тачскрина и сенсоров. После чистой установки это ПЕРВЫЙ драйвер для установки — большинство хаоса с устройствами ввода это просто отсутствующий Serial IO.",
+        ),
+        (
+            "graphics",
+            "Intel's official graphics driver covers Alder Lake-N/Jasper Lake UHD. The generic Microsoft Basic Display Adapter works but kills brightness control and video acceleration.",
+            "Официальный графический драйвер Intel покрывает UHD Alder Lake-N/Jasper Lake. Generic Microsoft Basic Display Adapter работает, но убивает управление яркостью и видеоускорение.",
+        ),
+        (
+            "chipset",
+            "The Intel Chipset INF utility names platform devices; Dynamic Tuning (DTT) shapes thermal behavior. Missing DTT is invisible but changes fan/throttle characteristics.",
+            "Intel Chipset INF utility именует платформенные устройства; Dynamic Tuning (DTT) формирует термическое поведение. Отсутствующий DTT незаметен, но меняет характеристики вентилятора/троттлинга.",
+        ),
+    ];
+    table
+        .iter()
+        .find(|(k, _, _)| *k == slug)
+        .map(|(_, en, ru)| if lang == Lang::Ru { *ru } else { *en })
+        .unwrap_or("")
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    #[test]
+    fn every_curated_role_has_both_language_texts() {
+        for role in crate::driverdb::ROLES {
+            for lang in [Lang::En, Lang::Ru] {
+                assert_ne!(role_name(lang, role.slug), "—", "role {} missing name", role.slug);
+                assert!(!role_advice(lang, role.slug).is_empty(), "role {} missing advice", role.slug);
+            }
+        }
+    }
+
+    #[test]
+    fn cm_table_covers_every_named_key() {
+        // devhealth publishes machine keys for a fixed code set; every one
+        // must resolve in both languages or the UI would print a bare number.
+        for code in [1u32, 3, 9, 10, 12, 14, 18, 19, 21, 22, 24, 28, 29, 31, 32, 33, 34, 37, 39, 41, 43, 44, 45, 47, 48, 49, 50, 51, 52, 54] {
+            if let Some(key) = crate::devhealth::problem_code_key(code) {
+                for lang in [Lang::En, Lang::Ru] {
+                    assert!(cm_explanation(lang, key).is_some(), "cm {} / {} missing", code, key);
+                }
+            }
+        }
+    }
 }
 
 pub fn strings(lang: Lang) -> &'static Strings {
@@ -505,6 +696,7 @@ pub const EN: Strings = Strings {
     settings_section_hooks: "Hooks",
     settings_section_about: "About",
     settings_section_hardware: "Hardware",
+    settings_section_devices: "Devices",
 
     settings_hw_intro: "Direct hardware control is performed by the privileged power-mode-hw service through a signed driver. Everything here is verified by readback and fails closed; unsupported machines simply report it.",
     settings_hw_service_unreachable: "hardware service is unreachable — telemetry and controls are inactive. The service is installed and started separately, elevated.",
@@ -696,6 +888,29 @@ pub const EN: Strings = Strings {
     status_detailed_report_in_progress: "Detailed sleep report is already being generated",
     status_detailed_report_generated: "Detailed sleep report generated",
     status_detailed_report_failed: "Detailed sleep report failed",
+
+    settings_devices_intro: "Live view of this machine's devices: what works, what is broken after a clean install, and where each driver officially comes from. Nothing is downloaded or installed here — power-mode navigates and diagnoses, installation stays with you and Windows.",
+    settings_devices_scanning: "Scanning devices…",
+    settings_devices_enriching: "loading driver details…",
+    settings_devices_rescan: "Rescan",
+    settings_devices_summary: "{total} devices · {problems} with problems · {disabled} disabled · {phantom} not present",
+    settings_devices_problems_header: "Problem devices",
+    settings_devices_no_problems: "No device reports a driver problem.",
+    settings_devices_disabled_header: "Disabled devices (usually intentional)",
+    settings_devices_expected_header: "Expected MiniBook X hardware",
+    settings_devices_role_notfound: "not found",
+    settings_devices_role_working: "working",
+    settings_devices_role_problem: "problem",
+    settings_devices_role_disabled: "disabled",
+    settings_devices_driver_line: "driver {ver} · {date} · {provider}",
+    settings_devices_no_driver_service: "no driver attached — the classic missing-driver shape",
+    settings_devices_export: "Export report",
+    settings_devices_export_done: "Report written to {path}",
+    settings_devices_export_failed: "Export failed: {error}",
+    settings_devices_scan_failed: "Scan failed: {error}",
+    settings_devices_unsupported: "Device health scanning is Windows-specific (WMI/PnP). On Linux use the distribution's own mature tooling — duplicating it is not this product's value.",
+    settings_devices_source_link: "official source",
+    settings_devices_exporting: "exporting…",
 };
 
 pub const RU: Strings = Strings {
@@ -811,6 +1026,7 @@ pub const RU: Strings = Strings {
     settings_section_hooks: "Хуки",
     settings_section_about: "О программе",
     settings_section_hardware: "Оборудование",
+    settings_section_devices: "Устройства",
 
     settings_hw_intro: "Прямое управление оборудованием выполняет привилегированная служба power-mode-hw через подписанный драйвер. Все записи проверяются чтением и завершаются безопасно; на неподдерживаемых машинах честно сообщается об этом.",
     settings_hw_service_unreachable: "служба оборудования недоступна — телеметрия и управление неактивны. Служба устанавливается и запускается отдельно, с повышением прав.",
@@ -1002,6 +1218,29 @@ pub const RU: Strings = Strings {
     status_detailed_report_in_progress: "Подробный отчёт о сне уже создаётся",
     status_detailed_report_generated: "Подробный отчёт о сне создан",
     status_detailed_report_failed: "Не удалось создать подробный отчёт о сне",
+
+    settings_devices_intro: "Живое состояние устройств этой машины: что работает, что сломано после чистой установки и откуда официально берётся каждый драйвер. Здесь ничего не скачивается и не устанавливается — power-mode навигатор и диагност, установка остаётся за вами и Windows.",
+    settings_devices_scanning: "Сканирование устройств…",
+    settings_devices_enriching: "загрузка сведений о драйверах…",
+    settings_devices_rescan: "Повторить",
+    settings_devices_summary: "Устройств: {total} · с проблемами: {problems} · отключено: {disabled} · отсутствуют: {phantom}",
+    settings_devices_problems_header: "Проблемные устройства",
+    settings_devices_no_problems: "Ни одно устройство не сообщает о проблеме с драйвером.",
+    settings_devices_disabled_header: "Отключённые устройства (обычно намеренно)",
+    settings_devices_expected_header: "Ожидаемое оборудование MiniBook X",
+    settings_devices_role_notfound: "не найдено",
+    settings_devices_role_working: "работает",
+    settings_devices_role_problem: "проблема",
+    settings_devices_role_disabled: "отключено",
+    settings_devices_driver_line: "драйвер {ver} · {date} · {provider}",
+    settings_devices_no_driver_service: "драйвер не привязан — классическая картина отсутствующего драйвера",
+    settings_devices_export: "Экспорт отчёта",
+    settings_devices_export_done: "Отчёт записан в {path}",
+    settings_devices_export_failed: "Ошибка экспорта: {error}",
+    settings_devices_scan_failed: "Ошибка сканирования: {error}",
+    settings_devices_unsupported: "Диагностика устройств — специфична для Windows (WMI/PnP). В Linux используйте зрелые штатные инструменты дистрибутива — дублирование не является ценностью этого продукта.",
+    settings_devices_source_link: "официальный источник",
+    settings_devices_exporting: "экспорт…",
 };
 
 #[cfg(test)]

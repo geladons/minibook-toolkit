@@ -26,6 +26,7 @@ pub enum Section {
     PowerButton,
     SleepBattery,
     Hardware,
+    Devices,
     AgentDisplay,
     Widget,
     ThrottleStop,
@@ -201,6 +202,7 @@ impl PowerModeApp {
             (Section::PowerButton, strings.settings_section_power_button),
             (Section::SleepBattery, strings.settings_section_sleep),
             (Section::Hardware, strings.settings_section_hardware),
+            (Section::Devices, strings.settings_section_devices),
             (Section::AgentDisplay, strings.settings_section_agent),
             (Section::Widget, strings.settings_section_widget),
             (Section::ThrottleStop, strings.settings_section_throttlestop),
@@ -271,6 +273,7 @@ impl PowerModeApp {
                     Section::PowerButton => self.render_settings_power_button(ui),
                     Section::SleepBattery => self.render_settings_sleep(ui),
                     Section::Hardware => self.render_settings_hardware(ui),
+                    Section::Devices => self.render_settings_devices(ui),
                     Section::AgentDisplay => self.render_settings_agent(ui),
                     Section::Widget => self.render_settings_widget(ui),
                     Section::ThrottleStop => self.render_settings_throttlestop(ui),
@@ -1635,6 +1638,146 @@ impl PowerModeApp {
         }
     }
 
+    /// Round-10 Driver Hub: live device health against the curated MiniBook
+    /// expectation table. Read-only diagnosis — scanning runs on workers,
+    /// the render consumes immutable snapshots exactly like the sleep sections.
+    fn render_settings_devices(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_devices);
+        caption(ui, strings.settings_devices_intro);
+        ui.add_space(6.0);
+
+        // First visit triggers exactly one scan; afterwards data or an honest
+        // error exists, so this never becomes a poll (same contract as the
+        // hardware service snapshot).
+        let needs_initial_scan = self.device_scan.is_none()
+            && self.device_scan_error.is_none()
+            && !self.device_scan_loading;
+        if needs_initial_scan {
+            self.settings_actions.push(SettingsAction::RequestDeviceScan);
+        }
+
+        // Platform honest degradation first: on non-Windows the scan itself
+        // is a documented unsupported surface.
+        if !cfg!(windows) {
+            ui.label(
+                egui::RichText::new(strings.settings_devices_unsupported)
+                    .size(11.0)
+                    .color(theme::text_secondary()),
+            );
+            return;
+        }
+
+        // Summary + rescan row.
+        ui.horizontal(|ui| {
+            if self.device_scan_loading {
+                ui.label(
+                    egui::RichText::new(strings.settings_devices_scanning)
+                        .size(11.0)
+                        .color(theme::text_secondary()),
+                );
+            } else if let Some(scan) = &self.device_scan {
+                let problems = scan.problem_devices().count();
+                let summary = strings
+                    .settings_devices_summary
+                    .replace("{total}", &scan.devices.len().to_string())
+                    .replace("{problems}", &problems.to_string())
+                    .replace("{disabled}", &scan.disabled_devices().count().to_string())
+                    .replace("{phantom}", &scan.phantom_count().to_string());
+                ui.label(egui::RichText::new(summary).size(11.0).color(theme::text_secondary()));
+                if !scan.drivers_enriched {
+                    ui.label(
+                        egui::RichText::new(strings.settings_devices_enriching)
+                            .size(10.0)
+                            .color(theme::text_faint()),
+                    );
+                }
+            } else if let Some(error) = &self.device_scan_error {
+                ui.label(
+                    egui::RichText::new(
+                        strings.settings_devices_scan_failed.replace("{error}", error),
+                    )
+                    .size(11.0)
+                    .color(Color32::from_rgb(235, 120, 90)),
+                );
+            }
+            if !self.device_scan_loading && ui.button(strings.settings_devices_rescan).clicked() {
+                self.settings_actions.push(SettingsAction::RequestDeviceScan);
+            }
+        });
+        ui.add_space(6.0);
+
+        let Some(scan) = &self.device_scan else {
+            return;
+        };
+
+        // --- problem devices -------------------------------------------------
+        subheading(ui, strings.settings_devices_problems_header);
+        let problems: Vec<&crate::devhealth::DeviceNode> = scan.problem_devices().collect();
+        if problems.is_empty() {
+            caption(ui, strings.settings_devices_no_problems);
+        }
+        for device in &problems {
+            render_problem_device(ui, device, self.lang);
+        }
+        let disabled: Vec<&crate::devhealth::DeviceNode> = scan.disabled_devices().collect();
+        if !disabled.is_empty() {
+            ui.add_space(2.0);
+            caption(ui, strings.settings_devices_disabled_header);
+            for device in disabled.iter().take(6) {
+                ui.label(
+                    egui::RichText::new(format!("• {}", device.name))
+                        .size(10.0)
+                        .color(theme::text_faint()),
+                );
+            }
+        }
+        ui.add_space(6.0);
+
+        // --- expected hardware checklist ---------------------------------------
+        subheading(ui, strings.settings_devices_expected_header);
+        let verdicts = crate::driverdb::evaluate(scan);
+        for verdict in &verdicts {
+            render_role_row(ui, verdict, self.lang);
+        }
+        ui.add_space(8.0);
+
+        // --- export ------------------------------------------------------------
+        ui.horizontal(|ui| {
+            let exporting = self.device_export_in_progress;
+            if ui
+                .add_enabled(!exporting, egui::Button::new(strings.settings_devices_export))
+                .clicked()
+            {
+                self.settings_actions.push(SettingsAction::ExportDeviceReport);
+            }
+            if exporting {
+                caption(ui, strings.settings_devices_exporting);
+            }
+        });
+        if let Some(result) = &self.device_export_result {
+            let (text, ok) = match result {
+                Ok(path) => (
+                    strings.settings_devices_export_done.replace("{path}", path),
+                    true,
+                ),
+                Err(error) => (
+                    strings.settings_devices_export_failed.replace("{error}", error),
+                    false,
+                ),
+            };
+            ui.label(
+                egui::RichText::new(ellipsize_str(&text, 110))
+                    .size(10.0)
+                    .color(if ok {
+                        theme::text_secondary()
+                    } else {
+                        Color32::from_rgb(235, 120, 90)
+                    }),
+            );
+        }
+    }
+
     fn render_settings_throttlestop(&mut self, ui: &mut egui::Ui) {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_throttlestop);
@@ -1769,6 +1912,10 @@ pub enum SettingsAction {
     ToggleWidgetOnTop,
     SetOpacity(f32),
     SetHook(Mode, String),
+    /// Device-health scan trigger (section visit, manual rescan). Never a poll.
+    RequestDeviceScan,
+    /// Export the driver-hub report for forum help posts.
+    ExportDeviceReport,
 }
 
 /// Localized display name of a mode — the same mapping the modes section
@@ -1853,6 +2000,136 @@ fn detailed_sleep_session_line(
         parts.push(strings.panel_sleep_hibernate.to_owned());
     }
     parts.join(" · ")
+}
+
+
+/// One problem-device card: name, humanized CM code, missing-driver shape,
+/// instance id and driver metadata when the enrichment stage filled it in.
+fn render_problem_device(ui: &mut egui::Ui, device: &crate::devhealth::DeviceNode, lang: crate::i18n::Lang) {
+    ui.vertical(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(&device.name)
+                    .size(11.0)
+                    .strong()
+                    .color(Color32::from_rgb(235, 160, 90)),
+            );
+            ui.label(
+                egui::RichText::new(format!("CM {}", device.problem_code))
+                    .size(10.0)
+                    .color(theme::text_faint()),
+            );
+        });
+        if let Some(key) = crate::devhealth::problem_code_key(device.problem_code) {
+            if let Some(text) = crate::i18n::cm_explanation(lang, key) {
+                ui.label(
+                    egui::RichText::new(text)
+                        .size(10.0)
+                        .color(theme::text_secondary()),
+                );
+            }
+        }
+        if device.service.is_empty() {
+            let strings = crate::i18n::strings(lang);
+            ui.label(
+                egui::RichText::new(strings.settings_devices_no_driver_service)
+                    .size(10.0)
+                    .color(Color32::from_rgb(235, 120, 90)),
+            );
+        }
+        if let Some(driver) = &device.driver {
+            let strings = crate::i18n::strings(lang);
+            let line = strings
+                .settings_devices_driver_line
+                .replace("{ver}", &driver.version)
+                .replace("{date}", &driver.date)
+                .replace("{provider}", &driver.provider);
+            ui.label(
+                egui::RichText::new(line).size(9.5).color(theme::text_faint()),
+            );
+        }
+        ui.label(
+            egui::RichText::new(ellipsize_str(&device.device_id, 90))
+                .size(9.0)
+                .color(theme::text_faint()),
+        );
+    });
+    ui.add_space(3.0);
+}
+
+/// One curated-role checklist row: status icon, localized role name, the
+/// device that resolved it, advice plus official source for non-OK states.
+fn render_role_row(ui: &mut egui::Ui, verdict: &crate::driverdb::RoleVerdict, lang: crate::i18n::Lang) {
+    let strings = crate::i18n::strings(lang);
+    // The problem text is owned outside the match so borrowing it into the
+    // row never hits conditional-initialization rules.
+    let problem_text = match &verdict.status {
+        crate::driverdb::RoleStatus::Problem(code) => {
+            format!("{} CM{code}", strings.settings_devices_role_problem)
+        }
+        _ => String::new(),
+    };
+    let (icon, status_text, color) = match &verdict.status {
+        crate::driverdb::RoleStatus::Working => (
+            "✓",
+            strings.settings_devices_role_working,
+            Color32::from_rgb(126, 200, 132),
+        ),
+        crate::driverdb::RoleStatus::Problem(_) => (
+            "⚠",
+            problem_text.as_str(),
+            Color32::from_rgb(235, 160, 90),
+        ),
+        crate::driverdb::RoleStatus::Disabled => (
+            "⊘",
+            strings.settings_devices_role_disabled,
+            Color32::from_rgb(235, 175, 90),
+        ),
+        crate::driverdb::RoleStatus::NotFound => (
+            "?",
+            strings.settings_devices_role_notfound,
+            theme::text_faint(),
+        ),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(icon).size(11.0).color(color));
+        ui.label(
+            egui::RichText::new(crate::i18n::role_name(lang, verdict.role.slug))
+                .size(11.0)
+                .color(theme::text_secondary()),
+        );
+        ui.label(egui::RichText::new(status_text).size(10.0).color(color));
+        if !matches!(verdict.status, crate::driverdb::RoleStatus::Working) {
+            ui.hyperlink_to(
+                egui::RichText::new(strings.settings_devices_source_link).size(9.5),
+                verdict.role.source_url,
+            );
+        }
+    });
+    // Detail lines only for roles needing attention: working hardware needs
+    // no explanation, noise would bury the actionable rows.
+    if !matches!(verdict.status, crate::driverdb::RoleStatus::Working) {
+        let advice = crate::i18n::role_advice(lang, verdict.role.slug);
+        if !advice.is_empty() {
+            ui.label(
+                egui::RichText::new(advice).size(9.5).color(theme::text_faint()),
+            );
+        }
+        if !verdict.device_name.is_empty() {
+            ui.label(
+                egui::RichText::new(format!("{} · {}", verdict.device_name, verdict.role.driver_name))
+                    .size(9.0)
+                    .color(theme::text_faint()),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new(verdict.role.driver_name)
+                    .size(9.0)
+                    .color(theme::text_faint()),
+            );
+        }
+        ui.add_space(2.0);
+    }
 }
 
 fn subheading(ui: &mut egui::Ui, text: &str) {

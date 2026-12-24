@@ -3,6 +3,8 @@ pub mod app;
 pub mod autostart;
 pub mod backend;
 pub mod config;
+pub mod devhealth;
+pub mod driverdb;
 pub mod ecproto;
 pub mod energysaver;
 pub mod execstate;

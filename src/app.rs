@@ -38,6 +38,13 @@ fn rapl_apply_task(mode: Mode, hardware: &crate::config::HardwareConfig) -> Opti
     )
 }
 
+/// Thin worker-side wrapper for the driver-hub report export, factored so
+/// the spawn closure stays a one-liner and the implemention lives with the
+/// curated knowledge base.
+fn export_device_report_impl(scan: &crate::devhealth::DeviceScan) -> Result<String, String> {
+    crate::driverdb::export_report(scan)
+}
+
 enum BackendEvent {
     SwitchFinished {
         mode: Mode,
@@ -211,6 +218,20 @@ enum BackendEvent {
     HwRaplResetFinished {
         result: Result<String, String>,
     },
+    /// Round-10 driver hub: fast presence/problem scan completed. The driver
+    /// enrichment stage trails as a separate event so the first paint is fast.
+    DeviceScanFinished {
+        result: Result<crate::devhealth::DeviceScan, String>,
+    },
+    /// Driver-metadata enrichment completed; carries the full scan replacing
+    /// the unenriched snapshot wholesale (never a merge of partial state).
+    DeviceEnrichFinished {
+        scan: crate::devhealth::DeviceScan,
+    },
+    /// Driver-hub report export completed; payload is the written file path.
+    DeviceReportFinished {
+        result: Result<String, String>,
+    },
 }
 
 /// UI-facing hardware-service snapshot: capabilities plus live fan state.
@@ -307,6 +328,14 @@ pub struct PowerModeApp {
     /// spawns the operation. This is the UI expression of the dossier's
     /// explicit-user-confirmation requirement.
     pub(crate) hw_recovery_armed_until: Option<Instant>,
+
+    // -- round-10 driver hub state ----------------------------------------------
+    /// Immutable device scan snapshot; replaced wholesale on rescan/enrich.
+    pub(crate) device_scan: Option<crate::devhealth::DeviceScan>,
+    pub(crate) device_scan_error: Option<String>,
+    pub(crate) device_scan_loading: bool,
+    pub(crate) device_export_in_progress: bool,
+    pub(crate) device_export_result: Option<Result<String, String>>,
 
     // -- round-8 sleep UI state --------------------------------------------------
     /// Latest immutable forensics snapshot. Loading is event-driven (window
@@ -517,6 +546,11 @@ impl PowerModeApp {
             hw_recovery_in_progress: false,
             hw_recovery_result: None,
             hw_recovery_armed_until: None,
+            device_scan: None,
+            device_scan_error: None,
+            device_scan_loading: false,
+            device_export_in_progress: false,
+            device_export_result: None,
             sleep_snapshot: None,
             sleep_snapshot_error: None,
             sleep_snapshot_loading: false,
@@ -848,6 +882,71 @@ impl PowerModeApp {
         if let Err(err) = spawn_result {
             self.hw_snapshot_loading = false;
             crate::logging::log_line(&format!("hw snapshot worker spawn failed: {err}"));
+        }
+    }
+
+    /// Round-10 driver hub scan. Single-flight worker: stage A (fast
+    /// presence/problem pass) ships as its own event, then the same worker
+    /// runs the slower driver-metadata enrichment and ships a second event.
+    /// Triggered by section visits and the manual rescan button — never a
+    /// hidden periodic poll.
+    pub(crate) fn request_device_scan(&mut self) {
+        if self.device_scan_loading {
+            return;
+        }
+        self.device_scan_loading = true;
+        self.device_scan_error = None;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-device-scan".to_owned())
+            .spawn(move || {
+                match crate::devhealth::scan_fast() {
+                    Ok(scan) => {
+                        let _ = tx.send(BackendEvent::DeviceScanFinished { result: Ok(scan.clone()) });
+                        egui_ctx.request_repaint();
+                        // Stage B trails by design: the signed-driver table
+                        // costs ~4-5 s measured and must not gate first paint.
+                        let enriched = crate::devhealth::enrich_drivers(scan);
+                        let _ = tx.send(BackendEvent::DeviceEnrichFinished { scan: enriched });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(BackendEvent::DeviceScanFinished { result: Err(error) });
+                    }
+                }
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.device_scan_loading = false;
+            crate::logging::log_line(&format!("device scan worker spawn failed: {err}"));
+        }
+    }
+
+    /// Export the driver-hub report. Runs on a worker because the write plus
+    /// shell-open must never block input; the scan snapshot it renders is
+    /// cloned at spawn time so a rescan during export cannot tear the data.
+    pub(crate) fn export_device_report(&mut self) {
+        if self.device_export_in_progress {
+            return;
+        }
+        let Some(scan) = self.device_scan.clone() else {
+            self.device_export_result = Some(Err("no scan data yet".to_owned()));
+            return;
+        };
+        self.device_export_in_progress = true;
+        self.device_export_result = None;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-device-report".to_owned())
+            .spawn(move || {
+                let result = export_device_report_impl(&scan);
+                let _ = tx.send(BackendEvent::DeviceReportFinished { result });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.device_export_in_progress = false;
+            crate::logging::log_line(&format!("device report worker spawn failed: {err}"));
         }
     }
 
@@ -1912,6 +2011,31 @@ impl PowerModeApp {
                         self.hw_snapshot_error = Some(error);
                     }
                 }
+            }
+            BackendEvent::DeviceScanFinished { result } => {
+                match result {
+                    Ok(scan) => {
+                        self.device_scan = Some(scan);
+                        self.device_scan_error = None;
+                    }
+                    Err(error) => {
+                        self.device_scan_loading = false;
+                        self.device_scan = None;
+                        self.device_scan_error = Some(error);
+                    }
+                }
+            }
+            BackendEvent::DeviceEnrichFinished { scan } => {
+                self.device_scan_loading = false;
+                self.device_scan = Some(scan);
+            }
+            BackendEvent::DeviceReportFinished { result } => {
+                self.device_export_in_progress = false;
+                match &result {
+                    Ok(path) => crate::logging::log_line(&format!("device report written: {path}")),
+                    Err(error) => crate::logging::log_line(&format!("device report failed: {error}")),
+                }
+                self.device_export_result = Some(result);
             }
             BackendEvent::HwSetupOpFinished { result } => {
                 self.hw_setup_op_in_progress = false;
@@ -3283,6 +3407,12 @@ impl PowerModeApp {
                 crate::logging::log_line(&format!(
                     "rapl profile for {mode} reset to product defaults via settings"
                 ));
+            }
+            SettingsAction::RequestDeviceScan => {
+                self.request_device_scan();
+            }
+            SettingsAction::ExportDeviceReport => {
+                self.export_device_report();
             }
         }
     }
