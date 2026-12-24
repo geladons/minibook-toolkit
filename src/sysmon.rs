@@ -10,10 +10,12 @@
 //! * CPU load: `GetSystemTimes` deltas (idle/kernel/user) — the documented
 //!   sampling approach; a single instantaneous sample is meaningless, so the
 //!   sampler keeps the previous counters.
-//! * CPU frequency: `NtPowerInformation(ProcessorInformation)` — the
-//!   semi-documented but structurally stable `PROCESSOR_POWER_INFORMATION`
-//!   readback (current MHz per processor). Best-effort: absent means the
-//!   panel simply hides the frequency.
+//! * CPU frequency: PDH `% Processor Performance` x nominal MHz — the
+//!   documented performance counter path, because the semi-documented
+//!   `NtPowerInformation(ProcessorInformation)` readback reports the static
+//!   nominal clock on modern HWP platforms (measured on the validation
+//!   machine: stuck at 900 MHz nominal while the real clock rode 1.4-1.6 GHz
+//!   idle). The NtPowerInformation read remains as fallback only.
 //! * Battery power (watts): `NtPowerInformation(SystemBatteryState)` — the
 //!   documented `SYSTEM_BATTERY_STATE` structure (WinNT.h) whose `Rate`
 //!   field is the firmware's charge/discharge power estimate in milliwatts.
@@ -283,10 +285,11 @@ struct ProcessorPowerInformation {
     current_idle_state: u32,
 }
 
-/// Mean current frequency across processors in MHz, when the kernel reports
-/// it. Read-only diagnostic for the panel; failure is silent by design.
+/// Nominal (non-turbo) processor frequency in MHz — the base the PDH
+/// `% Processor Performance` counter is relative to. Read once from the
+/// kernel power-information entries; absent means no frequency telemetry.
 #[cfg(windows)]
-pub fn read_cpu_mhz() -> Option<u32> {
+fn read_cpu_nominal_mhz() -> Option<u32> {
     let api = crate::energysaver::ntdll_power_information()?;
     let mut buffer = [ProcessorPowerInformation::default(); 64];
     let bytes = std::mem::size_of_val(&buffer) as u32;
@@ -302,8 +305,40 @@ pub fn read_cpu_mhz() -> Option<u32> {
     if status != 0 {
         return None;
     }
-    // The kernel fills exactly one entry per logical processor; entry sizes
-    // are uniform. Zero entries mean the machine does not report frequency.
+    let count = (bytes as usize / std::mem::size_of::<ProcessorPowerInformation>())
+        .min(num_cpus_upper_bound());
+    for entry in buffer.iter().take(count) {
+        if entry.max_mhz > 0 && entry.max_mhz < 20_000 {
+            return Some(entry.max_mhz);
+        }
+        if entry.current_mhz == 0 {
+            break;
+        }
+    }
+    None
+}
+
+/// Legacy instantaneous readback through NtPowerInformation. Kept as the
+/// fallback when PDH is unavailable; on modern HWP platforms it reports the
+/// static nominal clock rather than the live frequency, so it is no longer
+/// the primary source.
+#[cfg(windows)]
+fn read_cpu_mhz_legacy() -> Option<u32> {
+    let api = crate::energysaver::ntdll_power_information()?;
+    let mut buffer = [ProcessorPowerInformation::default(); 64];
+    let bytes = std::mem::size_of_val(&buffer) as u32;
+    let status = unsafe {
+        api(
+            11, // ProcessorInformation
+            std::ptr::null(),
+            0,
+            buffer.as_mut_ptr().cast(),
+            bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
     let count = (bytes as usize / std::mem::size_of::<ProcessorPowerInformation>())
         .min(num_cpus_upper_bound());
     let mut sum = 0_u64;
@@ -321,6 +356,79 @@ pub fn read_cpu_mhz() -> Option<u32> {
     } else {
         Some((sum / n) as u32)
     }
+}
+
+/// Combine a `% Processor Performance` percentage with the nominal clock
+/// into effective MHz. Pure for testability.
+#[cfg(windows)]
+fn effective_mhz(performance_percent: f64, nominal_mhz: u32) -> Option<u32> {
+    if !performance_percent.is_finite() || performance_percent <= 0.0 {
+        return None;
+    }
+    let mhz = performance_percent / 100.0 * nominal_mhz as f64;
+    if mhz > 0.0 && mhz < 20_000.0 {
+        Some(mhz.round() as u32)
+    } else {
+        None
+    }
+}
+
+/// Pick the machine-wide `% Processor Performance` sample out of the
+/// wildcard expansion: the `_Total` instance when present, otherwise the
+/// mean of per-node instances. Pure for testability.
+#[cfg(windows)]
+fn pick_total_performance(samples: &[(String, f64)]) -> Option<f64> {
+    if let Some((_, value)) = samples.iter().find(|(name, _)| name == "_Total") {
+        return Some(*value);
+    }
+    let mut sum = 0.0_f64;
+    let mut n = 0_u32;
+    for (_, value) in samples {
+        if value.is_finite() && *value > 0.0 {
+            sum += value;
+            n += 1;
+        }
+    }
+    (n > 0).then_some(sum / f64::from(n))
+}
+
+/// Live effective CPU frequency in MHz. Primary source: the documented PDH
+/// `% Processor Performance` counter, which tracks real HWP frequency
+/// (including turbo above 100%). The counter is rate-based, so the very
+/// first call only primes it and falls back to the legacy kernel readback;
+/// subsequent calls at panel cadence return live deltas. Failure hides the
+/// frequency in the panel by design — never a fake number.
+#[cfg(windows)]
+pub fn read_cpu_mhz() -> Option<u32> {
+    use std::cell::RefCell;
+    struct FreqState {
+        counter: Option<PdhWildcardCounter>,
+        nominal_mhz: Option<u32>,
+        primed: bool,
+    }
+    thread_local! {
+        static STATE: RefCell<FreqState> = RefCell::new(FreqState {
+            counter: PdhWildcardCounter::open(
+                "\\Processor Information(*)\\% Processor Performance",
+            ),
+            nominal_mhz: read_cpu_nominal_mhz(),
+            primed: false,
+        });
+    }
+    let live = STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let counter = state.counter.as_ref()?;
+        counter.collect()?;
+        if !state.primed {
+            state.primed = true;
+            return None;
+        }
+        let nominal = state.nominal_mhz?;
+        let samples = counter.values()?;
+        let percent = pick_total_performance(&samples)?;
+        effective_mhz(percent, nominal)
+    });
+    live.or_else(read_cpu_mhz_legacy)
 }
 
 #[cfg(windows)]
@@ -860,6 +968,40 @@ pub fn read_battery_wmi_details() -> Option<BatteryWmiDetails> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn effective_mhz_math_is_exact_and_bounded() {
+        assert_eq!(effective_mhz(100.0, 900), Some(900));
+        assert_eq!(effective_mhz(180.0, 900), Some(1620));
+        assert_eq!(effective_mhz(377.8, 900), Some(3400));
+        assert_eq!(effective_mhz(0.0, 900), None);
+        assert_eq!(effective_mhz(-5.0, 900), None);
+        assert_eq!(effective_mhz(f64::NAN, 900), None);
+        assert_eq!(effective_mhz(100_000.0, 900), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pick_total_prefers_total_instance() {
+        let samples = vec![
+            ("0,0".to_string(), 150.0),
+            ("0,1".to_string(), 170.0),
+            ("_Total".to_string(), 160.0),
+        ];
+        assert_eq!(pick_total_performance(&samples), Some(160.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pick_total_falls_back_to_mean_without_total() {
+        let samples = vec![
+            ("0,0".to_string(), 150.0),
+            ("0,1".to_string(), 170.0),
+        ];
+        assert_eq!(pick_total_performance(&samples), Some(160.0));
+        assert_eq!(pick_total_performance(&[]), None);
+    }
 
     fn battery(rate_mw: Option<i32>, charging: bool, discharging: bool) -> BatteryStatus {
         BatteryStatus {
