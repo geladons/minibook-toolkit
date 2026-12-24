@@ -461,6 +461,10 @@ pub struct Config {
     /// long enough not to fight normal use, short enough to bound severe S3
     /// drain instead of letting an overnight sleep empty the battery.
     pub hibernate_after_sleep_minutes_dc: u32,
+    /// Global hotkey configuration (round 10). Additive schema-6 section;
+    /// the master switch defaults on but every binding defaults empty, so
+    /// an upgraded install captures zero keys until the user binds them.
+    pub hotkeys: HotkeysConfig,
 }
 
 /// Current config schema version. Version 2 introduced per-branch power
@@ -473,8 +477,10 @@ pub struct Config {
 /// migration beyond the marker. Version 5 adds the round-9 hardware-control
 /// section; it is additive with product defaults (`rapl_control_enabled`
 /// defaults false), so loading a schema-4 file needs no data migration
-/// beyond the marker.
-pub const SCHEMA_VERSION: u32 = 5;
+/// beyond the marker. Version 6 adds the round-10 hotkeys section; it is
+/// additive with zero-capture defaults, so loading a schema-5 file needs
+/// no data migration beyond the marker.
+pub const SCHEMA_VERSION: u32 = 6;
 
 impl Default for Config {
     fn default() -> Self {
@@ -504,6 +510,7 @@ impl Default for Config {
             display: DisplayItems::default(),
             hibernate_after_sleep_minutes_ac: 0,
             hibernate_after_sleep_minutes_dc: 120,
+            hotkeys: HotkeysConfig::default(),
         }
     }
 }
@@ -654,6 +661,108 @@ pub struct Hooks {
     pub on_normal: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub on_max: String,
+}
+
+/// Global hotkey configuration (round 10). Every action is a free-form spec
+/// string ("ctrl+alt+1"); empty means unbound. Validation happens at the
+/// use site through `hotkeys::parse_binding`: a hand-edited invalid spec
+/// disables exactly that one binding with a visible explanation rather
+/// than being silently interpreted. The master `enabled` switch defaults
+/// true but every binding defaults empty, so out of the box literally no
+/// key is captured — binding a key is always a deliberate user decision
+/// (global hotkeys are system-wide by nature and must never surprise).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeysConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cycle_modes: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mode_eco: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mode_normal: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mode_max: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub display_off: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fan_override: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub open_panel: String,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cycle_modes: String::new(),
+            mode_eco: String::new(),
+            mode_normal: String::new(),
+            mode_max: String::new(),
+            display_off: String::new(),
+            fan_override: String::new(),
+            open_panel: String::new(),
+        }
+    }
+}
+
+impl HotkeysConfig {
+    /// Configured spec string of one action, keyed by the stable slug.
+    pub fn binding_for(&self, action: crate::hotkeys::HotkeyAction) -> &str {
+        use crate::hotkeys::HotkeyAction as H;
+        match action {
+            H::CycleModes => &self.cycle_modes,
+            H::ModeEco => &self.mode_eco,
+            H::ModeNormal => &self.mode_normal,
+            H::ModeMax => &self.mode_max,
+            H::DisplayOff => &self.display_off,
+            H::FanOverride => &self.fan_override,
+            H::OpenPanel => &self.open_panel,
+        }
+    }
+
+    /// Mutable access for settings writes.
+    pub fn binding_mut(&mut self, action: crate::hotkeys::HotkeyAction) -> &mut String {
+        use crate::hotkeys::HotkeyAction as H;
+        match action {
+            H::CycleModes => &mut self.cycle_modes,
+            H::ModeEco => &mut self.mode_eco,
+            H::ModeNormal => &mut self.mode_normal,
+            H::ModeMax => &mut self.mode_max,
+            H::DisplayOff => &mut self.display_off,
+            H::FanOverride => &mut self.fan_override,
+            H::OpenPanel => &mut self.open_panel,
+        }
+    }
+
+    /// Per-action parse states in fixed UI order. This is the single input
+    /// both the registration builder and the settings conflict display
+    /// consume, so the two can never disagree.
+    pub fn parse_states(
+        &self,
+    ) -> Vec<(crate::hotkeys::HotkeyAction, crate::hotkeys::BindingState)> {
+        crate::hotkeys::HotkeyAction::ALL
+            .iter()
+            .map(|action| {
+                (
+                    *action,
+                    crate::hotkeys::parse_binding(self.binding_for(*action)),
+                )
+            })
+            .collect()
+    }
+
+    /// The effective registration set: empty when the master switch is off,
+    /// otherwise valid non-conflicting bindings only. The second return
+    /// element lists actions dropped as internal duplicates (first wins).
+    pub fn effective_bindings(
+        &self,
+    ) -> (Vec<crate::hotkeys::Binding>, Vec<crate::hotkeys::HotkeyAction>) {
+        if !self.enabled {
+            return (Vec::new(), Vec::new());
+        }
+        crate::hotkeys::build_registration_set(&self.parse_states())
+    }
 }
 
 pub struct ConfigStore {
@@ -871,6 +980,62 @@ pl2_tau_ms = 10
         profile.pl1_mw = 50_000;
         profile.pl2_mw = 40_000; // inverted: PL1 must not exceed PL2
         assert!(cfg.hardware.profile_for(Mode::Max).validate().is_err());
+    }
+
+    #[test]
+    fn hotkeys_default_enabled_but_capture_nothing() {
+        let cfg = Config::default();
+        assert!(cfg.hotkeys.enabled);
+        let (bindings, dropped) = cfg.hotkeys.effective_bindings();
+        assert!(bindings.is_empty(), "out of the box no key may be captured");
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn schema5_file_without_hotkeys_loads_with_zero_capture() {
+        // Additive schema-6 section: existing installs must not suddenly
+        // capture keys after upgrading.
+        let cfg: Config = toml::from_str("schema_version = 5\nshow_widget = true\n").unwrap();
+        assert!(cfg.hotkeys.enabled);
+        assert!(cfg.hotkeys.effective_bindings().0.is_empty());
+    }
+
+    #[test]
+    fn hotkeys_roundtrip_through_toml_exactly() {
+        let mut cfg = Config::default();
+        cfg.hotkeys.cycle_modes = "ctrl+alt+m".to_owned();
+        cfg.hotkeys.mode_max = "ctrl+alt+3".to_owned();
+        let text = toml::to_string(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.hotkeys, cfg.hotkeys);
+        let (bindings, dropped) = parsed.hotkeys.effective_bindings();
+        assert_eq!(bindings.len(), 2);
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn disabled_master_switch_yields_empty_registration() {
+        let mut cfg = Config::default();
+        cfg.hotkeys.enabled = false;
+        cfg.hotkeys.mode_eco = "ctrl+alt+1".to_owned();
+        assert!(cfg.hotkeys.effective_bindings().0.is_empty());
+    }
+
+    #[test]
+    fn invalid_hand_edit_is_per_binding_not_fatal() {
+        let mut cfg = Config::default();
+        cfg.hotkeys.mode_eco = "ctrl+hyperx".to_owned();
+        cfg.hotkeys.mode_max = "ctrl+alt+3".to_owned();
+        let states = cfg.hotkeys.parse_states();
+        let eco = states
+            .iter()
+            .find(|(action, _)| *action == crate::hotkeys::HotkeyAction::ModeEco)
+            .unwrap();
+        assert!(matches!(eco.1, crate::hotkeys::BindingState::Invalid(_)));
+        // The valid sibling still registers — one bad line kills nothing else.
+        let (bindings, _) = cfg.hotkeys.effective_bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].action, crate::hotkeys::HotkeyAction::ModeMax);
     }
 
     #[test]

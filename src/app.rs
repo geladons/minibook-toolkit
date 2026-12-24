@@ -232,6 +232,12 @@ enum BackendEvent {
     DeviceReportFinished {
         result: Result<String, String>,
     },
+    /// Hotkey fan-override cycle worker completed: the queried-then-applied
+    /// fan preset or the honest failure (service absent/refusing). Separate
+    /// from the settings-triggered fan apply because the trigger differs.
+    HotkeyFanCycleFinished {
+        result: Result<String, String>,
+    },
 }
 
 /// UI-facing hardware-service snapshot: capabilities plus live fan state.
@@ -337,6 +343,20 @@ pub struct PowerModeApp {
     pub(crate) device_export_in_progress: bool,
     pub(crate) device_export_result: Option<Result<String, String>>,
 
+    // -- round-10 hotkeys ---------------------------------------------------------
+    /// Rebind handle of the registration thread; `None` only if spawning
+    /// failed at startup (logged, feature honestly dead for the session).
+    hotkey_handle: Option<crate::hotkeys::HotkeyHandle>,
+    hotkey_rx: mpsc::Receiver<crate::hotkeys::HotkeyEvent>,
+    /// Latest per-binding registration outcomes from the thread. External
+    /// conflicts (combo owned by another application) surface here and the
+    /// settings UI renders them per row — never silently dropped.
+    pub(crate) hotkey_registration: Vec<(crate::hotkeys::HotkeyAction, Result<(), String>)>,
+    /// Single-flight guard for the fan-override cycle worker: the press is
+    /// coalesced while a query+apply roundtrip runs, matching every other
+    /// blocking-IPC operation in the product.
+    hotkey_fan_cycle_in_progress: bool,
+
     // -- round-8 sleep UI state --------------------------------------------------
     /// Latest immutable forensics snapshot. Loading is event-driven (window
     /// opening plus durable sleep transitions), never a periodic background
@@ -440,6 +460,24 @@ impl PowerModeApp {
             sleepmonitor_tx,
             cc.egui_ctx.clone(),
         );
+
+        // Global hotkeys (round 10): registration thread with the initial
+        // effective binding set. Empty-by-default config means zero keys are
+        // captured out of the box; rebinding flows through the handle on
+        // every config edit/reload. On non-Windows the spawn is an honest
+        // no-op and the settings UI renders the unsupported explanation.
+        let (hotkey_tx, hotkey_rx) = mpsc::channel();
+        let (initial_bindings, initial_dropped) = store.config.hotkeys.effective_bindings();
+        if !initial_dropped.is_empty() {
+            crate::logging::log_line(&format!(
+                "hotkeys: internal duplicate conflicts at startup, dropped: {initial_dropped:?}"
+            ));
+        }
+        let hotkey_handle = Some(crate::hotkeys::spawn_hotkeys(
+            hotkey_tx,
+            initial_bindings,
+            cc.egui_ctx.clone(),
+        ));
 
         // The tray power-button menu expresses one action for both supply
         // branches. When the branches diverge (configurable per-branch in
@@ -551,6 +589,10 @@ impl PowerModeApp {
             device_scan_loading: false,
             device_export_in_progress: false,
             device_export_result: None,
+            hotkey_handle,
+            hotkey_rx,
+            hotkey_registration: Vec::new(),
+            hotkey_fan_cycle_in_progress: false,
             sleep_snapshot: None,
             sleep_snapshot_error: None,
             sleep_snapshot_loading: false,
@@ -2089,6 +2131,31 @@ impl PowerModeApp {
                 self.hw_recovery_result = Some(result);
                 self.request_hw_snapshot();
             }
+            BackendEvent::HotkeyFanCycleFinished { result } => {
+                self.hotkey_fan_cycle_in_progress = false;
+                let strings = crate::i18n::strings(self.lang);
+                match &result {
+                    Ok(detail) => {
+                        crate::logging::log_line(&format!("hotkey fan override: {detail}"));
+                        self.status_message = Some(format!(
+                            "{}: {detail}",
+                            strings.status_fan_override_cycled
+                        ));
+                        // Post-action truth refresh — same contract as every
+                        // other hardware mutation in the product.
+                        self.request_hw_snapshot();
+                    }
+                    Err(error) => {
+                        crate::logging::log_line(&format!(
+                            "hotkey fan override failed/refused: {error}"
+                        ));
+                        self.status_message = Some(format!(
+                            "{}: {error}",
+                            strings.status_fan_override_failed
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -2177,6 +2244,115 @@ impl PowerModeApp {
                 crate::logging::log_line("lid action: turning display off");
                 self.display_off_now();
             }
+        }
+    }
+
+    /// Global hotkey dispatch (round 10). Every action reuses the exact code
+    /// path of its tray/panel equivalent — the hotkey layer is a trigger,
+    /// never a second implementation of the behavior.
+    fn process_hotkey_event(&mut self, ctx: &egui::Context, event: crate::hotkeys::HotkeyEvent) {
+        use crate::hotkeys::{HotkeyAction, HotkeyEvent};
+        match event {
+            HotkeyEvent::RegistrationReport(report) => {
+                for (action, outcome) in &report {
+                    if let Err(error) = outcome {
+                        crate::logging::log_line(&format!(
+                            "hotkey {} registration failed: {error}",
+                            action.slug()
+                        ));
+                    }
+                }
+                self.hotkey_registration = report;
+            }
+            HotkeyEvent::Pressed(action) => {
+                crate::logging::log_line(&format!("hotkey pressed: {}", action.slug()));
+                match action {
+                    HotkeyAction::CycleModes => {
+                        // Same deterministic cycle as the lid action: foreign
+                        // schemes have no cycle position and enter at Normal.
+                        let next = match self.effective_mode {
+                            Some(Mode::Eco) => Mode::Normal,
+                            Some(Mode::Normal) => Mode::Max,
+                            Some(Mode::Max) => Mode::Eco,
+                            None => Mode::Normal,
+                        };
+                        self.apply_mode(next);
+                    }
+                    HotkeyAction::ModeEco => self.apply_mode(Mode::Eco),
+                    HotkeyAction::ModeNormal => self.apply_mode(Mode::Normal),
+                    HotkeyAction::ModeMax => self.apply_mode(Mode::Max),
+                    HotkeyAction::DisplayOff => self.display_off_now(),
+                    HotkeyAction::FanOverride => self.cycle_fan_override(),
+                    HotkeyAction::OpenPanel => self.toggle_panel(ctx),
+                }
+            }
+        }
+    }
+
+    /// Push the current config's effective binding set into the registration
+    /// thread. Called on startup-independent triggers: settings edits and
+    /// config-file reloads. Duplicates are logged here once; the per-binding
+    /// outcomes arrive back as a registration report event.
+    pub(crate) fn rebind_hotkeys(&mut self) {
+        let Some(handle) = &self.hotkey_handle else {
+            return;
+        };
+        let (bindings, dropped) = self.store.config.hotkeys.effective_bindings();
+        if !dropped.is_empty() {
+            crate::logging::log_line(&format!(
+                "hotkeys: internal duplicate conflicts, dropped from registration: {dropped:?}"
+            ));
+        }
+        handle.rebind(bindings);
+    }
+
+    /// Suspend or resume global registration while the settings capture is
+    /// active. Suspend is a rebind to the empty set — no special protocol,
+    /// same deterministic path as everything else.
+    pub(crate) fn suspend_hotkeys_for_capture(&mut self, suspend: bool) {
+        let Some(handle) = &self.hotkey_handle else {
+            return;
+        };
+        if suspend {
+            handle.rebind(Vec::new());
+        } else {
+            self.rebind_hotkeys();
+        }
+    }
+
+    /// Fan preset override cycle (hotkey): query the service's current
+    /// requested fan mode, advance one step in the preset cycle and apply.
+    /// Session-level and temporary by design — the next mode switch
+    /// re-asserts the configured per-mode fan intent. Query+apply is a
+    /// blocking IPC pair, so it runs on a worker like every other hardware
+    /// operation; presses coalesce behind the single-flight guard.
+    fn cycle_fan_override(&mut self) {
+        if self.hotkey_fan_cycle_in_progress {
+            return;
+        }
+        self.hotkey_fan_cycle_in_progress = true;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-fan-override".to_owned())
+            .spawn(move || {
+                let result = (|| {
+                    use crate::hwproto::FanModeWire;
+                    let state = crate::hwclient::fan_state().map_err(|error| error.to_string())?;
+                    let next = match state.requested_mode {
+                        FanModeWire::Auto => FanModeWire::Quiet,
+                        FanModeWire::Quiet => FanModeWire::Balanced,
+                        FanModeWire::Balanced => FanModeWire::Performance,
+                        FanModeWire::Performance => FanModeWire::Auto,
+                    };
+                    crate::hwclient::set_fan_mode(next).map_err(|error| error.to_string())
+                })();
+                let _ = tx.send(BackendEvent::HotkeyFanCycleFinished { result });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.hotkey_fan_cycle_in_progress = false;
+            crate::logging::log_line(&format!("fan override worker spawn failed: {err}"));
         }
     }
 
@@ -3414,6 +3590,32 @@ impl PowerModeApp {
             SettingsAction::ExportDeviceReport => {
                 self.export_device_report();
             }
+            SettingsAction::SetHotkeysEnabled(enabled) => {
+                self.store.config.hotkeys.enabled = enabled;
+                self.save_config();
+                crate::logging::log_line(&format!(
+                    "global hotkeys {} via settings",
+                    if enabled { "enabled" } else { "disabled" }
+                ));
+                self.rebind_hotkeys();
+            }
+            SettingsAction::SetHotkeyBinding(action, spec_string) => {
+                *self.store.config.hotkeys.binding_mut(action) = spec_string.clone();
+                self.save_config();
+                crate::logging::log_line(&format!(
+                    "hotkey {} bound to {:?}",
+                    action.slug(),
+                    if spec_string.is_empty() {
+                        "<unbound>".to_owned()
+                    } else {
+                        spec_string
+                    }
+                ));
+                self.rebind_hotkeys();
+            }
+            SettingsAction::SetHotkeyCapture(capturing) => {
+                self.suspend_hotkeys_for_capture(capturing);
+            }
         }
     }
 
@@ -3596,6 +3798,13 @@ impl PowerModeApp {
                 },
             ));
         }
+        // Hotkey section edits re-register globally. The comparison is the
+        // whole section: any difference rebuilds the full set because
+        // registration is all-or-nothing per rebind by design.
+        if parsed.hotkeys != old.hotkeys {
+            crate::logging::log_line("hotkey configuration externally edited; rebinding");
+            self.rebind_hotkeys();
+        }
         // widget_opacity needs no command: it is a render-time alpha read from
         // the config on every frame, and this pass already repaints.
         if let Some(state) = self.settings.as_mut() {
@@ -3660,6 +3869,9 @@ impl eframe::App for PowerModeApp {
         }
         while let Ok(event) = self.lid_rx.try_recv() {
             self.process_lid_event(event);
+        }
+        while let Ok(event) = self.hotkey_rx.try_recv() {
+            self.process_hotkey_event(ctx, event);
         }
         // Sleep records are durable before these notifications arrive. Drain
         // the channel regardless, and use any durable transition/decision as

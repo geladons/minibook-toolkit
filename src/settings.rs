@@ -27,6 +27,7 @@ pub enum Section {
     SleepBattery,
     Hardware,
     Devices,
+    Hotkeys,
     AgentDisplay,
     Widget,
     ThrottleStop,
@@ -53,6 +54,16 @@ pub struct SettingsState {
     /// same ownership constraint as the hook fields — egui text edits must
     /// own stable state across frames.
     pub lid_command_edit: String,
+    /// Hotkey capture state: which action is currently recording a combo.
+    /// While set, global registration is suspended so the old binding cannot
+    /// fire into the settings window mid-edit; resumed on completion,
+    /// cancel or window close.
+    pub hotkey_capture: Option<crate::hotkeys::HotkeyAction>,
+    /// Persistent capture error feedback (unsupported key / missing
+    /// modifier). Written on each erroneous keypress because input events
+    /// are per-frame but the explanation must survive keyless frames;
+    /// cleared when a capture starts, succeeds or is cancelled.
+    pub hotkey_capture_error: Option<String>,
     /// When the window was opened. Creation-time positions are unreliable on
     /// this Windows/winit pair (measured with the widget in round 6: builder
     /// positions are dropped, the window materializes at the (102,102)
@@ -72,6 +83,8 @@ impl SettingsState {
             hooks_initialized: false,
             brightness_edits: [String::new(), String::new(), String::new()],
             lid_command_edit: String::new(),
+            hotkey_capture: None,
+            hotkey_capture_error: None,
             opened_at: std::time::Instant::now(),
         }
     }
@@ -120,6 +133,16 @@ impl PowerModeApp {
     }
 
     pub fn close_settings(&mut self, ctx: &egui::Context) {
+        // A window closing mid-capture must resume global registration —
+        // the capture state dies with the window, so the suspended hotkeys
+        // would otherwise stay dead for the rest of the session.
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|state| state.hotkey_capture.is_some())
+        {
+            self.suspend_hotkeys_for_capture(false);
+        }
         self.settings = None;
         ctx.send_viewport_cmd_to(
             egui::ViewportId::from_hash_of(SETTINGS_VIEWPORT_ID),
@@ -203,6 +226,7 @@ impl PowerModeApp {
             (Section::SleepBattery, strings.settings_section_sleep),
             (Section::Hardware, strings.settings_section_hardware),
             (Section::Devices, strings.settings_section_devices),
+            (Section::Hotkeys, strings.settings_section_hotkeys),
             (Section::AgentDisplay, strings.settings_section_agent),
             (Section::Widget, strings.settings_section_widget),
             (Section::ThrottleStop, strings.settings_section_throttlestop),
@@ -274,6 +298,7 @@ impl PowerModeApp {
                     Section::SleepBattery => self.render_settings_sleep(ui),
                     Section::Hardware => self.render_settings_hardware(ui),
                     Section::Devices => self.render_settings_devices(ui),
+                    Section::Hotkeys => self.render_settings_hotkeys(ui),
                     Section::AgentDisplay => self.render_settings_agent(ui),
                     Section::Widget => self.render_settings_widget(ui),
                     Section::ThrottleStop => self.render_settings_throttlestop(ui),
@@ -1132,6 +1157,282 @@ impl PowerModeApp {
         }
     }
 
+    /// Global hotkeys section (round 10, phase 2). Rows are the fixed action
+    /// set; capture records ctrl/alt/shift from the key event while the Win
+    /// modifier is an explicit per-row toggle applied to the stored binding
+    /// (egui/winit cannot report the Windows key as a held modifier, and
+    /// win-combos would snap the settings window mid-capture — the toggle
+    /// is the honest UX, not a workaround hidden from the user).
+    fn render_settings_hotkeys(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_hotkeys);
+
+        if !crate::hotkeys::platform_supported() {
+            caption(ui, strings.settings_hotkeys_unsupported);
+            return;
+        }
+        caption(ui, strings.settings_hotkeys_intro);
+        ui.add_space(6.0);
+
+        // Master switch. Off unregisters everything; the bindings themselves
+        // stay stored so re-enabling restores exactly what the user had.
+        let mut enabled = self.store.config.hotkeys.enabled;
+        if checkbox(ui, &mut enabled, strings.settings_hotkeys_enabled) {
+            self.settings_actions.push(SettingsAction::SetHotkeysEnabled(enabled));
+        }
+        ui.add_space(8.0);
+
+        // Capture input processing happens BEFORE row rendering so the key
+        // event is consumed in the same frame regardless of row positions.
+        // Errors persist in settings state (they must survive keyless frames)
+        // and never end the capture — a mis-pressed finger adjustment is not
+        // a cancel. Only a valid combo or Escape ends recording.
+        let mut capture_done: Option<(crate::hotkeys::HotkeyAction, String)> = None;
+        let mut capture_cancel = false;
+        if let Some(action) = self.settings.as_ref().and_then(|s| s.hotkey_capture) {
+            let events = ui.input(|input| input.events.clone());
+            for event in &events {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                if *key == egui::Key::Escape {
+                    capture_cancel = true;
+                    break;
+                }
+                let Some(code) = egui_key_to_hotkey(*key) else {
+                    // Modifier-only presses produce no egui Key events at
+                    // all, so any key event reaching here is a real key —
+                    // just possibly one outside the supported set.
+                    if let Some(state) = self.settings.as_mut() {
+                        state.hotkey_capture_error =
+                            Some(strings.settings_hotkeys_capture_unsupported_key.to_owned());
+                    }
+                    continue;
+                };
+                if !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+                    if let Some(state) = self.settings.as_mut() {
+                        state.hotkey_capture_error =
+                            Some(strings.settings_hotkeys_capture_need_modifier.to_owned());
+                    }
+                    continue;
+                }
+                // Win is deliberately not captured here (see section docs);
+                // it starts false and the per-row toggle adds it afterwards.
+                let spec = crate::hotkeys::HotkeySpec {
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    shift: modifiers.shift,
+                    win: false,
+                    key: code,
+                };
+                capture_done = Some((action, spec.to_spec_string()));
+                break;
+            }
+            if capture_done.is_some() || capture_cancel {
+                if let Some(state) = self.settings.as_mut() {
+                    state.hotkey_capture = None;
+                    state.hotkey_capture_error = None;
+                }
+                self.settings_actions.push(SettingsAction::SetHotkeyCapture(false));
+            }
+            if let Some((action, spec_string)) = capture_done {
+                self.settings_actions
+                    .push(SettingsAction::SetHotkeyBinding(action, spec_string));
+            }
+        }
+
+        // Parse truth once: rows, conflict detection and the registration
+        // builder all consume the same states, so the UI can never disagree
+        // with what actually registers.
+        let parsed = self.store.config.hotkeys.parse_states();
+        let valid_specs: Vec<(crate::hotkeys::HotkeyAction, crate::hotkeys::HotkeySpec)> = parsed
+            .iter()
+            .filter_map(|(action, state)| match state {
+                crate::hotkeys::BindingState::Valid(spec) => Some((*action, *spec)),
+                _ => None,
+            })
+            .collect();
+        let duplicate_groups = crate::hotkeys::find_duplicates(&valid_specs);
+
+        for (action, state) in &parsed {
+            let action = *action;
+            let label = hotkey_action_label(action, strings);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(11.5)
+                        .color(theme::text_primary()),
+                );
+            });
+            ui.horizontal(|ui| {
+                // Binding display: canonical spec text, or the dim unbound
+                // marker. Invalid hand-edits render their raw string so the
+                // user sees exactly what the file contains.
+                let display = match state {
+                    crate::hotkeys::BindingState::Unbound => {
+                        strings.settings_hotkeys_unbound.to_owned()
+                    }
+                    crate::hotkeys::BindingState::Valid(spec) => spec.to_spec_string(),
+                    crate::hotkeys::BindingState::Invalid(_) => {
+                        self.store.config.hotkeys.binding_for(action).to_owned()
+                    }
+                };
+                let color = match state {
+                    crate::hotkeys::BindingState::Unbound => theme::text_faint(),
+                    crate::hotkeys::BindingState::Valid(_) => theme::text_primary(),
+                    crate::hotkeys::BindingState::Invalid(_) => {
+                        Color32::from_rgb(235, 120, 90)
+                    }
+                };
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(150.0, 22.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 5.0, theme::card_fill());
+                ui.painter().text(
+                    Pos2::new(rect.min.x + 8.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    display,
+                    FontId::proportional(11.0),
+                    color,
+                );
+
+                // Win toggle: flips the win bit of the stored binding in
+                // place. Disabled when unbound — a modifier alone is never
+                // a binding. The toggle reads and rewrites through the same
+                // parse/serialize core, so the result is always canonical.
+                if let crate::hotkeys::BindingState::Valid(spec) = state {
+                    let win_label = strings.settings_hotkeys_win_key;
+                    let galley = ui.painter().layout_no_wrap(
+                        win_label.to_owned(),
+                        FontId::proportional(10.5),
+                        theme::text_primary(),
+                    );
+                    let width = galley.size().x + 12.0;
+                    let (win_rect, win_response) =
+                        ui.allocate_exact_size(Vec2::new(width, 22.0), egui::Sense::click());
+                    let fill = if spec.win {
+                        Color32::from_rgba_unmultiplied(88, 130, 200, 84)
+                    } else if win_response.hovered() {
+                        theme::card_fill_hover()
+                    } else {
+                        theme::card_fill()
+                    };
+                    ui.painter().rect_filled(win_rect, 5.0, fill);
+                    ui.painter().text(
+                        win_rect.center(),
+                        Align2::CENTER_CENTER,
+                        win_label,
+                        FontId::proportional(10.5),
+                        if spec.win { theme::text_primary() } else { theme::text_secondary() },
+                    );
+                    win_response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), win_label)
+                    });
+                    if win_response.clicked() {
+                        let mut updated = *spec;
+                        updated.win = !updated.win;
+                        self.settings_actions.push(SettingsAction::SetHotkeyBinding(
+                            action,
+                            updated.to_spec_string(),
+                        ));
+                    }
+                }
+
+                let capturing = self
+                    .settings
+                    .as_ref()
+                    .is_some_and(|s| s.hotkey_capture == Some(action));
+                let record_label = if capturing {
+                    strings.settings_hotkeys_recording
+                } else {
+                    strings.settings_hotkeys_record
+                };
+                if theme::ghost_button(ui, record_label, None, 70.0).clicked() && !capturing {
+                    if let Some(state) = self.settings.as_mut() {
+                        state.hotkey_capture = Some(action);
+                    }
+                    self.settings_actions.push(SettingsAction::SetHotkeyCapture(true));
+                }
+                if !matches!(state, crate::hotkeys::BindingState::Unbound) {
+                    if theme::ghost_button(ui, strings.settings_hotkeys_clear, None, 54.0).clicked() {
+                        self.settings_actions.push(SettingsAction::SetHotkeyBinding(
+                            action,
+                            String::new(),
+                        ));
+                    }
+                }
+            });
+
+            // Row-level honesty lines: capture errors, invalid specs,
+            // internal duplicates, external registration conflicts.
+            let capturing_this = self
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.hotkey_capture == Some(action));
+            if capturing_this {
+                if let Some(error) = self
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.hotkey_capture_error.as_ref())
+                {
+                    ui.label(
+                        egui::RichText::new(error.as_str())
+                            .size(10.5)
+                            .color(Color32::from_rgb(235, 120, 90)),
+                    );
+                }
+            }
+            if let crate::hotkeys::BindingState::Invalid(error) = state {
+                ui.label(
+                    egui::RichText::new(format!("{} {error}", strings.settings_hotkeys_invalid))
+                        .size(10.5)
+                        .color(Color32::from_rgb(235, 120, 90)),
+                );
+            }
+            for group in &duplicate_groups {
+                if group.contains(&action) {
+                    let others: Vec<&str> = group
+                        .iter()
+                        .filter(|other| **other != action)
+                        .map(|other| hotkey_action_label(*other, strings))
+                        .collect();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            strings.settings_hotkeys_conflict,
+                            others.join(", ")
+                        ))
+                        .size(10.5)
+                        .color(Color32::from_rgb(235, 190, 90)),
+                    );
+                }
+            }
+            if let Some((_, Err(error))) = self
+                .hotkey_registration
+                .iter()
+                .find(|(registered, _)| *registered == action)
+            {
+                ui.label(
+                    egui::RichText::new(error.as_str())
+                        .size(10.5)
+                        .color(Color32::from_rgb(235, 120, 90)),
+                );
+            }
+            if action == crate::hotkeys::HotkeyAction::FanOverride {
+                ui.label(
+                    egui::RichText::new(strings.settings_hotkeys_fan_note)
+                        .size(10.5)
+                        .color(theme::text_faint()),
+                );
+            }
+            ui.add_space(6.0);
+        }
+    }
+
     fn render_settings_agent(&mut self, ui: &mut egui::Ui) {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_agent);
@@ -1926,6 +2227,71 @@ pub enum SettingsAction {
     RequestDeviceScan,
     /// Export the driver-hub report for forum help posts.
     ExportDeviceReport,
+    /// Master enable of the global hotkey feature.
+    SetHotkeysEnabled(bool),
+    /// Write one action's binding string (empty clears). Rebinding happens
+    /// inside the app handler; invalid strings can only come from hand
+    /// edits, never from capture — capture produces canonical specs.
+    SetHotkeyBinding(crate::hotkeys::HotkeyAction, String),
+    /// Capture lifecycle: true suspends global registration while recording,
+    /// false resumes it. Suspend/resume ride the same rebind channel.
+    SetHotkeyCapture(bool),
+}
+
+/// Localized label of a hotkey action — fixed mapping over the action enum.
+fn hotkey_action_label(
+    action: crate::hotkeys::HotkeyAction,
+    strings: &crate::i18n::Strings,
+) -> &'static str {
+    use crate::hotkeys::HotkeyAction as H;
+    match action {
+        H::CycleModes => strings.hotkey_action_cycle_modes,
+        H::ModeEco => strings.hotkey_action_mode_eco,
+        H::ModeNormal => strings.hotkey_action_mode_normal,
+        H::ModeMax => strings.hotkey_action_mode_max,
+        H::DisplayOff => strings.hotkey_action_display_off,
+        H::FanOverride => strings.hotkey_action_fan_override,
+        H::OpenPanel => strings.hotkey_action_open_panel,
+    }
+}
+
+/// egui-key to hotkey-key mapping for capture. Only the supported capture
+/// set maps; everything else (Tab, Enter, Backspace, browser/media keys...)
+/// is an honest unsupported-key error rather than a mis-binding.
+fn egui_key_to_hotkey(key: egui::Key) -> Option<crate::hotkeys::KeyCode> {
+    use crate::hotkeys::KeyCode as K;
+    Some(match key {
+        egui::Key::A => K::A, egui::Key::B => K::B, egui::Key::C => K::C,
+        egui::Key::D => K::D, egui::Key::E => K::E, egui::Key::F => K::F,
+        egui::Key::G => K::G, egui::Key::H => K::H, egui::Key::I => K::I,
+        egui::Key::J => K::J, egui::Key::K => K::K, egui::Key::L => K::L,
+        egui::Key::M => K::M, egui::Key::N => K::N, egui::Key::O => K::O,
+        egui::Key::P => K::P, egui::Key::Q => K::Q, egui::Key::R => K::R,
+        egui::Key::S => K::S, egui::Key::T => K::T, egui::Key::U => K::U,
+        egui::Key::V => K::V, egui::Key::W => K::W, egui::Key::X => K::X,
+        egui::Key::Y => K::Y, egui::Key::Z => K::Z,
+        egui::Key::Num0 => K::Digit0, egui::Key::Num1 => K::Digit1,
+        egui::Key::Num2 => K::Digit2, egui::Key::Num3 => K::Digit3,
+        egui::Key::Num4 => K::Digit4, egui::Key::Num5 => K::Digit5,
+        egui::Key::Num6 => K::Digit6, egui::Key::Num7 => K::Digit7,
+        egui::Key::Num8 => K::Digit8, egui::Key::Num9 => K::Digit9,
+        egui::Key::F1 => K::F1, egui::Key::F2 => K::F2, egui::Key::F3 => K::F3,
+        egui::Key::F4 => K::F4, egui::Key::F5 => K::F5, egui::Key::F6 => K::F6,
+        egui::Key::F7 => K::F7, egui::Key::F8 => K::F8, egui::Key::F9 => K::F9,
+        egui::Key::F10 => K::F10, egui::Key::F11 => K::F11, egui::Key::F12 => K::F12,
+        egui::Key::Space => K::Space,
+        egui::Key::ArrowUp => K::ArrowUp,
+        egui::Key::ArrowDown => K::ArrowDown,
+        egui::Key::ArrowLeft => K::ArrowLeft,
+        egui::Key::ArrowRight => K::ArrowRight,
+        egui::Key::Home => K::Home,
+        egui::Key::End => K::End,
+        egui::Key::PageUp => K::PageUp,
+        egui::Key::PageDown => K::PageDown,
+        egui::Key::Insert => K::Insert,
+        egui::Key::Delete => K::Delete,
+        _ => return None,
+    })
 }
 
 /// Localized display name of a mode — the same mapping the modes section
