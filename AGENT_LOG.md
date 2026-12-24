@@ -1050,3 +1050,7 @@ scripts/install-service.ps1 reimplemented registration with raw sc.exe and silen
 ### Round-2 preparation
 
 The diagnostic probe gained section E0: cold-start characterization (single-shot 0x4A reads at 200 ms spacing from perfectly cold module load) running before any other transaction, which will pinpoint exact recovery timing in the next round. All binaries rebuilt; the next consolidated round validates: write paths end-to-end (RAPL apply/readback/reset, fan takeover/ramp/release - now unblocked), service SCM lifecycle, EC cold-start truth.
+
+## UAC WAIT MARKER — round 2 (2026-12-23)
+
+The agent is waiting for user approval of the SECOND consolidated elevated round (same scripts/live-round-r2.ps1, rebuilt binaries). Round 1 validated the read/driver/conflict/fail-closed surfaces live and exposed three defects (invalid SDDL keyword, EC cold-start qualification design, service registration missing --service argument); all three are fixed with 278/278 tests green. Round 2 additionally carries the E0 cold-start characterization measurement. No elevation has been requested for round 2 yet.
