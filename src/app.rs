@@ -238,6 +238,14 @@ enum BackendEvent {
     HotkeyFanCycleFinished {
         result: Result<String, String>,
     },
+    /// Quick-control write worker completed (radio toggle, brightness/
+    /// volume level, mute). Carries the control for in-flight bookkeeping
+    /// and error attribution; state readback arrives through the panel's
+    /// own telemetry, which is the single measurement truth.
+    QuickControlFinished {
+        kind: crate::syscontrol::QuickControlKind,
+        result: Result<String, String>,
+    },
 }
 
 /// UI-facing hardware-service snapshot: capabilities plus live fan state.
@@ -356,6 +364,22 @@ pub struct PowerModeApp {
     /// coalesced while a query+apply roundtrip runs, matching every other
     /// blocking-IPC operation in the product.
     hotkey_fan_cycle_in_progress: bool,
+
+    // -- round-10 quick controls (panel radios/brightness/volume) --------------
+    /// Which quick controls verifiably exist on this machine, indexed by
+    /// `QuickControlKind::index`. Presence accumulates monotonically within
+    /// the process: once seen, the row persists — later disappearance
+    /// renders as an honest unavailable row rather than a vanishing one.
+    pub(crate) quick_presence: [bool; 4],
+    /// Write-in-flight flags per control, indexed likewise. Single-flight
+    /// per control: a second click while the radio flip or slider write is
+    /// still running is coalesced, which is also what enforces the
+    /// brightness pacing hazard window across user gestures.
+    pub(crate) quick_in_flight: [bool; 4],
+    /// Latest quick-control write failure, attributed and timestamped.
+    /// Rendered inline in the row subtitle for six seconds — write errors
+    /// must reach the user who clicked, not just the log.
+    pub(crate) quick_error: Option<(crate::syscontrol::QuickControlKind, String, Instant)>,
 
     // -- round-8 sleep UI state --------------------------------------------------
     /// Latest immutable forensics snapshot. Loading is event-driven (window
@@ -593,6 +617,9 @@ impl PowerModeApp {
             hotkey_rx,
             hotkey_registration: Vec::new(),
             hotkey_fan_cycle_in_progress: false,
+            quick_presence: [false; 4],
+            quick_in_flight: [false; 4],
+            quick_error: None,
             sleep_snapshot: None,
             sleep_snapshot_error: None,
             sleep_snapshot_loading: false,
@@ -1114,6 +1141,97 @@ impl PowerModeApp {
         if let Err(err) = spawn_result {
             self.hw_recovery_in_progress = false;
             crate::logging::log_line(&format!("fan recovery worker spawn failed: {err}"));
+        }
+    }
+
+    // -- round-10 quick-control writes -------------------------------------------
+    // Shared shape: single-flight per control, spawn-per-action worker,
+    // result over the backend channel with an explicit repaint. None of
+    // these operations is hardware-whitelist work — radios/brightness/
+    // volume are unprivileged documented OS surfaces (see syscontrol).
+
+    /// Toggle a Wi-Fi/Bluetooth radio. The click is coalesced while a
+    /// previous write for the same control runs: radio flips take ~1 s to
+    /// propagate, and contradictory queued flips would be worse UX than a
+    /// briefly non-repeating switch.
+    pub(crate) fn start_quick_radio_write(&mut self, radio: crate::syscontrol::RadioKind, on: bool) {
+        use crate::syscontrol::{QuickControlKind, RadioKind};
+        let kind = match radio {
+            RadioKind::WiFi => QuickControlKind::WiFi,
+            RadioKind::Bluetooth => QuickControlKind::Bluetooth,
+        };
+        if self.quick_in_flight[kind.index()] {
+            return;
+        }
+        self.quick_in_flight[kind.index()] = true;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-quick-radio".to_owned())
+            .spawn(move || {
+                let result = crate::syscontrol::set_radio_state(radio, on);
+                crate::logging::log_line(&format!(
+                    "quick radio write {radio:?} -> {on}: {}",
+                    result.as_deref().unwrap_or("error")
+                ));
+                let _ = tx.send(BackendEvent::QuickControlFinished { kind, result });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.quick_in_flight[kind.index()] = false;
+            crate::logging::log_line(&format!("quick radio worker spawn failed: {err}"));
+        }
+    }
+
+    /// Write a brightness/volume level. Only ever called from the panel's
+    /// debounce flush, which owns pacing; this method enforces the
+    /// single-flight half of the contract.
+    pub(crate) fn start_quick_level_write(&mut self, kind: crate::syscontrol::QuickControlKind, percent: u32) {
+        if self.quick_in_flight[kind.index()] {
+            return;
+        }
+        self.quick_in_flight[kind.index()] = true;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-quick-level".to_owned())
+            .spawn(move || {
+                let result = match kind {
+                    crate::syscontrol::QuickControlKind::Brightness => {
+                        crate::syscontrol::write_brightness(percent)
+                    }
+                    _ => crate::syscontrol::write_volume(percent),
+                };
+                let _ = tx.send(BackendEvent::QuickControlFinished { kind, result });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.quick_in_flight[kind.index()] = false;
+            crate::logging::log_line(&format!("quick level worker spawn failed: {err}"));
+        }
+    }
+
+    /// Toggle master mute (the volume icon click). Shares the volume
+    /// control's in-flight slot: mute and level writes target the same
+    /// endpoint object and must not interleave.
+    pub(crate) fn start_quick_mute_write(&mut self, muted: bool) {
+        let kind = crate::syscontrol::QuickControlKind::Volume;
+        if self.quick_in_flight[kind.index()] {
+            return;
+        }
+        self.quick_in_flight[kind.index()] = true;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-quick-mute".to_owned())
+            .spawn(move || {
+                let result = crate::syscontrol::write_mute(muted);
+                let _ = tx.send(BackendEvent::QuickControlFinished { kind, result });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.quick_in_flight[kind.index()] = false;
+            crate::logging::log_line(&format!("quick mute worker spawn failed: {err}"));
         }
     }
 
@@ -2153,6 +2271,52 @@ impl PowerModeApp {
                             "{}: {error}",
                             strings.status_fan_override_failed
                         ));
+                    }
+                }
+            }
+            BackendEvent::QuickControlFinished { kind, result } => {
+                self.quick_in_flight[kind.index()] = false;
+                match &result {
+                    Ok(detail) => {
+                        crate::logging::log_line(&format!(
+                            "quick control {kind:?} write: {detail}"
+                        ));
+                        // A success clears a stale error for the same
+                        // control; other controls keep theirs.
+                        if self
+                            .quick_error
+                            .as_ref()
+                            .is_some_and(|(error_kind, _, _)| *error_kind == kind)
+                        {
+                            self.quick_error = None;
+                        }
+                    }
+                    Err(error) => {
+                        crate::logging::log_line(&format!(
+                            "quick control {kind:?} write failed: {error}"
+                        ));
+                        // Inline row attribution with a timestamp — the
+                        // subtitle renders it for six seconds, then the
+                        // measured-state subtitle returns.
+                        self.quick_error = Some((kind, error.clone(), Instant::now()));
+                        // A failed radio write must not keep showing the
+                        // optimistic target: the truth is the old state.
+                        if let Some(panel) = self.panel.as_mut() {
+                            match kind {
+                                crate::syscontrol::QuickControlKind::WiFi => {
+                                    panel.wifi_optimistic = None
+                                }
+                                crate::syscontrol::QuickControlKind::Bluetooth => {
+                                    panel.bluetooth_optimistic = None
+                                }
+                                crate::syscontrol::QuickControlKind::Brightness => {
+                                    panel.brightness_ctl.optimistic = None
+                                }
+                                crate::syscontrol::QuickControlKind::Volume => {
+                                    panel.volume_ctl.optimistic = None
+                                }
+                            }
+                        }
                     }
                 }
             }

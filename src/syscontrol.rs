@@ -112,6 +112,91 @@ pub fn platform_supported() -> bool {
     cfg!(windows)
 }
 
+/// The four panel controls, used for write-in-flight tracking and error
+/// attribution. Ordering is stable: the index is the array slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuickControlKind {
+    WiFi,
+    Bluetooth,
+    Brightness,
+    Volume,
+}
+
+impl QuickControlKind {
+    pub const ALL: [QuickControlKind; 4] = [
+        QuickControlKind::WiFi,
+        QuickControlKind::Bluetooth,
+        QuickControlKind::Brightness,
+        QuickControlKind::Volume,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            QuickControlKind::WiFi => 0,
+            QuickControlKind::Bluetooth => 1,
+            QuickControlKind::Brightness => 2,
+            QuickControlKind::Volume => 3,
+        }
+    }
+}
+
+/// Build the aggregated snapshot from one enumeration pass plus the
+/// brightness/volume reads. Pure assembly logic, separated so the worker
+/// is a sequence of reads and the decision of "which radios count" is
+/// unit-testable.
+pub fn snapshot_from_radios(
+    radios: &[RadioInfo],
+    brightness: Option<u32>,
+    volume: Option<(u32, bool)>,
+) -> QuickControlSnapshot {
+    let collect = |kind: RadioKind| {
+        let states: Vec<RadioState> = radios
+            .iter()
+            .filter(|radio| radio.kind == kind)
+            .map(|radio| radio.state)
+            .collect();
+        collapse_radio_states(&states)
+    };
+    QuickControlSnapshot {
+        wifi: collect(RadioKind::WiFi),
+        bluetooth: collect(RadioKind::Bluetooth),
+        brightness,
+        volume,
+    }
+}
+
+/// Read one full snapshot. Radio enumeration failure degrades honestly to
+/// absent radio rows while brightness/volume still report — the sources
+/// are independent and one broken pipe must not blind the others.
+pub fn read_snapshot() -> QuickControlSnapshot {
+    let radios = enumerate_radios().unwrap_or_default();
+    snapshot_from_radios(&radios, read_brightness(), read_volume())
+}
+
+/// Slider-write pacing decision. `pending` is the debounced target value,
+/// `in_flight` whether a write worker for this control is still running,
+/// `last_write` the completion-start time of the previous write. A write is
+/// due only when all three gates pass: there is something to write, no
+/// write is running (in-flight writes already carry the newest pacing
+/// window), and the pacing interval since the last write has elapsed —
+/// the brightness driver drops writes arriving closer together (measured
+/// live: silent drops inside ~400 ms).
+pub fn slider_write_due(
+    pending: Option<u32>,
+    in_flight: bool,
+    last_write: Option<std::time::Instant>,
+    now: std::time::Instant,
+    pacing: std::time::Duration,
+) -> bool {
+    if pending.is_none() || in_flight {
+        return false;
+    }
+    match last_write {
+        None => true,
+        Some(instant) => now.duration_since(instant) >= pacing,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Windows implementation
 // ---------------------------------------------------------------------------
@@ -465,10 +550,23 @@ mod imp {
         }
         Ok(format!("volume {percent}% set"))
     }
+
+    /// Write the master mute state. Same shared-control semantics as the
+    /// volume level: no backup/restore, this IS the user's mute switch.
+    pub fn write_mute(muted: bool) -> Result<String, String> {
+        ensure_com()?;
+        let endpoint = endpoint_volume()?;
+        unsafe {
+            endpoint
+                .SetMute(muted, std::ptr::null())
+                .map_err(|error| format!("mute write failed: {error}"))?;
+        }
+        Ok(format!("mute {} set", if muted { "on" } else { "off" }))
+    }
 }
 
 #[cfg(windows)]
-pub use imp::{enumerate_radios, read_brightness, read_volume, set_radio_state, write_brightness, write_volume};
+pub use imp::{enumerate_radios, read_brightness, read_volume, set_radio_state, write_brightness, write_mute, write_volume};
 
 // ---------------------------------------------------------------------------
 // Non-Windows: honest unsupported surface
@@ -509,6 +607,12 @@ pub fn read_volume() -> Option<(u32, bool)> {
 #[cfg(not(windows))]
 pub fn write_volume(percent: u32) -> Result<String, String> {
     let _ = percent;
+    Err(unsupported())
+}
+
+#[cfg(not(windows))]
+pub fn write_mute(muted: bool) -> Result<String, String> {
+    let _ = muted;
     Err(unsupported())
 }
 
@@ -554,5 +658,59 @@ mod tests {
         assert_eq!(volume_percent_to_scalar(137), 1.0);
         assert_eq!(volume_scalar_to_percent(f32::NAN), 0);
         assert_eq!(volume_scalar_to_percent(-0.5), 0);
+    }
+
+    #[test]
+    fn snapshot_assembly_collapses_per_kind() {
+        let radios = vec![
+            RadioInfo {
+                kind: RadioKind::WiFi,
+                state: RadioState::On,
+                name: "Wi-Fi".to_owned(),
+            },
+            RadioInfo {
+                kind: RadioKind::Bluetooth,
+                state: RadioState::Off,
+                name: "BT".to_owned(),
+            },
+        ];
+        let snapshot = snapshot_from_radios(&radios, Some(60), Some((16, false)));
+        assert_eq!(snapshot.wifi, Some(RadioState::On));
+        assert_eq!(snapshot.bluetooth, Some(RadioState::Off));
+        assert_eq!(snapshot.brightness, Some(60));
+        assert_eq!(snapshot.volume, Some((16, false)));
+        // Absent kinds stay absent — the row hides rather than lying.
+        let empty = snapshot_from_radios(&[], None, None);
+        assert_eq!(empty.wifi, None);
+        assert_eq!(empty.bluetooth, None);
+    }
+
+    #[test]
+    fn slider_pacing_gates_all_three_conditions() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let pacing = Duration::from_millis(500);
+        // Nothing pending → never due.
+        assert!(!slider_write_due(None, false, None, now, pacing));
+        // In-flight write blocks even an overdue pending value.
+        assert!(!slider_write_due(Some(50), true, None, now, pacing));
+        // First write with no history is due immediately.
+        assert!(slider_write_due(Some(50), false, None, now, pacing));
+        // Inside the pacing window: held back.
+        let recent = now - Duration::from_millis(200);
+        assert!(!slider_write_due(Some(50), false, Some(recent), now, pacing));
+        // Past the window: due.
+        let old = now - Duration::from_millis(600);
+        assert!(slider_write_due(Some(50), false, Some(old), now, pacing));
+    }
+
+    #[test]
+    fn quick_control_kind_indexes_are_stable_and_unique() {
+        let mut seen = [false; 4];
+        for kind in QuickControlKind::ALL {
+            assert!(!seen[kind.index()]);
+            seen[kind.index()] = true;
+        }
+        assert!(seen.iter().all(|slot| *slot));
     }
 }

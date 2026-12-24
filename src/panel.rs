@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 // round 9 adds GPU/memory/battery-health rows to the telemetry card, so the
 // full-content maximum is intentionally taller than the round-8 surface.
 pub const PANEL_WIDTH: f32 = 348.0;
-pub const PANEL_MAX_HEIGHT: f32 = 554.0;
+pub const PANEL_MAX_HEIGHT: f32 = 712.0;
 /// Height of the fixed panel content with both optional cards completely
 /// removed. The round-8 sleep card is always present in practice (even its
 /// empty state is useful), but the arithmetic keeps absence representable.
@@ -86,11 +86,31 @@ pub fn sleep_card_height(session_rows: u32) -> f32 {
     72.0 + session_rows as f32 * 17.0 + 12.0
 }
 
+/// Quick-control row pitch: icon + two text lines + control need more
+/// vertical room than a telemetry line. 34 px matches the round-10 spec
+/// row style (icon+title+subtitle+control) without wasting flyout space.
+pub const QUICK_ROW_HEIGHT: f32 = 34.0;
+
+/// Height of the quick-controls card including its 12 px trailing gap.
+/// Zero rows (a machine with neither radios nor brightness nor volume
+/// control — the honest degenerate case) remove the card entirely.
+pub fn quick_card_height(rows: u32) -> f32 {
+    if rows == 0 {
+        0.0
+    } else {
+        rows as f32 * QUICK_ROW_HEIGHT + 10.0 + 12.0
+    }
+}
+
 /// Total panel window height for given optional-card heights. The fixed
 /// content (header, mode cards, toggles, action row, plate margins) is
 /// exactly `PANEL_MIN_HEIGHT` tall; each card adds its own height on top.
-pub fn panel_height_for(status_height_with_gap: f32, sleep_height_with_gap: f32) -> f32 {
-    PANEL_MIN_HEIGHT + status_height_with_gap + sleep_height_with_gap
+pub fn panel_height_for(
+    quick_height_with_gap: f32,
+    status_height_with_gap: f32,
+    sleep_height_with_gap: f32,
+) -> f32 {
+    PANEL_MIN_HEIGHT + quick_height_with_gap + status_height_with_gap + sleep_height_with_gap
 }
 
 #[cfg(test)]
@@ -98,11 +118,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_content_reproduces_round9_height() {
+    fn full_content_reproduces_round10_height() {
+        assert_eq!(quick_card_height(4), 158.0);
         assert_eq!(status_card_height(5), 122.0);
         assert_eq!(sleep_card_height(2), 118.0);
         assert_eq!(
-            panel_height_for(status_card_height(5), sleep_card_height(2)),
+            panel_height_for(
+                quick_card_height(4),
+                status_card_height(5),
+                sleep_card_height(2)
+            ),
             PANEL_MAX_HEIGHT
         );
     }
@@ -110,17 +135,23 @@ mod tests {
     #[test]
     fn empty_status_removes_only_its_own_card() {
         assert_eq!(status_card_height(0), 0.0);
+        assert_eq!(quick_card_height(0), 0.0);
         assert_eq!(
-            panel_height_for(status_card_height(0), sleep_card_height(1)),
-            PANEL_MIN_HEIGHT + sleep_card_height(1)
+            panel_height_for(quick_card_height(4), status_card_height(0), sleep_card_height(1)),
+            PANEL_MIN_HEIGHT + quick_card_height(4) + sleep_card_height(1)
         );
     }
 
     #[test]
     fn single_line_status_is_shorter_than_full() {
-        let height = panel_height_for(status_card_height(1), sleep_card_height(2));
+        let height = panel_height_for(
+            quick_card_height(4),
+            status_card_height(1),
+            sleep_card_height(2),
+        );
         assert!(height < PANEL_MAX_HEIGHT);
         assert!(status_card_height(4) < status_card_height(5));
+        assert!(quick_card_height(3) < quick_card_height(4));
     }
 
     #[test]
@@ -205,6 +236,38 @@ mod tests {
         let line = sleep_session_line(&measured_session(20_000, 20_289), strings);
         assert!(line.contains("lost -1.0%"), "{line}");
     }
+
+    #[test]
+    fn slider_display_priority_is_drag_then_optimistic_then_telemetry() {
+        let now = Instant::now();
+        let mut channel = SliderChannel::default();
+        // Bare telemetry passthrough when nothing is in flight.
+        assert_eq!(slider_display_value(&channel, Some(60), now), Some(60));
+        // Fresh optimistic write wins over stale measurement.
+        channel.optimistic = Some((70, now));
+        assert_eq!(slider_display_value(&channel, Some(60), now), Some(70));
+        // Drag wins over everything.
+        channel.drag = Some(30);
+        assert_eq!(slider_display_value(&channel, Some(60), now), Some(30));
+        // Expired optimistic falls back to measured truth — the snap-back
+        // is the honest signal of a dropped write.
+        channel.drag = None;
+        channel.optimistic = Some((70, now - Duration::from_secs(5)));
+        assert_eq!(slider_display_value(&channel, Some(60), now), Some(60));
+    }
+
+    #[test]
+    fn optimistic_converges_within_driver_quantization() {
+        let now = Instant::now();
+        let mut channel = SliderChannel::default();
+        assert!(!optimistic_converged(&channel, Some(70)));
+        channel.optimistic = Some((70, now));
+        assert!(optimistic_converged(&channel, Some(70)));
+        // ±1 covers percent-rounding noise in the brightness driver.
+        assert!(optimistic_converged(&channel, Some(71)));
+        assert!(!optimistic_converged(&channel, Some(60)));
+        assert!(!optimistic_converged(&channel, None));
+    }
 }
 
 pub const PANEL_VIEWPORT_ID: &str = "panel";
@@ -233,7 +296,57 @@ impl HwPanelSample {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// One slider control's interaction channel. The display value pipeline is
+/// drag → optimistic-write → telemetry, in that priority order; writes are
+/// debounced through `pending` and paced by `last_write` because the
+/// brightness driver measurably drops writes that arrive too close
+/// together (round-10 live probe).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SliderChannel {
+    /// Value the user's pointer currently holds. Set on drag change,
+    /// cleared when the write worker is spawned (optimistic takes over).
+    pub drag: Option<u32>,
+    /// Debounced write target awaiting the pacing window.
+    pub pending: Option<u32>,
+    /// When the last write worker was spawned — the pacing clock.
+    pub last_write: Option<Instant>,
+    /// Last spawned write value, displayed until telemetry converges to it
+    /// or the honesty timeout snaps the slider back to the measured truth.
+    pub optimistic: Option<(u32, Instant)>,
+}
+
+/// Display-value resolution for one slider channel: drag wins, then a fresh
+/// optimistic write, then measured telemetry. Pure decision, unit-tested.
+pub fn slider_display_value(
+    channel: &SliderChannel,
+    telemetry: Option<u32>,
+    now: Instant,
+) -> Option<u32> {
+    if let Some(value) = channel.drag {
+        return Some(value);
+    }
+    if let Some((value, written_at)) = channel.optimistic {
+        // Four seconds cover the write + the next 1 Hz telemetry readback
+        // with margin. After that the measured value is the truth even if
+        // the write silently dropped — snapping back IS the honest signal.
+        if now.duration_since(written_at) < Duration::from_secs(4) {
+            return Some(value);
+        }
+    }
+    telemetry
+}
+
+/// Whether an optimistic write has converged: telemetry now shows the
+/// written value (within one percent of driver quantization), so the
+/// optimistic override can retire before its timeout.
+pub fn optimistic_converged(channel: &SliderChannel, telemetry: Option<u32>) -> bool {
+    match (channel.optimistic, telemetry) {
+        (Some((written, _)), Some(measured)) => written.abs_diff(measured) <= 1,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct PanelTelemetry {
     pub cpu_percent: Option<f32>,
     pub cpu_mhz: Option<u32>,
@@ -242,6 +355,9 @@ pub struct PanelTelemetry {
     pub memory: Option<MemoryStatus>,
     pub gpu: GpuStatus,
     pub hw: Option<HwPanelSample>,
+    /// Quick-control states sampled in the same pass. Clone-not-Copy
+    /// because the snapshot's radio details are owned data.
+    pub quick: crate::syscontrol::QuickControlSnapshot,
 }
 
 fn sleep_interruptible(stop: &AtomicBool, duration: Duration) -> bool {
@@ -309,6 +425,11 @@ fn spawn_panel_telemetry() -> (mpsc::Receiver<PanelTelemetry>, Arc<AtomicBool>) 
                         fan_duty_raw: telemetry.fan_duty_raw,
                     })
                     .filter(|sample| sample.any_data());
+                // Quick-control states ride the same 1 Hz pass. Measured
+                // warm cost on the MiniBook: radio enumeration ~30 ms,
+                // brightness ~9 ms, volume ~2 ms — worker-thread cost only,
+                // never UI, and strictly while the panel is open.
+                let quick = crate::syscontrol::read_snapshot();
                 let sample = PanelTelemetry {
                     cpu_percent: cpu.sample(),
                     cpu_mhz: crate::sysmon::read_cpu_mhz(),
@@ -317,6 +438,7 @@ fn spawn_panel_telemetry() -> (mpsc::Receiver<PanelTelemetry>, Arc<AtomicBool>) 
                     memory: crate::sysmon::read_memory_status(),
                     gpu: gpu.sample(),
                     hw,
+                    quick,
                 };
                 match tx.try_send(sample) {
                     Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
@@ -359,6 +481,17 @@ pub struct PanelState {
     pub memory: Option<MemoryStatus>,
     pub gpu: GpuStatus,
     pub hw: Option<HwPanelSample>,
+    /// Freshest quick-control telemetry (radios/brightness/volume states).
+    pub quick: crate::syscontrol::QuickControlSnapshot,
+    /// Brightness/volume slider interaction channels — see `SliderChannel`.
+    pub brightness_ctl: SliderChannel,
+    pub volume_ctl: SliderChannel,
+    /// Optimistic radio-toggle targets: (state, since). Displayed until
+    /// telemetry converges or the honesty timeout reverts to measurement —
+    /// radio flips take ~1 s to become visible in enumeration, so without
+    /// this the switch would appear dead right after the click.
+    pub wifi_optimistic: Option<(bool, Instant)>,
+    pub bluetooth_optimistic: Option<(bool, Instant)>,
 }
 
 impl PanelState {
@@ -384,6 +517,11 @@ impl PanelState {
                 shared_memory_bytes: None,
                 frequency_mhz: None,
             },
+            quick: crate::syscontrol::QuickControlSnapshot::default(),
+            brightness_ctl: SliderChannel::default(),
+            volume_ctl: SliderChannel::default(),
+            wifi_optimistic: None,
+            bluetooth_optimistic: None,
         }
     }
 }
@@ -465,6 +603,15 @@ impl PowerModeApp {
         }
     }
 
+    /// Number of quick-control rows the card will render: one per control
+    /// whose hardware was verifiably seen this process lifetime. Presence
+    /// accumulates in `quick_presence` from telemetry — a control that
+    /// vanishes mid-session keeps its row and renders "unavailable",
+    /// because silently vanishing rows look like data loss.
+    fn quick_panel_row_count(&self) -> u32 {
+        self.quick_presence.iter().filter(|present| **present).count() as u32
+    }
+
     /// Dynamic panel size: the live-data card collapses per hidden line and
     /// the sleep card collapses to its empty/loading row when no sessions are
     /// measured. Width is constant.
@@ -473,6 +620,7 @@ impl PowerModeApp {
         [
             PANEL_WIDTH,
             panel_height_for(
+                quick_card_height(self.quick_panel_row_count()),
                 status_card_height(lines.rows()),
                 sleep_card_height(self.sleep_panel_row_count()),
             ),
@@ -731,6 +879,25 @@ impl PowerModeApp {
         }
         cursor_y += 6.0;
 
+        // --- quick controls (round 10) --------------------------------------
+        // Wi-Fi/Bluetooth toggles, brightness/volume sliders in the spec row
+        // style: icon + title + subtitle + control. Rows exist only for
+        // verifiably present hardware; writes are debounced/paced worker
+        // operations, never UI-thread I/O.
+        self.flush_quick_slider_writes(ui.ctx());
+        let quick_rows = self.quick_panel_row_count();
+        let quick_height = quick_card_height(quick_rows);
+        if quick_height > 0.0 {
+            let card_body = quick_height - 12.0;
+            let quick_rect = egui::Rect::from_min_size(
+                Pos2::new(inner.min.x, cursor_y),
+                Vec2::new(full_w, card_body),
+            );
+            ui.painter().rect_filled(quick_rect, 8.0, theme::card_fill());
+            self.render_panel_quick(ui, quick_rect, strings);
+            cursor_y += quick_height;
+        }
+
         // --- status section -------------------------------------------------
         // Dynamic since round 7: hidden display items collapse the card line
         // by line; disabling everything removes the card entirely (and the
@@ -954,6 +1121,43 @@ impl PowerModeApp {
             panel.memory = sample.memory;
             panel.gpu = sample.gpu;
             panel.hw = sample.hw;
+            // Presence accumulation: once a control is verifiably seen it
+            // keeps its row for the process lifetime — a later disappearance
+            // renders as an honest "unavailable" row, not a vanishing one.
+            if sample.quick.wifi.is_some() {
+                self.quick_presence[crate::syscontrol::QuickControlKind::WiFi.index()] = true;
+            }
+            if sample.quick.bluetooth.is_some() {
+                self.quick_presence[crate::syscontrol::QuickControlKind::Bluetooth.index()] = true;
+            }
+            if sample.quick.brightness.is_some() {
+                self.quick_presence[crate::syscontrol::QuickControlKind::Brightness.index()] = true;
+            }
+            if sample.quick.volume.is_some() {
+                self.quick_presence[crate::syscontrol::QuickControlKind::Volume.index()] = true;
+            }
+            // Optimistic overrides retire as soon as measurement converges.
+            if optimistic_converged(&panel.brightness_ctl, sample.quick.brightness) {
+                panel.brightness_ctl.optimistic = None;
+            }
+            if optimistic_converged(&panel.volume_ctl, sample.quick.volume.map(|(level, _)| level)) {
+                panel.volume_ctl.optimistic = None;
+            }
+            if let Some((target, _)) = panel.wifi_optimistic {
+                if sample.quick.wifi.is_some_and(|state| state.is_on() == target) {
+                    panel.wifi_optimistic = None;
+                }
+            }
+            if let Some((target, _)) = panel.bluetooth_optimistic {
+                if sample
+                    .quick
+                    .bluetooth
+                    .is_some_and(|state| state.is_on() == target)
+                {
+                    panel.bluetooth_optimistic = None;
+                }
+            }
+            panel.quick = sample.quick;
         }
     }
 
@@ -974,6 +1178,363 @@ impl PowerModeApp {
             parts.push(strings.panel_es_on.to_owned());
         }
         parts.join(" · ")
+    }
+
+    /// Flush debounced slider writes whose pacing window has elapsed.
+    /// Called every panel frame BEFORE rendering the rows, so the visual
+    /// state (optimistic value, in-flight subtitle) updates in the same
+    /// pass the write departs. Brightness pacing is 500 ms (measured:
+    /// silent driver drops inside ~400 ms); volume has no driver hazard
+    /// and paces at 120 ms purely for write coalescing during drags.
+    fn flush_quick_slider_writes(&mut self, ctx: &egui::Context) {
+        const BRIGHTNESS_PACING: Duration = Duration::from_millis(500);
+        const VOLUME_PACING: Duration = Duration::from_millis(120);
+        let now = Instant::now();
+        // Two phases because of the borrow checker: decide + mutate panel
+        // state inside the panel borrow, spawn workers after it ends.
+        let (brightness_value, volume_value, awaiting) = {
+            let Some(panel) = self.panel.as_mut() else {
+                return;
+            };
+            let brightness_due = crate::syscontrol::slider_write_due(
+                panel.brightness_ctl.pending,
+                self.quick_in_flight[crate::syscontrol::QuickControlKind::Brightness.index()],
+                panel.brightness_ctl.last_write,
+                now,
+                BRIGHTNESS_PACING,
+            );
+            let brightness_value = if brightness_due {
+                panel.brightness_ctl.pending.take()
+            } else {
+                None
+            };
+            let volume_due = crate::syscontrol::slider_write_due(
+                panel.volume_ctl.pending,
+                self.quick_in_flight[crate::syscontrol::QuickControlKind::Volume.index()],
+                panel.volume_ctl.last_write,
+                now,
+                VOLUME_PACING,
+            );
+            let volume_value = if volume_due {
+                panel.volume_ctl.pending.take()
+            } else {
+                None
+            };
+            let mut awaiting = false;
+            if let Some(value) = brightness_value {
+                panel.brightness_ctl.last_write = Some(now);
+                panel.brightness_ctl.optimistic = Some((value, now));
+                panel.brightness_ctl.drag = None;
+            } else if panel.brightness_ctl.pending.is_some() {
+                awaiting = true;
+            }
+            if let Some(value) = volume_value {
+                panel.volume_ctl.last_write = Some(now);
+                panel.volume_ctl.optimistic = Some((value, now));
+                panel.volume_ctl.drag = None;
+            } else if panel.volume_ctl.pending.is_some() {
+                awaiting = true;
+            }
+            (brightness_value, volume_value, awaiting)
+        };
+        if let Some(value) = brightness_value {
+            self.start_quick_level_write(crate::syscontrol::QuickControlKind::Brightness, value);
+        }
+        if let Some(value) = volume_value {
+            self.start_quick_level_write(crate::syscontrol::QuickControlKind::Volume, value);
+        }
+        if awaiting {
+            // A pending value is waiting out its pacing window — re-check
+            // promptly instead of at the panel's 1 Hz cadence, or slider
+            // release would feel sticky. A few extra frames while the user
+            // is actively interacting, zero cost afterwards.
+            ctx.request_repaint_after(Duration::from_millis(110));
+        }
+    }
+
+    /// Render the quick-controls card rows: present hardware only, in the
+    /// spec order Wi-Fi, Bluetooth, brightness, volume.
+    fn render_panel_quick(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        strings: &crate::i18n::Strings,
+    ) {
+        let mut row_y = rect.min.y + 5.0;
+        let kinds = crate::syscontrol::QuickControlKind::ALL;
+        for kind in kinds {
+            if !self.quick_presence[kind.index()] {
+                continue;
+            }
+            let row_rect = egui::Rect::from_min_size(
+                Pos2::new(rect.min.x, row_y),
+                Vec2::new(rect.width(), QUICK_ROW_HEIGHT),
+            );
+            match kind {
+                crate::syscontrol::QuickControlKind::WiFi => {
+                    self.render_quick_radio_row(ui, row_rect, strings, crate::syscontrol::RadioKind::WiFi);
+                }
+                crate::syscontrol::QuickControlKind::Bluetooth => {
+                    self.render_quick_radio_row(ui, row_rect, strings, crate::syscontrol::RadioKind::Bluetooth);
+                }
+                crate::syscontrol::QuickControlKind::Brightness => {
+                    self.render_quick_slider_row(ui, row_rect, strings, true);
+                }
+                crate::syscontrol::QuickControlKind::Volume => {
+                    self.render_quick_slider_row(ui, row_rect, strings, false);
+                }
+            }
+            row_y += QUICK_ROW_HEIGHT;
+        }
+    }
+
+    /// Subtitle resolution shared by all quick rows: a fresh write error
+    /// outranks the applying state, which outranks the measured state.
+    /// Returns (text, is_error).
+    fn quick_row_subtitle(
+        &self,
+        kind: crate::syscontrol::QuickControlKind,
+        applying: bool,
+        normal: String,
+        strings: &crate::i18n::Strings,
+    ) -> (String, bool) {
+        if let Some((error_kind, error, at)) = self.quick_error.as_ref() {
+            if *error_kind == kind && at.elapsed() < Duration::from_secs(6) {
+                return (ellipsize(error, 30), true);
+            }
+        }
+        if applying {
+            return (strings.panel_quick_applying.to_owned(), false);
+        }
+        (normal, false)
+    }
+
+    /// One radio toggle row: icon, title, state subtitle, switch control.
+    fn render_quick_radio_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        row_rect: egui::Rect,
+        strings: &crate::i18n::Strings,
+        radio_kind: crate::syscontrol::RadioKind,
+    ) {
+        use crate::syscontrol::{QuickControlKind, RadioKind, RadioState};
+        let kind = match radio_kind {
+            RadioKind::WiFi => QuickControlKind::WiFi,
+            RadioKind::Bluetooth => QuickControlKind::Bluetooth,
+        };
+        let center = row_rect.center();
+        let icon_center = Pos2::new(row_rect.min.x + 20.0, center.y);
+        let now = Instant::now();
+
+        // State pipeline: fresh optimistic target wins over measurement
+        // while the radio flip propagates (~1 s measured).
+        let Some(panel) = self.panel.as_ref() else {
+            return;
+        };
+        let telemetry = match radio_kind {
+            RadioKind::WiFi => panel.quick.wifi,
+            RadioKind::Bluetooth => panel.quick.bluetooth,
+        };
+        let optimistic = match radio_kind {
+            RadioKind::WiFi => panel.wifi_optimistic,
+            RadioKind::Bluetooth => panel.bluetooth_optimistic,
+        }
+        .filter(|(_, since)| now.duration_since(*since) < Duration::from_secs(4));
+        let in_flight = self.quick_in_flight[kind.index()];
+
+        let (on, disabled) = if let Some((target, _)) = optimistic {
+            (target, false)
+        } else {
+            match telemetry {
+                Some(RadioState::On) => (true, false),
+                Some(RadioState::Off) => (false, false),
+                Some(RadioState::Disabled) => (false, true),
+                // Presence bit says the hardware exists but this sample
+                // cannot read it — render the last honest thing: off-looking
+                // but with the unavailable subtitle, never a lie.
+                None => (false, true),
+            }
+        };
+
+        let title = match radio_kind {
+            RadioKind::WiFi => strings.panel_quick_wifi,
+            RadioKind::Bluetooth => strings.panel_quick_bluetooth,
+        };
+        let normal_subtitle = match telemetry {
+            Some(RadioState::On) => strings.panel_quick_on.to_owned(),
+            Some(RadioState::Off) => strings.panel_quick_off.to_owned(),
+            Some(RadioState::Disabled) => strings.panel_quick_disabled.to_owned(),
+            None => strings.panel_unavailable.to_owned(),
+        };
+        let (subtitle, is_error) =
+            self.quick_row_subtitle(kind, in_flight, normal_subtitle, strings);
+
+        // Icon dimmed when off — state echo through shape AND text.
+        let icon_color = if on {
+            Color32::from_rgb(130, 200, 255)
+        } else {
+            theme::text_faint()
+        };
+        match radio_kind {
+            RadioKind::WiFi => theme::draw_wifi(ui.painter(), icon_center, icon_color),
+            RadioKind::Bluetooth => theme::draw_bluetooth(ui.painter(), icon_center, icon_color),
+        }
+        ui.painter().text(
+            Pos2::new(row_rect.min.x + 38.0, center.y - 8.0),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(12.0),
+            theme::text_primary(),
+        );
+        ui.painter().text(
+            Pos2::new(row_rect.min.x + 38.0, center.y + 8.0),
+            Align2::LEFT_CENTER,
+            subtitle,
+            FontId::proportional(9.5),
+            if is_error {
+                Color32::from_rgb(235, 130, 118)
+            } else {
+                theme::text_faint()
+            },
+        );
+
+        let switch_rect = egui::Rect::from_min_size(
+            Pos2::new(row_rect.max.x - 46.0, center.y - 10.0),
+            Vec2::new(36.0, 20.0),
+        );
+        if disabled && optimistic.is_none() {
+            // System-disabled radios cannot be toggled through the API —
+            // paint the truth instead of a broken switch.
+            theme::paint_switch(ui, switch_rect, false, theme::text_faint());
+        } else {
+            let response = theme::paint_switch(ui, switch_rect, on, Color32::from_rgb(88, 160, 230));
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), title)
+            });
+            if response.clicked() && !in_flight {
+                let target = !on;
+                if let Some(panel) = self.panel.as_mut() {
+                    match radio_kind {
+                        RadioKind::WiFi => panel.wifi_optimistic = Some((target, Instant::now())),
+                        RadioKind::Bluetooth => {
+                            panel.bluetooth_optimistic = Some((target, Instant::now()))
+                        }
+                    }
+                }
+                self.start_quick_radio_write(radio_kind, target);
+            }
+        }
+    }
+
+    /// One slider row (brightness or volume): icon, title, percent/state
+    /// subtitle, slider control. Volume's icon doubles as the mute toggle.
+    fn render_quick_slider_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        row_rect: egui::Rect,
+        strings: &crate::i18n::Strings,
+        brightness: bool,
+    ) {
+        use crate::syscontrol::QuickControlKind;
+        let kind = if brightness {
+            QuickControlKind::Brightness
+        } else {
+            QuickControlKind::Volume
+        };
+        let center = row_rect.center();
+        let icon_center = Pos2::new(row_rect.min.x + 20.0, center.y);
+        let now = Instant::now();
+
+        let Some(panel) = self.panel.as_ref() else {
+            return;
+        };
+        let (channel, telemetry_level) = if brightness {
+            (panel.brightness_ctl, panel.quick.brightness)
+        } else {
+            (panel.volume_ctl, panel.quick.volume.map(|(level, _)| level))
+        };
+        let muted = !brightness && panel.quick.volume.is_some_and(|(_, muted)| muted);
+        let in_flight = self.quick_in_flight[kind.index()];
+        let display_value = slider_display_value(&channel, telemetry_level, now);
+
+        let title = if brightness {
+            strings.panel_quick_brightness
+        } else {
+            strings.panel_quick_volume
+        };
+        let normal_subtitle = match (display_value, telemetry_level) {
+            (_, None) => strings.panel_unavailable.to_owned(),
+            (Some(value), _) if muted => format!("{value}% · {}", strings.panel_quick_muted),
+            (Some(value), _) => format!("{value}%"),
+            (None, Some(level)) => format!("{level}%"),
+        };
+        let (subtitle, is_error) =
+            self.quick_row_subtitle(kind, in_flight, normal_subtitle, strings);
+
+        let icon_color = theme::text_secondary();
+        if brightness {
+            theme::draw_brightness(ui.painter(), icon_center, icon_color);
+        } else {
+            // The volume icon is also the mute toggle — a real button, not
+            // a decorative glyph, because mute is the action users reach
+            // for in a hurry.
+            let icon_rect = egui::Rect::from_center_size(icon_center, Vec2::new(26.0, 26.0));
+            let icon_response = ui.interact(
+                icon_rect,
+                ui.scope_id().with("volume-mute-toggle"),
+                egui::Sense::click(),
+            );
+            theme::draw_volume(ui.painter(), icon_center, icon_color, muted);
+            icon_response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), strings.panel_quick_muted)
+            });
+            if icon_response.clicked() && !in_flight {
+                self.start_quick_mute_write(!muted);
+            }
+        }
+        ui.painter().text(
+            Pos2::new(row_rect.min.x + 38.0, center.y - 8.0),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(12.0),
+            theme::text_primary(),
+        );
+        ui.painter().text(
+            Pos2::new(row_rect.min.x + 38.0, center.y + 8.0),
+            Align2::LEFT_CENTER,
+            subtitle,
+            FontId::proportional(9.5),
+            if is_error {
+                Color32::from_rgb(235, 130, 118)
+            } else {
+                theme::text_faint()
+            },
+        );
+
+        // Slider control: the widget writes into the interaction channel,
+        // never to the system — the flush pass paces actual writes.
+        let slider_rect = egui::Rect::from_min_size(
+            Pos2::new(row_rect.max.x - 128.0, center.y - 11.0),
+            Vec2::new(118.0, 22.0),
+        );
+        let mut value = display_value.unwrap_or(telemetry_level.unwrap_or(0));
+        let response = ui.put(
+            slider_rect,
+            egui::Slider::new(&mut value, 0..=100)
+                .show_value(false)
+                .trailing_fill(true),
+        );
+        if response.changed() {
+            if let Some(panel) = self.panel.as_mut() {
+                let channel = if brightness {
+                    &mut panel.brightness_ctl
+                } else {
+                    &mut panel.volume_ctl
+                };
+                channel.drag = Some(value);
+                channel.pending = Some(value);
+            }
+        }
     }
 
     fn render_panel_sleep(

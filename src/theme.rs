@@ -372,3 +372,106 @@ pub fn draw_widget_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
     );
     painter.circle_filled(Pos2::new(rect.min.x + 3.4, rect.max.y - 2.8), 1.1, color);
 }
+
+/// Wi-Fi glyph: three concentric arcs plus the base dot, the universal
+/// radio-on-air symbol. Drawn upright at rest; the row dims it when off.
+pub fn draw_wifi(painter: &egui::Painter, c: Pos2, color: Color32) {
+    for (radius, width) in [(8.6_f32, 1.5_f32), (5.9, 1.5), (3.2, 1.4)] {
+        // Upper arc only — the canonical Wi-Fi sector shape.
+        painter.add(egui::Shape::line(
+            (0..=20)
+                .map(|step| {
+                    let angle = std::f32::consts::PI * (1.15 + 0.7 * step as f32 / 20.0);
+                    Pos2::new(c.x + angle.cos() * radius, c.y + angle.sin() * radius + 2.6)
+                })
+                .collect(),
+            Stroke::new(width, color),
+        ));
+    }
+    painter.circle_filled(Pos2::new(c.x, c.y + 2.6), 1.6, color);
+}
+
+/// Bluetooth glyph: the rune monogram (two overlaid bind-runes), drawn as
+/// the canonical hourglass-and-spine line art.
+pub fn draw_bluetooth(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.4, color);
+    // Spine.
+    painter.line_segment(
+        [Pos2::new(c.x - 1.0, c.y - 6.5), Pos2::new(c.x - 1.0, c.y + 6.5)],
+        stroke,
+    );
+    // Upper hourglass triangle.
+    painter.line_segment(
+        [Pos2::new(c.x - 1.0, c.y - 6.5), Pos2::new(c.x + 3.4, c.y - 3.4)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x + 3.4, c.y - 3.4), Pos2::new(c.x - 4.6, c.y + 2.6)],
+        stroke,
+    );
+    // Lower hourglass triangle.
+    painter.line_segment(
+        [Pos2::new(c.x - 1.0, c.y + 6.5), Pos2::new(c.x + 3.4, c.y + 3.4)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x + 3.4, c.y + 3.4), Pos2::new(c.x - 4.6, c.y - 2.6)],
+        stroke,
+    );
+}
+
+/// Brightness glyph: sun disc with eight rays.
+pub fn draw_brightness(painter: &egui::Painter, c: Pos2, color: Color32) {
+    painter.circle_stroke(c, 3.4, Stroke::new(1.4, color));
+    for i in 0..8 {
+        let angle = i as f32 / 8.0 * std::f32::consts::TAU;
+        let dir = Vec2::new(angle.cos(), angle.sin());
+        painter.line_segment([c + dir * 5.0, c + dir * 6.9], Stroke::new(1.4, color));
+    }
+}
+
+/// Speaker glyph; `muted` swaps the sound waves for a slash — the honest
+/// state echo, since the icon doubles as the mute toggle.
+pub fn draw_volume(painter: &egui::Painter, c: Pos2, color: Color32, muted: bool) {
+    // Speaker body: small rect plus the cone trapezoid.
+    let body = egui::Rect::from_center_size(
+        Pos2::new(c.x - 4.6, c.y),
+        Vec2::new(2.8, 5.2),
+    );
+    painter.rect_filled(body, 0.6, color);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(c.x - 3.2, c.y - 2.4),
+            Pos2::new(c.x + 0.6, c.y - 5.2),
+            Pos2::new(c.x + 0.6, c.y + 5.2),
+            Pos2::new(c.x - 3.2, c.y + 2.4),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    if muted {
+        painter.line_segment(
+            [Pos2::new(c.x + 2.2, c.y - 3.4), Pos2::new(c.x + 6.6, c.y + 3.4)],
+            Stroke::new(1.5, color),
+        );
+        painter.line_segment(
+            [Pos2::new(c.x + 6.6, c.y - 3.4), Pos2::new(c.x + 2.2, c.y + 3.4)],
+            Stroke::new(1.5, color),
+        );
+    } else {
+        for radius in [3.0_f32, 5.2_f32] {
+            painter.add(egui::Shape::line(
+                (0..=10)
+                    .map(|step| {
+                        let angle = -0.9 + 1.8 * step as f32 / 10.0;
+                        Pos2::new(
+                            c.x + 1.2 + angle.cos() * radius,
+                            c.y + angle.sin() * radius,
+                        )
+                    })
+                    .collect(),
+                Stroke::new(1.3, color),
+            ));
+        }
+    }
+}
