@@ -769,6 +769,14 @@ impl PowerModeApp {
     /// apply_mode_inner with the automation reason recorded first — the
     /// manual path is deliberately NOT taken here.
     fn process_automation_event(&mut self, settled: crate::appautomate::SettledForeground) {
+        // Transitions are rare by design (settled process changes only), so
+        // one trace line per event is diagnostic value without log noise:
+        // the difference between "monitor never reported" and "rule did
+        // not match" is exactly the split support needs.
+        crate::logging::log_line(&format!(
+            "automation: settled foreground {:?} (enabled={})",
+            settled.process, self.store.config.automation.enabled
+        ));
         if !self.store.config.automation.enabled {
             return;
         }
