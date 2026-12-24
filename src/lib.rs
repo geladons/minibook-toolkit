@@ -12,6 +12,7 @@ pub mod fanctl;
 pub mod fonts;
 pub mod hooks;
 pub mod hotkeys;
+pub mod syscontrol;
 pub mod hwclient;
 pub mod hwcore;
 pub mod hwproto;
