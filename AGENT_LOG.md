@@ -1128,3 +1128,7 @@ Single-UAC consolidated round completed end-to-end for the first time (harness-d
 **Fixes shipped for round 4:**
 - ecproto: young transactions are spin-polled (~15-30 us effective cadence through the ioctl) for the first 8 ms — twice the slowest healthy response — then back off to 500 us sleeps for the deadline tail; write pacing unchanged (IBF-gated). 279/279 tests green.
 - validation probe: fan engage retried up to 3 bounded attempts (4 s apart), mirroring real client behavior under a lossy EC; every attempt logged.
+
+## Round 4 — FULL VALIDATION COMPLETE (2026-12-24)
+
+Everything green. EC matrices 18/18 after spin-poll fix (theft-race mechanism confirmed by outcome). E2 raw stats 15/15 fan_duty med 977us. Negative probe re-confirmed. Pass1: RAPL conflict refusal live + FULL FAN CONTROL CYCLE — takeover with ours-marker, manual-bit verified, bounded ramp 46→37 duty one step/sec, RPM physically followed 2976→2595, 8s sustained, clean user release. Pass2: RAPL write/readback/restore re-validated; fan re-engage hit a REAL foreign/firmware override ~1-2s in — fail-closed defense fired exactly as designed, verified automatic restored. Service SCM lifecycle fully validated (install→RUNNING→controlled stop→uninstall exit 0). Machine verified clean. Written verdict: docs/HW_VALIDATION_VERDICT.md.
