@@ -55,6 +55,11 @@ enum BackendEvent {
         /// detail or the honest failure. A RAPL failure never fails the mode
         /// switch itself — the power scheme is the primary product behavior.
         rapl: Option<Result<String, String>>,
+        /// Per-mode fan intent assertion riding the same atomic switch.
+        /// `None` means no fan control is configured in any mode; `Some`
+        /// carries the service's verified detail or the honest failure.
+        /// Like RAPL, a fan failure never fails the mode switch itself.
+        fan: Option<Result<String, String>>,
     },
     /// Standalone RAPL apply outside a mode switch: the startup enforcement
     /// that re-asserts the configured per-mode profile after a reboot or
@@ -181,6 +186,10 @@ enum BackendEvent {
     /// a periodic background poll while hidden.
     HwSnapshotFinished {
         result: Result<HwUiSnapshot, String>,
+        /// SCM deployment truth detected in the same worker: the pipe answer
+        /// is the operational truth and the service state is the deployment
+        /// truth; rendering both is what makes degradation honest.
+        setup: crate::hwsetup::ServiceSetupState,
     },
     /// Fan mode apply completed: carries the verified service detail or the
     /// honest refusal/failure text.
@@ -190,6 +199,16 @@ enum BackendEvent {
     },
     /// Supervised fan recovery completed.
     HwRecoveryFinished {
+        result: Result<String, String>,
+    },
+    /// Elevated service deploy/remove completed. The result text is already
+    /// end-state-verified inside hwsetup; the UI additionally refreshes the
+    /// snapshot afterwards because the operational truth is the pipe.
+    HwSetupOpFinished {
+        result: Result<String, String>,
+    },
+    /// Reset-to-stock RAPL operation completed.
+    HwRaplResetFinished {
         result: Result<String, String>,
     },
 }
@@ -271,6 +290,14 @@ pub struct PowerModeApp {
     pub(crate) hw_snapshot: Option<HwUiSnapshot>,
     pub(crate) hw_snapshot_error: Option<String>,
     pub(crate) hw_snapshot_loading: bool,
+    /// SCM deployment truth: whether the service binary exists, the service
+    /// is installed, and whether it runs. Refreshed together with every
+    /// snapshot query — cheap, unprivileged, and never a poll of its own.
+    pub(crate) hw_setup_state: Option<crate::hwsetup::ServiceSetupState>,
+    pub(crate) hw_setup_op_in_progress: bool,
+    pub(crate) hw_setup_op_result: Option<Result<String, String>>,
+    pub(crate) hw_rapl_reset_in_progress: bool,
+    pub(crate) hw_rapl_reset_result: Option<Result<String, String>>,
     pub(crate) hw_fan_apply_in_progress: bool,
     pub(crate) hw_fan_apply_result: Option<(crate::config::FanModeConfig, Result<String, String>)>,
     hw_recovery_in_progress: bool,
@@ -446,7 +473,7 @@ impl PowerModeApp {
 
         let config_file_stamp = config_stamp(store.path());
         let rapl_startup_pending = store.config.hardware.rapl_control_enabled
-            || store.config.hardware.fan_mode != crate::config::FanModeConfig::Auto;
+            || store.config.hardware.any_fan_control();
 
         let mut app = Self {
             widget: WidgetState::new(store.config.show_widget),
@@ -480,6 +507,11 @@ impl PowerModeApp {
             hw_snapshot: None,
             hw_snapshot_error: None,
             hw_snapshot_loading: false,
+            hw_setup_state: None,
+            hw_setup_op_in_progress: false,
+            hw_setup_op_result: None,
+            hw_rapl_reset_in_progress: false,
+            hw_rapl_reset_result: None,
             hw_fan_apply_in_progress: false,
             hw_fan_apply_result: None,
             hw_recovery_in_progress: false,
@@ -657,6 +689,20 @@ impl PowerModeApp {
             } else {
                 None
             };
+            // Fan ownership is part of the same atomic mode switch: the
+            // per-mode intent (including Auto-as-release) is asserted right
+            // after the power limits, in the same worker, before the single
+            // completion report. Independent of the RAPL master enable —
+            // the features are separately opt-in. Like RAPL, it only runs
+            // when the scheme switch actually engaged.
+            let fan = if result.is_ok() && hardware.any_fan_control() {
+                Some(
+                    crate::hwclient::set_fan_mode(hardware.fan_for(mode).to_wire())
+                        .map_err(|error| error.to_string()),
+                )
+            } else {
+                None
+            };
             let elapsed = started.elapsed();
             let energy_saver = match (result.is_ok(), early_report, es_preference) {
                 (true, report, _) => report,
@@ -678,6 +724,7 @@ impl PowerModeApp {
                 elapsed,
                 energy_saver,
                 rapl,
+                fan,
             });
             egui_ctx.request_repaint();
         });
@@ -749,13 +796,18 @@ impl PowerModeApp {
                 }
                 // Fan startup enforcement rides the same one-shot worker:
                 // the service deliberately does not remember user intent
-                // across restarts, so the UI-side owner re-asserts it. Auto
-                // needs no IPC — firmware automatic is already the end state.
-                if hardware.fan_mode != crate::config::FanModeConfig::Auto {
-                    let result = crate::hwclient::set_fan_mode(hardware.fan_mode.to_wire())
+                // across restarts, so the UI-side owner re-asserts it. The
+                // current mode's intent is sent even when it is Auto whenever
+                // any mode carries fan control at all: a previous session may
+                // have ended while owning manual control, and Auto is then
+                // the release the user means. With every mode on Auto no fan
+                // IPC ever happens — the feature is fully off.
+                if hardware.any_fan_control() {
+                    let fan_mode = hardware.fan_for(mode);
+                    let result = crate::hwclient::set_fan_mode(fan_mode.to_wire())
                         .map_err(|error| error.to_string());
                     let _ = tx.send(BackendEvent::HwFanApplyFinished {
-                        mode: hardware.fan_mode,
+                        mode: fan_mode,
                         result,
                     });
                     reported = true;
@@ -789,7 +841,8 @@ impl PowerModeApp {
                     let fan = crate::hwclient::fan_state().map_err(|error| error.to_string())?;
                     Ok(HwUiSnapshot { capabilities, fan })
                 })();
-                let _ = tx.send(BackendEvent::HwSnapshotFinished { result });
+                let setup = crate::hwsetup::detect_setup_state();
+                let _ = tx.send(BackendEvent::HwSnapshotFinished { result, setup });
                 egui_ctx.request_repaint();
             });
         if let Err(err) = spawn_result {
@@ -798,16 +851,80 @@ impl PowerModeApp {
         }
     }
 
+    /// Deploy or remove the hardware service behind one user-consented UAC
+    /// elevation. ShellExecute blocks behind consent, so the whole operation
+    /// lives on a worker; completion refreshes the snapshot because the
+    /// operational truth (the pipe) is what the controls degrade on.
+    pub(crate) fn hw_setup_op(&mut self, deploy: bool) {
+        if self.hw_setup_op_in_progress {
+            return;
+        }
+        self.hw_setup_op_in_progress = true;
+        self.hw_setup_op_result = None;
+        crate::logging::log_line(&format!(
+            "hardware service {} requested from settings",
+            if deploy { "deploy" } else { "removal" }
+        ));
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-hw-setup".to_owned())
+            .spawn(move || {
+                let result = if deploy {
+                    crate::hwsetup::deploy_with_elevation()
+                } else {
+                    crate::hwsetup::remove_with_elevation()
+                };
+                let _ = tx.send(BackendEvent::HwSetupOpFinished { result });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.hw_setup_op_in_progress = false;
+            crate::logging::log_line(&format!("hw setup worker spawn failed: {err}"));
+        }
+    }
+
+    /// Reset the machine's power limits to the captured stock baseline. This
+    /// is the user's explicit undo for every RAPL write power-mode has ever
+    /// made; the service verifies the readback either way.
+    pub(crate) fn reset_rapl_to_stock(&mut self) {
+        if self.hw_rapl_reset_in_progress {
+            return;
+        }
+        self.hw_rapl_reset_in_progress = true;
+        self.hw_rapl_reset_result = None;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("power-mode-rapl-reset".to_owned())
+            .spawn(move || {
+                let result = crate::hwclient::reset_rapl_to_stock()
+                    .map_err(|error| error.to_string());
+                let _ = tx.send(BackendEvent::HwRaplResetFinished { result });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.hw_rapl_reset_in_progress = false;
+            crate::logging::log_line(&format!("rapl reset worker spawn failed: {err}"));
+        }
+    }
+
     /// Apply a fan mode through the hardware service and persist the intent.
     /// Persisting happens BEFORE the worker spawns: the intent is the user's
     /// regardless of whether this particular machine accepts it right now,
     /// and startup enforcement re-asserts it next session either way.
-    pub(crate) fn apply_fan_mode(&mut self, mode: crate::config::FanModeConfig) {
-        if self.hw_fan_apply_in_progress {
+    /// Persist one power-mode's fan intent. The atomic enforcement happens
+    /// at mode switches and startup like every per-mode hardware setting;
+    /// additionally, when the edited mode IS the currently effective one,
+    /// the new intent applies immediately so the click is never a dead
+    /// promise. Editing a non-current mode is pure config — correctly,
+    /// because its hardware expression belongs to its own mode switch.
+    pub(crate) fn apply_fan_mode(&mut self, mode: Mode, fan_mode: crate::config::FanModeConfig) {
+        *self.store.config.hardware.fan_mut(mode) = fan_mode;
+        self.save_config();
+        if self.effective_mode != Some(mode) || self.hw_fan_apply_in_progress {
             return;
         }
-        self.store.config.hardware.fan_mode = mode;
-        self.save_config();
         self.hw_fan_apply_in_progress = true;
         self.hw_fan_apply_result = None;
         let tx = self.backend_tx.clone();
@@ -815,9 +932,9 @@ impl PowerModeApp {
         let spawn_result = thread::Builder::new()
             .name("power-mode-fan-apply".to_owned())
             .spawn(move || {
-                let result = crate::hwclient::set_fan_mode(mode.to_wire())
+                let result = crate::hwclient::set_fan_mode(fan_mode.to_wire())
                     .map_err(|error| error.to_string());
-                let _ = tx.send(BackendEvent::HwFanApplyFinished { mode, result });
+                let _ = tx.send(BackendEvent::HwFanApplyFinished { mode: fan_mode, result });
                 egui_ctx.request_repaint();
             });
         if let Err(err) = spawn_result {
@@ -923,6 +1040,7 @@ impl PowerModeApp {
                 elapsed,
                 energy_saver,
                 rapl,
+                fan,
             } => {
                 self.switch_in_progress = false;
                 if self.switching_to == Some(mode) && self.queued_mode.is_none() {
@@ -964,6 +1082,21 @@ impl PowerModeApp {
                                         "rapl per-mode apply for {mode} failed: {error}"
                                     ));
                                     message.push_str(&format!("; RAPL: {error}"));
+                                }
+                            }
+                        }
+                        if let Some(fan_result) = fan {
+                            match fan_result {
+                                Ok(detail) => {
+                                    crate::logging::log_line(&format!(
+                                        "fan per-mode apply for {mode}: {detail}"
+                                    ));
+                                }
+                                Err(error) => {
+                                    crate::logging::log_line(&format!(
+                                        "fan per-mode apply for {mode} failed/refused: {error}"
+                                    ));
+                                    message.push_str(&format!("; fan: {error}"));
                                 }
                             }
                         }
@@ -1766,8 +1899,9 @@ impl PowerModeApp {
                     }
                 }
             }
-            BackendEvent::HwSnapshotFinished { result } => {
+            BackendEvent::HwSnapshotFinished { result, setup } => {
                 self.hw_snapshot_loading = false;
+                self.hw_setup_state = Some(setup);
                 match result {
                     Ok(snapshot) => {
                         self.hw_snapshot = Some(snapshot);
@@ -1778,6 +1912,30 @@ impl PowerModeApp {
                         self.hw_snapshot_error = Some(error);
                     }
                 }
+            }
+            BackendEvent::HwSetupOpFinished { result } => {
+                self.hw_setup_op_in_progress = false;
+                match &result {
+                    Ok(detail) => crate::logging::log_line(&format!("hw service setup op: {detail}")),
+                    Err(error) => crate::logging::log_line(&format!(
+                        "hw service setup op failed/incomplete: {error}"
+                    )),
+                }
+                self.hw_setup_op_result = Some(result);
+                // End-state truth refresh: the deployment changed exactly
+                // what the snapshot and the degradation logic render.
+                self.request_hw_snapshot();
+            }
+            BackendEvent::HwRaplResetFinished { result } => {
+                self.hw_rapl_reset_in_progress = false;
+                match &result {
+                    Ok(detail) => crate::logging::log_line(&format!("rapl reset to stock: {detail}")),
+                    Err(error) => crate::logging::log_line(&format!(
+                        "rapl reset to stock failed/refused: {error}"
+                    )),
+                }
+                self.hw_rapl_reset_result = Some(result);
+                self.request_hw_snapshot();
             }
             BackendEvent::HwFanApplyFinished { mode, result } => {
                 self.hw_fan_apply_in_progress = false;
@@ -3055,8 +3213,8 @@ impl PowerModeApp {
                 }
                 self.save_config();
             }
-            SettingsAction::SetFanMode(mode) => {
-                self.apply_fan_mode(mode);
+            SettingsAction::SetFanMode(mode, fan_mode) => {
+                self.apply_fan_mode(mode, fan_mode);
             }
             SettingsAction::SetRaplControlEnabled(enabled) => {
                 self.store.config.hardware.rapl_control_enabled = enabled;
@@ -3108,6 +3266,23 @@ impl PowerModeApp {
             }
             SettingsAction::ClickSupervisedRecovery => {
                 self.click_supervised_recovery();
+            }
+            SettingsAction::DeployHwService => {
+                self.hw_setup_op(true);
+            }
+            SettingsAction::RemoveHwService => {
+                self.hw_setup_op(false);
+            }
+            SettingsAction::ResetRaplToStock => {
+                self.reset_rapl_to_stock();
+            }
+            SettingsAction::ResetRaplProfileDefaults(mode) => {
+                let defaults = crate::config::HardwareConfig::default();
+                *self.store.config.hardware.profile_mut(mode) = defaults.profile_for(mode);
+                self.save_config();
+                crate::logging::log_line(&format!(
+                    "rapl profile for {mode} reset to product defaults via settings"
+                ));
             }
         }
     }

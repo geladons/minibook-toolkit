@@ -1276,28 +1276,109 @@ impl PowerModeApp {
             self.settings_actions.push(SettingsAction::RequestHwSnapshot);
         }
 
-        // --- service reachability -----------------------------------------
-        let reachable = self.hw_snapshot.is_some();
-        let status_text = if reachable {
+        // --- service deployment card --------------------------------------
+        // Two truths are rendered separately because they mean different
+        // things: the SCM deployment state (installed? running?) and the
+        // operational pipe reachability. Controls degrade on BOTH, per the
+        // pure policy in hwsetup.
+        subheading(ui, strings.settings_hw_service_header);
+        let pipe_reachable = self.hw_snapshot.is_some();
+        let setup_state = self.hw_setup_state.clone();
+        let state_text = match &setup_state {
+            Some(state) => state.to_string(),
+            None => "…".to_owned(),
+        };
+        let pipe_text = if pipe_reachable {
             strings.settings_hw_service_present.to_owned()
         } else if let Some(error) = &self.hw_snapshot_error {
             format!("{} ({error})", strings.settings_hw_service_unreachable)
         } else {
             strings.settings_hw_service_unreachable.to_owned()
         };
-        ui.label(
-            egui::RichText::new(status_text)
-                .size(11.0)
-                .color(if reachable {
-                    Color32::from_rgb(126, 200, 132)
-                } else {
-                    theme::text_secondary()
-                }),
-        );
-        if ui.button("↻").clicked() {
-            self.settings_actions.push(SettingsAction::RequestHwSnapshot);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{state_text} · {pipe_text}"))
+                    .size(11.0)
+                    .color(if pipe_reachable {
+                        Color32::from_rgb(126, 200, 132)
+                    } else {
+                        theme::text_secondary()
+                    }),
+            );
+            if ui.button("↻").clicked() {
+                self.settings_actions.push(SettingsAction::RequestHwSnapshot);
+            }
+        });
+
+        // BinaryMissing is a deployment fact the user cannot fix from here —
+        // render it as an explanation, never as a button.
+        if matches!(setup_state, Some(crate::hwsetup::ServiceSetupState::BinaryMissing)) {
+            ui.label(
+                egui::RichText::new(strings.settings_hw_binary_missing)
+                    .size(10.0)
+                    .color(Color32::from_rgb(235, 120, 90)),
+            );
         }
-        ui.add_space(8.0);
+
+        // Action row: exactly what hwsetup's pure policy offers, never more.
+        if self.hw_setup_op_in_progress {
+            caption(ui, strings.settings_hw_working);
+        } else {
+            match setup_state.as_ref().map(crate::hwsetup::offered_action) {
+                Some(crate::hwsetup::SetupAction::Deploy) => {
+                    ui.horizontal(|ui| {
+                        if ui.button(strings.settings_hw_deploy_button).clicked() {
+                            self.settings_actions.push(SettingsAction::DeployHwService);
+                        }
+                        // A stopped-but-installed service may also be removed
+                        // directly — partial deployments must not require a
+                        // start-then-remove roundtrip.
+                        if matches!(setup_state, Some(crate::hwsetup::ServiceSetupState::Stopped))
+                            && ui.small_button(strings.settings_hw_remove_button).clicked()
+                        {
+                            self.settings_actions.push(SettingsAction::RemoveHwService);
+                        }
+                    });
+                    caption(ui, strings.settings_hw_deploy_consent);
+                }
+                Some(crate::hwsetup::SetupAction::RemoveOnly) => {
+                    if ui.button(strings.settings_hw_remove_button).clicked() {
+                        self.settings_actions.push(SettingsAction::RemoveHwService);
+                    }
+                    caption(ui, strings.settings_hw_remove_consent);
+                }
+                _ => {}
+            }
+        }
+        if let Some(result) = &self.hw_setup_op_result {
+            let (text, ok) = match result {
+                Ok(detail) => (detail.clone(), true),
+                Err(error) => (error.clone(), false),
+            };
+            ui.label(
+                egui::RichText::new(ellipsize_str(&text, 130))
+                    .size(10.0)
+                    .color(if ok {
+                        theme::text_secondary()
+                    } else {
+                        Color32::from_rgb(235, 120, 90)
+                    }),
+            );
+        }
+        ui.add_space(6.0);
+
+        // Degradation truth for everything below: both halves must hold.
+        let controls_on = setup_state
+            .as_ref()
+            .is_some_and(|state| crate::hwsetup::controls_enabled(state, pipe_reachable));
+        if !controls_on {
+            ui.label(
+                egui::RichText::new(strings.settings_hw_controls_inactive)
+                    .size(10.0)
+                    .color(theme::text_faint()),
+            );
+            ui.add_space(4.0);
+        }
 
         // --- fan control ----------------------------------------------------
         subheading(ui, strings.settings_hw_fan_header);
@@ -1316,14 +1397,39 @@ impl PowerModeApp {
             (crate::config::FanModeConfig::Balanced, strings.fan_mode_balanced),
             (crate::config::FanModeConfig::Performance, strings.fan_mode_performance),
         ];
-        let current = self.store.config.hardware.fan_mode;
-        ui.horizontal(|ui| {
-            for (mode, label) in fan_modes {
-                if ui.selectable_label(current == mode, label).clicked() && current != mode {
-                    self.settings_actions.push(SettingsAction::SetFanMode(mode));
-                }
+        // Per-mode fan intent: each power-mode carries its own fan mode,
+        // applied atomically at every mode switch and re-asserted at startup.
+        // Editing the currently active power-mode additionally applies right
+        // now (the app layer decides; the UI just records intent).
+        ui.add_enabled_ui(controls_on, |ui| {
+            for power_mode in Mode::ALL {
+                let mode_name = match power_mode {
+                    Mode::Eco => strings.mode_eco,
+                    Mode::Normal => strings.mode_normal,
+                    Mode::Max => strings.mode_max,
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(mode_name)
+                            .size(11.0)
+                            .color(theme::text_secondary()),
+                    );
+                    let current = self.store.config.hardware.fan_for(power_mode);
+                    for (fan_mode, label) in fan_modes {
+                        if ui.selectable_label(current == fan_mode, label).clicked() && current != fan_mode {
+                            self.settings_actions.push(SettingsAction::SetFanMode(power_mode, fan_mode));
+                        }
+                    }
+                });
             }
         });
+        // Platform contention semantics: validated live in round 4 — the
+        // protection chain releases rather than fighting foreign writes.
+        ui.label(
+            egui::RichText::new(strings.settings_hw_fan_contention)
+                .size(9.5)
+                .color(theme::text_faint()),
+        );
         // Apply outcome reporting: verified detail or honest failure, never
         // silent either way.
         if self.hw_fan_apply_in_progress {
@@ -1402,15 +1508,30 @@ impl PowerModeApp {
 
         // --- RAPL power limits ------------------------------------------------
         subheading(ui, strings.settings_hw_rapl_header);
-        let mut rapl_enabled = self.store.config.hardware.rapl_control_enabled;
-        if ui
-            .checkbox(&mut rapl_enabled, strings.settings_hw_rapl_enable)
-            .changed()
-        {
-            self.settings_actions
-                .push(SettingsAction::SetRaplControlEnabled(rapl_enabled));
-        }
+        ui.add_enabled_ui(controls_on, |ui| {
+            let mut rapl_enabled = self.store.config.hardware.rapl_control_enabled;
+            if ui
+                .checkbox(&mut rapl_enabled, strings.settings_hw_rapl_enable)
+                .changed()
+            {
+                self.settings_actions
+                    .push(SettingsAction::SetRaplControlEnabled(rapl_enabled));
+            }
+        });
         caption(ui, strings.settings_hw_rapl_note);
+        // Live conflict honesty: validated refusal semantics deserve a
+        // visible indicator, not just an error after the fact.
+        if self
+            .hw_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.capabilities.throttlestop_active)
+        {
+            ui.label(
+                egui::RichText::new(strings.settings_hw_ts_conflict)
+                    .size(10.0)
+                    .color(Color32::from_rgb(235, 175, 90)),
+            );
+        }
         ui.add_space(4.0);
 
         for mode in Mode::ALL {
@@ -1470,7 +1591,47 @@ impl PowerModeApp {
                 self.settings_actions
                     .push(SettingsAction::SetRaplProfile(mode, profile));
             }
+            // Per-mode sane-defaults restore: pure config operation, visibly
+            // separate from any hardware write.
+            if ui
+                .small_button(strings.settings_hw_rapl_defaults)
+                .clicked()
+            {
+                self.settings_actions
+                    .push(SettingsAction::ResetRaplProfileDefaults(mode));
+            }
             ui.add_space(4.0);
+        }
+
+        // --- explicit stock reset -------------------------------------------
+        // The user's undo for every limit write power-mode has ever made.
+        // Distinct from profile editing: this is a hardware operation right
+        // now, verified by the service's own readback chain.
+        ui.add_space(4.0);
+        ui.add_enabled_ui(controls_on, |ui| {
+            if ui
+                .button(strings.settings_hw_rapl_reset_stock)
+                .clicked()
+            {
+                self.settings_actions.push(SettingsAction::ResetRaplToStock);
+            }
+        });
+        if self.hw_rapl_reset_in_progress {
+            caption(ui, strings.settings_hw_fan_applying);
+        } else if let Some(result) = &self.hw_rapl_reset_result {
+            let (text, ok) = match result {
+                Ok(detail) => (format!("{} — {detail}", strings.settings_hw_fan_applied), true),
+                Err(error) => (format!("{} — {error}", strings.settings_hw_fan_failed), false),
+            };
+            ui.label(
+                egui::RichText::new(ellipsize_str(&text, 130))
+                    .size(10.0)
+                    .color(if ok {
+                        theme::text_secondary()
+                    } else {
+                        Color32::from_rgb(235, 120, 90)
+                    }),
+            );
         }
     }
 
@@ -1575,7 +1736,8 @@ impl PowerModeApp {
 /// touches windows, workers or tray state outside the settings viewport.
 #[derive(Debug, Clone)]
 pub enum SettingsAction {
-    SetFanMode(crate::config::FanModeConfig),
+    /// Per-mode fan intent: which power-mode, which fan mode for it.
+    SetFanMode(Mode, crate::config::FanModeConfig),
     SetRaplControlEnabled(bool),
     SetRaplProfile(Mode, crate::config::RaplProfileConfig),
     /// Explicit hardware-service snapshot refresh trigger (section visit,
@@ -1583,6 +1745,16 @@ pub enum SettingsAction {
     RequestHwSnapshot,
     /// One click of the two-click supervised recovery confirmation flow.
     ClickSupervisedRecovery,
+    /// User-consented hardware service deployment (one UAC prompt inside).
+    DeployHwService,
+    /// User-consented hardware service removal (one UAC prompt inside).
+    RemoveHwService,
+    /// Explicit reset of machine power limits to the captured stock baseline.
+    ResetRaplToStock,
+    /// Restore one mode's profile fields to the product's sane defaults.
+    /// Pure config operation — no hardware traffic of its own; the new
+    /// values apply at the next mode switch like any other edit.
+    ResetRaplProfileDefaults(Mode),
     SetLanguage(crate::config::Language),
     SetEsPreference(Mode, EnergySaverPreference),
     SetBrightness(Mode, Option<u32>),

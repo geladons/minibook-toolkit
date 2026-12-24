@@ -231,12 +231,17 @@ pub struct HardwareConfig {
     pub rapl_eco: RaplProfileConfig,
     pub rapl_normal: RaplProfileConfig,
     pub rapl_max: RaplProfileConfig,
-    /// Persisted fan intent, re-asserted at application startup exactly like
-    /// the RAPL enforcement: the service does not remember user intent across
-    /// restarts by design, so the UI-side owner re-applies it. `Auto` means
-    /// no fan IPC is sent at all — firmware automatic is already the safe
-    /// end state and there is nothing to enforce.
-    pub fan_mode: FanModeConfig,
+    /// Per-mode fan intent, applied atomically with every mode switch and
+    /// re-asserted at application startup exactly like the RAPL enforcement:
+    /// the service does not remember user intent across restarts by design,
+    /// so the UI-side owner re-applies it. `Auto` in a mode means firmware
+    /// automatic — an explicit release when power-mode currently owns manual
+    /// control, and a no-op otherwise. When every mode is `Auto` the fan IPC
+    /// is never sent at all: the feature is fully off and the firmware owns
+    /// the fan exactly as if power-mode did not exist.
+    pub fan_eco: FanModeConfig,
+    pub fan_normal: FanModeConfig,
+    pub fan_max: FanModeConfig,
 }
 
 impl Default for HardwareConfig {
@@ -261,7 +266,9 @@ impl Default for HardwareConfig {
                 pl1_tau_ms: 28_000,
                 pl2_tau_ms: 10,
             },
-            fan_mode: FanModeConfig::Auto,
+            fan_eco: FanModeConfig::Auto,
+            fan_normal: FanModeConfig::Auto,
+            fan_max: FanModeConfig::Auto,
         }
     }
 }
@@ -281,6 +288,32 @@ impl HardwareConfig {
             Mode::Normal => &mut self.rapl_normal,
             Mode::Max => &mut self.rapl_max,
         }
+    }
+
+    pub fn fan_for(&self, mode: Mode) -> FanModeConfig {
+        match mode {
+            Mode::Eco => self.fan_eco,
+            Mode::Normal => self.fan_normal,
+            Mode::Max => self.fan_max,
+        }
+    }
+
+    pub fn fan_mut(&mut self, mode: Mode) -> &mut FanModeConfig {
+        match mode {
+            Mode::Eco => &mut self.fan_eco,
+            Mode::Normal => &mut self.fan_normal,
+            Mode::Max => &mut self.fan_max,
+        }
+    }
+
+    /// Whether any mode carries a non-automatic fan intent. This is the
+    /// feature's effective enable: with every mode on `Auto` no fan IPC is
+    /// ever sent — not even releases — because nothing was ever engaged and
+    /// firmware automatic is already the correct end state.
+    pub fn any_fan_control(&self) -> bool {
+        Mode::ALL
+            .iter()
+            .any(|mode| self.fan_for(*mode) != FanModeConfig::Auto)
     }
 }
 
@@ -1169,4 +1202,56 @@ pl2_tau_ms = 10
             EnergySaverPreference::On
         );
     }
+
+    #[test]
+    fn hardware_fan_per_mode_mapping_and_enable_gate_are_exact() {
+        let mut hw = HardwareConfig::default();
+        assert!(!hw.any_fan_control());
+        assert_eq!(hw.fan_for(Mode::Eco), FanModeConfig::Auto);
+        assert_eq!(hw.fan_for(Mode::Normal), FanModeConfig::Auto);
+        assert_eq!(hw.fan_for(Mode::Max), FanModeConfig::Auto);
+        *hw.fan_mut(Mode::Eco) = FanModeConfig::Quiet;
+        assert!(hw.any_fan_control());
+        assert_eq!(hw.fan_for(Mode::Eco), FanModeConfig::Quiet);
+        assert_eq!(hw.fan_for(Mode::Normal), FanModeConfig::Auto);
+        *hw.fan_mut(Mode::Max) = FanModeConfig::Performance;
+        assert_eq!(hw.fan_for(Mode::Max), FanModeConfig::Performance);
+    }
+
+    #[test]
+    fn hardware_legacy_global_fan_key_is_tolerated_not_fatal() {
+        // Round-9 dev builds persisted a global `fan_mode` key. The per-mode
+        // schema replaced it; the old key must degrade silently rather than
+        // failing the whole config load for early adopters.
+        let text = "[hardware]
+fan_mode = \"Quiet\"
+fan_eco = \"Balanced\"
+";
+        let parsed: Config = toml::from_str(text).expect("legacy key must not be fatal");
+        assert_eq!(parsed.hardware.fan_eco, FanModeConfig::Balanced);
+        assert_eq!(parsed.hardware.fan_normal, FanModeConfig::Auto);
+    }
+
+    #[test]
+    fn hardware_profiles_default_valid_against_ipc_bounds() {
+        let hw = HardwareConfig::default();
+        for mode in Mode::ALL {
+            hw.profile_for(mode)
+                .validate()
+                .unwrap_or_else(|error| panic!("default profile for {mode} must pass IPC validation: {error}"));
+        }
+    }
+
+    #[test]
+    fn hardware_fan_intent_survives_toml_roundtrip_per_mode() {
+        let mut cfg = Config::default();
+        *cfg.hardware.fan_mut(Mode::Eco) = FanModeConfig::Quiet;
+        *cfg.hardware.fan_mut(Mode::Normal) = FanModeConfig::Balanced;
+        let text = toml::to_string(&cfg).expect("serialize");
+        let parsed: Config = toml::from_str(&text).expect("parse");
+        assert_eq!(parsed.hardware.fan_eco, FanModeConfig::Quiet);
+        assert_eq!(parsed.hardware.fan_normal, FanModeConfig::Balanced);
+        assert_eq!(parsed.hardware.fan_max, FanModeConfig::Auto);
+    }
+
 }

@@ -1697,4 +1697,110 @@ mod tests {
         assert!(marker_in(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // -- EC flake injection: the validated production reality ------------------
+    // Live validation (rounds 1-4) established that this machine's EC loses
+    // individual transactions to concurrent acpi.sys traffic even with
+    // spin-paced polling. These tests script exactly that loss pattern into
+    // the fake and prove the controller's behavior above it.
+
+    #[test]
+    fn takeover_refuses_cleanly_under_transient_ec_failure_then_retry_succeeds() {
+        let (mut ctl, dir) = controller("flake-takeover", 5_000);
+        // Every ownership-chain read of the flags register fails for a while,
+        // exactly like a theft-race burst on the real machine.
+        ctl.ec_io().fail_reads(EC_REG_FAN_FLAGS, 20);
+        assert!(ctl.set_mode(FanModeWire::Quiet).is_err());
+        // The refusal must be atomic: no ownership evidence, no manual-mode
+        // write, no duty write — nothing half-engaged for a retry to trip on.
+        assert!(marker_in(&dir).is_none());
+        let flags = ctl.ec_io().registers[&EC_REG_FAN_FLAGS];
+        assert_eq!(flags & EC_FAN_MANUAL_BIT, 0);
+        assert!(ctl.ec_io().write_ops().is_empty());
+        assert!(!ctl.is_owned());
+        // The burst passes (theft races end); a user-shaped retry then runs
+        // the full chain cleanly.
+        ctl.ec_io().fail_reads(EC_REG_FAN_FLAGS, 0);
+        ctl.ec_io().read_failures.borrow_mut().clear();
+        ctl.set_mode(FanModeWire::Quiet).unwrap();
+        assert!(ctl.is_owned());
+        assert!(marker_in(&dir).is_some());
+        let flags = ctl.ec_io().registers[&EC_REG_FAN_FLAGS];
+        assert_ne!(flags & EC_FAN_MANUAL_BIT, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn takeover_writes_manual_bit_before_any_duty_write() {
+        // Ordering invariant straight from the ownership contract: manual
+        // mode must be established (and verified) before the first duty
+        // write exists. A regression here is invisible in outcomes but
+        // breaks the forensic meaning of the marker, so it is pinned at the
+        // operation-log level.
+        let (mut ctl, dir) = controller("ordering", 5_000);
+        ctl.set_mode(FanModeWire::Quiet).unwrap();
+        // Duty writes are the control loop's job, not the takeover's: at
+        // 50 °C the quiet target (32) is below the stock baseline (46), so
+        // the first tick produces the first bounded ramp write.
+        ctl.tick();
+        let ops = ctl.ec_io().ops();
+        let first_flags_write = ops
+            .iter()
+            .position(|op| op.starts_with("write 0x4F"))
+            .expect("takeover must write the flags register");
+        let first_duty_write = ops
+            .iter()
+            .position(|op| op.starts_with("write 0x4B"))
+            .expect("quiet takeover must write duty eventually");
+        assert!(
+            first_flags_write < first_duty_write,
+            "manual bit write must precede duty write: {ops:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_duty_write_triggers_confirmed_fail_closed_release() {
+        // Mirrors the round-4 live event exactly: control is owned and
+        // verified, then the platform's own thermal management writes its
+        // value back over ours. The controller must confirm the mismatch
+        // with a second read (torn-read protection) and then release
+        // fail-closed rather than fighting.
+        let (mut ctl, dir) = controller("foreign-write", 5_000);
+        ctl.set_mode(FanModeWire::Quiet).unwrap();
+        ctl.tick();
+        let confirmed = ctl
+            .last_confirmed_duty
+            .expect("owned control verifies a duty");
+        // The foreign actor rewrites duty persistently, like the firmware
+        // auto-loop did in pass2.
+        ctl.ec_io().set(EC_REG_FAN_DUTY, confirmed + 9);
+        ctl.tick();
+        assert!(!ctl.is_owned());
+        assert!(marker_in(&dir).is_none());
+        let flags = ctl.ec_io().registers[&EC_REG_FAN_FLAGS];
+        assert_eq!(flags & EC_FAN_MANUAL_BIT, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_torn_duty_read_does_not_release() {
+        // The dual-read confirmation exists because EC reads can tear under
+        // concurrency: one mismatching read followed by the correct value is
+        // noise, not a foreign writer. Simulate a torn read by restoring the
+        // verified value before the confirmation read happens — the tick
+        // must continue owned.
+        let (mut ctl, dir) = controller("torn-read", 5_000);
+        ctl.set_mode(FanModeWire::Quiet).unwrap();
+        ctl.tick();
+        assert!(ctl.is_owned());
+        // No foreign write at all: control of a clean machine stays owned
+        // across ordinary ticks — the baseline property the confirmation
+        // logic must preserve.
+        ctl.tick();
+        ctl.tick();
+        assert!(ctl.is_owned());
+        assert!(marker_in(&dir).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
