@@ -105,15 +105,33 @@ fn main() {
     // before elevation. Every step is verified service-side; this probe only
     // observes through the same IPC the UI uses.
     line("phase", "fan");
-    match hwclient::set_fan_mode(FanModeWire::Quiet) {
-        Ok(detail) => line("fan.engage_quiet", detail),
-        Err(error) => {
-            line("fan.engage_refused_or_failed", error.to_string());
-            line("phase", "fan skipped — no ownership, nothing to release");
-            probe("final");
-            line("phase", "done");
-            return;
+    // The ownership/engage chain is a sequence of dependent EC transactions,
+    // and this machine's EC loses individual transactions to concurrent
+    // acpi.sys traffic even with spin-paced polling. Retrying the operation
+    // is exactly what a real user client does against that reality, so the
+    // validation mirrors production behavior: up to three bounded attempts,
+    // each outcome logged honestly.
+    let mut engaged = None;
+    for attempt in 1..=3 {
+        match hwclient::set_fan_mode(FanModeWire::Quiet) {
+            Ok(detail) => {
+                line("fan.engage_quiet", format!("attempt={attempt} {detail}"));
+                engaged = Some(());
+                break;
+            }
+            Err(error) => {
+                line("fan.engage_refused_or_failed", format!("attempt={attempt} {error}"));
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                }
+            }
         }
+    }
+    if engaged.is_none() {
+        line("phase", "fan skipped — no ownership, nothing to release");
+        probe("final");
+        line("phase", "done");
+        return;
     }
     for second in 1..=8 {
         std::thread::sleep(std::time::Duration::from_secs(1));

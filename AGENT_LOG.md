@@ -1106,3 +1106,25 @@ Round 3's first firing never completed: the warmup probe hung behind the backend
 ## UAC WAIT MARKER - round 3 retry (2026-12-24)
 
 Waiting for user approval to re-fire the third consolidated round. The first attempt stalled writeless behind the qualification lock convoy and the elevated session died (presumably user-closed after minutes of silence). Corrective changes are in: retry settling pause, bounded qualification cost, bounded harness probes. Nothing was written in the stalled attempt; the machine is clean.
+
+## Round 3 retry — RAPL write path VALIDATED live; service lifecycle validated; EC theft mechanism nailed (2026-12-24)
+
+Single-UAC consolidated round completed end-to-end for the first time (harness-done + round-done markers, controlled stop, machine left clean).
+
+**RAPL write path — first hardware write in project history, fully validated:**
+- apply: PL1 20000 mW/1750 ms, PL2 40000 mW/10 ms written; readback_matches=Some(true) — verified in the MSR itself; stock baseline captured atomically first (rapl-baseline.json persisted)
+- reset: stock semantic fields restored (PL1 tau 28000 ms, PL2 tau 2 ms back), readback verified, ownership evidence cleared
+- post-state confirmed clean: active_mode=None, applied_profile=None
+
+**Service SCM lifecycle — validated:** START_PENDING → pipe ready → probe connected → Status=Running. Startup logging shows millisecond-scale progression (process entry → dispatcher → starting → IPC broker ready within ~10 ms). Controlled stop with correct hardware release lines. The 1053 from rounds 1-2 did not reproduce; root cause never proven but the wedge/startup-amplification fixes removed it.
+
+**EC failure mechanism — nailed to the wall:**
+- Sleep-granularity measurement: thread::sleep(250us) actually wakes at ~660 us median; sleep(550us) at ~1079 us. Sub-millisecond sleep polling cannot go tighter on this machine.
+- Diagnostic matrix (reproduced across two independent rounds): inline single-attempt reads at ~660 us effective cadence succeed 18/18 back-to-back, mutex or not; the ecproto state machine at ~1079 us cadence fails ~90-100% of transactions, mutex or not.
+- E2: timed-out transactions never produce a late output byte (watched 1000 ms); passive noise is zero (no spontaneous OBF/SCI in 2000 ms); healthy responses arrive in 0.4-4 ms.
+- Verdict: response-byte theft race. A concurrent EC consumer (Windows ACPI stack traffic) collects output bytes within roughly a millisecond of production. Poll windows approaching the thief's cadence lose almost always; tighter windows win. Not a slow EC, not cold start, not mutex shape.
+- Also resolved in passing: the ForeignOrUnknownManual observations were failure-driven ownership inference (flags unreadable → fail-closed Foreign), not genuine firmware manual state — inline reads consistently show 0x4F=0x00 (automatic).
+
+**Fixes shipped for round 4:**
+- ecproto: young transactions are spin-polled (~15-30 us effective cadence through the ioctl) for the first 8 ms — twice the slowest healthy response — then back off to 500 us sleeps for the deadline tail; write pacing unchanged (IBF-gated). 279/279 tests green.
+- validation probe: fan engage retried up to 3 bounded attempts (4 s apart), mirroring real client behavior under a lossy EC; every attempt logged.

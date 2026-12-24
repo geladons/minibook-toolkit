@@ -18,13 +18,21 @@ pub const EC_STATUS_OBF: u8 = 0x01;
 pub const EC_STATUS_IBF: u8 = 0x02;
 pub const EC_STATUS_SCI: u8 = 0x20;
 pub const EC_TRANSACTION_TIMEOUT: Duration = Duration::from_millis(500);
-/// Status-poll cadence inside one transaction. This matches the Linux ACPI
-/// EC driver's polling guard (ACPI_EC_UDELAY_POLL = 550 us): live testing on
-/// this machine showed command-byte processing on the order of a millisecond,
-/// and a faster cadence both burns CPU and, more importantly, writes follow-up
-/// bytes before the firmware has finished the previous step often enough to
-/// wedge transactions.
-pub const EC_POLL_INTERVAL: Duration = Duration::from_micros(550);
+/// Coarse status-poll cadence for the tail of an unhealthy transaction. The
+/// young-transaction window is spin-polled (see `EC_SPIN_PHASE`); once a
+/// transaction has outlived every healthy response time observed on this
+/// machine, further tight polling only burns CPU against a byte that the
+/// theft race has almost certainly already taken, so the tail relaxes to a
+/// sleep-based cadence instead.
+pub const EC_POLL_INTERVAL: Duration = Duration::from_micros(500);
+/// Young-transaction spin window. Live measurement on this machine: healthy
+/// EC responses arrive in 0.4-4 ms, response bytes are stolen by concurrent
+/// EC consumers within roughly a millisecond of production, and
+/// thread::sleep cannot poll below a ~650 us median granularity — so the
+/// only polling cadence that reliably beats the theft race is a spin on the
+/// port read itself. 8 ms covers the slowest healthy response twice over
+/// while bounding worst-case spin cost per attempt.
+pub const EC_SPIN_PHASE: Duration = Duration::from_millis(8);
 /// Bounded whole-transaction retry count. The Linux driver restarts a failed
 /// transaction up to five times because interleaving kernel/firmware traffic
 /// and firmware-internal delays make single attempts genuinely lossy; a fresh
@@ -144,11 +152,31 @@ fn ec_transaction_with_timeout<P: EcPortIo>(
             return Ok(());
         }
 
-        // The EC normally answers in microseconds, but host drivers are
-        // allowed hundreds of milliseconds. The poll cadence is deliberately
-        // the same order as the Linux driver's guard time; faster polling
-        // measurably wedges this machine's firmware byte-step processing.
-        std::thread::sleep(EC_POLL_INTERVAL);
+        // Poll pacing is evidence-driven on this machine, and the evidence
+        // inverted the initial design assumption. Live matrix measurements:
+        // inline single-attempt reads polling at an effective ~660 us cadence
+        // succeed 18/18 back-to-back, while this state machine polling at an
+        // effective ~1079 us cadence failed ~90% of transactions — and timed-
+        // out transactions never produce a late output byte even 1000 ms
+        // later. Successful responses always arrive within 0.4-4 ms. The
+        // mechanism is a response-byte theft race: some concurrent EC consumer
+        // (the Windows ACPI stack's own traffic) collects output bytes within
+        // roughly a millisecond of production, so the survival probability of
+        // a response byte collapses as the poll window approaches the thief's
+        // own cadence. Sleep-based polling cannot go tighter: measured on this
+        // machine, thread::sleep(250us) actually wakes at a ~660 us median.
+        // The only sub-theft-window cadence available is a spin on the port
+        // read itself (~15-30 us per iteration through the ioctl). Therefore:
+        // spin while the transaction is young — every healthy response arrives
+        // inside 4 ms, so 8 ms covers it twice over — then back off to coarse
+        // sleeps for the remainder of the deadline to bound worst-case CPU.
+        // Write pacing is not weakened by this: data bytes are still gated on
+        // the hardware-visible IBF state, exactly as before.
+        if start.elapsed() < EC_SPIN_PHASE {
+            std::hint::spin_loop();
+        } else {
+            std::thread::sleep(EC_POLL_INTERVAL);
+        }
     }
 }
 
