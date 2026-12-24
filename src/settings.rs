@@ -1740,6 +1740,16 @@ impl PowerModeApp {
         for verdict in &verdicts {
             render_role_row(ui, verdict, self.lang);
         }
+        // --- clean-install order guide -----------------------------------------
+        // Static curated knowledge: helps users who already downloaded the
+        // official packages themselves. Strictly text — power-mode never
+        // installs or verifies third-party packages (spec boundary).
+        subheading(ui, strings.settings_devices_order_header);
+        ui.label(
+            egui::RichText::new(strings.settings_devices_order_body)
+                .size(10.0)
+                .color(theme::text_secondary()),
+        );
         ui.add_space(8.0);
 
         // --- export ------------------------------------------------------------

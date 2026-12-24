@@ -413,6 +413,8 @@ pub struct Strings {
     pub settings_devices_unsupported: &'static str,
     pub settings_devices_source_link: &'static str,
     pub settings_devices_exporting: &'static str,
+    pub settings_devices_order_header: &'static str,
+    pub settings_devices_order_body: &'static str,
 }
 
 
@@ -911,6 +913,8 @@ pub const EN: Strings = Strings {
     settings_devices_unsupported: "Device health scanning is Windows-specific (WMI/PnP). On Linux use the distribution's own mature tooling — duplicating it is not this product's value.",
     settings_devices_source_link: "official source",
     settings_devices_exporting: "exporting…",
+    settings_devices_order_header: "Install order for a clean setup",
+    settings_devices_order_body: "If you already downloaded official driver packages yourself, install in this order — dependencies flow downward: 1. Intel Chipset INF → 2. Intel Serial IO (touchpad/touchscreen/sensors live behind it) → 3. Intel graphics → 4. Intel SST audio bus, then Realtek codec → 5. Intel Wi-Fi + Bluetooth → 6. G-sensor (MEMSIC/Bosch) → 7. Dynamic Tuning (DTT). Reboot between steps when asked. Never install unsigned repacks from file hosters: touchscreen revisions differ and wrong packs have caused irreversible damage.",
 };
 
 pub const RU: Strings = Strings {
@@ -1241,6 +1245,8 @@ pub const RU: Strings = Strings {
     settings_devices_unsupported: "Диагностика устройств — специфична для Windows (WMI/PnP). В Linux используйте зрелые штатные инструменты дистрибутива — дублирование не является ценностью этого продукта.",
     settings_devices_source_link: "официальный источник",
     settings_devices_exporting: "экспорт…",
+    settings_devices_order_header: "Порядок установки после чистой системы",
+    settings_devices_order_body: "Если вы уже сами скачали официальные пакеты драйверов, устанавливайте в этом порядке — зависимости идут сверху вниз: 1. Intel Chipset INF → 2. Intel Serial IO (тачпад/тачскрин/сенсоры живут за ним) → 3. Графика Intel → 4. Аудиошина Intel SST, затем кодек Realtek → 5. Intel Wi-Fi + Bluetooth → 6. G-сенсор (MEMSIC/Bosch) → 7. Dynamic Tuning (DTT). Перезагружайтесь между шагами, когда просят. Никогда не ставьте неподписанные перепаковки с файлохостингов: ревизии тачскринов различаются, и чужие пакеты уже наносили необратимый урон.",
 };
 
 #[cfg(test)]

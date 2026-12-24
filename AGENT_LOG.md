@@ -1132,3 +1132,30 @@ Single-UAC consolidated round completed end-to-end for the first time (harness-d
 ## Round 4 — FULL VALIDATION COMPLETE (2026-12-24)
 
 Everything green. EC matrices 18/18 after spin-poll fix (theft-race mechanism confirmed by outcome). E2 raw stats 15/15 fan_duty med 977us. Negative probe re-confirmed. Pass1: RAPL conflict refusal live + FULL FAN CONTROL CYCLE — takeover with ours-marker, manual-bit verified, bounded ramp 46→37 duty one step/sec, RPM physically followed 2976→2595, 8s sustained, clean user release. Pass2: RAPL write/readback/restore re-validated; fan re-engage hit a REAL foreign/firmware override ~1-2s in — fail-closed defense fired exactly as designed, verified automatic restored. Service SCM lifecycle fully validated (install→RUNNING→controlled stop→uninstall exit 0). Machine verified clean. Written verdict: docs/HW_VALIDATION_VERDICT.md.
+
+## Round 10 — phase 1 Driver Hub: live machine probe facts + implementation core (2026-12-24)
+
+### Probe facts (this machine, MiniBook X N100, unelevated, read-only)
+
+- Machine identity: CHUWI MiniBook X, BIOS ZW.RP11D.26060101.009, Windows 11 Pro build 26300.
+- PnP population: 220 present devices, ZERO problem codes on this fully-drivered machine; ~70 further phantom nodes (CM_PROB_PHANTOM 45 = unplugged peripherals, NOT defects — the scan classifies them as not-present and never cries wolf).
+- Win32_PnPEntity fast scan: ~0.8-1.0 s in-process from Rust over the wmi crate. PNPClass is populated; the Class property is consistently EMPTY (using Class would produce an uncategorized list — measured).
+- Win32_PnPSignedDriver: keyed lookup `WHERE DeviceID='…'` fails with "Invalid query" in the CIM provider; full-table scan is ~4.4-4.8 s for 222 rows and is joined in memory. This cost asymmetry is why the scan is two-stage (fast health first paint, driver metadata trailing).
+- Real hardware ids (drive the curated database): touchpad ACPI\AMR1217 + HID\AMR1217&COLxx; touchscreen HID\VID_1234&PID_ABCD (suspiciously generic vid/pid but real); MEMSIC accelerometer ACPI\MDA6655 + virtual Simple Device Orientation Sensor; audio INTELAUDIO VEN_10EC DEV_0269 (Realtek 269) + Intel SST USB-audio; WiFi PCI\VEN_8086&DEV_51F1 (AX101); BT USB\VID_8087&PID_0026; camera USB\VID_1BCF&PID_2CED; GPU PCI\VEN_8086&DEV_A7A9 UHD; I2C hosts DEV_51E8..51EB/51C5/51C6; LPC DEV_519D.
+
+### Matching-accuracy defects caught by the live probe (fixed with regression tests)
+
+1. Bare VEN_10EC audio pattern bound the Realtek NVMe SSD controller — audio role attributed to storage, a diagnostic lie. Fix: namespace-qualified audio patterns only (INTELAUDIO/HDAUDIO function paths).
+2. Touchscreen/camera roles displayed generic USB parent names instead of functional leaves. Fix: longest-instance-id preference (leaves extend parent ids).
+3. Touchpad displayed "HID-compliant mouse": AMR1217 exposes parallel mouse-emulation and precision-touchpad collections of identical id length. Fix: curated per-role prefer_keywords for display-name selection.
+
+### Live validation outcome
+
+devscan_probe (read-only): all 10 curated roles resolve to the correct functional devices; driver metadata joins (AX101 v24.90.0.3 Intel signed, UHD v32.0.101.7095, Realtek audio v6.0.9718.1, MEMSIC v9.47.23.632 — all signed). Microsoft inbox drivers carry the famous 2006-06-21 date — honest reality, rendered as-is.
+
+### Implementation shape
+
+- src/devhealth.rs: scan + classification (Working/Problem/Disabled/NotPresent), CM code table keys, machine facts. Non-Windows: honest unsupported error (Linux niche duplication is explicitly not the product's value).
+- src/driverdb.rs: 10 curated roles with revision-tolerant patterns, official sources only (intel.com, Microsoft Update Catalog, forum.chuwi.com where nothing official exists) — NO file-hoster links, no redistribution, no install/verify of third-party packages (spec legal/security boundary). Markdown report export to Documents with static install-order guidance.
+- Settings Devices section: two-stage worker scan (never a hidden poll), problem cards with humanized CM explanations, expected-hardware checklist with official-source hyperlinks, export report. All strings EN+RU including cm/role lookup tables; coverage enforced by tests (every problem_code_key resolves in both languages, every role has name+advice).
+- 308/308 tests green, linux target compiles.
