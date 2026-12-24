@@ -33,7 +33,16 @@ pub const EC_POLL_INTERVAL: Duration = Duration::from_micros(550);
 pub const EC_MAX_ATTEMPTS: u32 = 3;
 /// Quiet pause between whole-transaction attempts so the firmware can finish
 /// or internally time out whatever state the aborted attempt left behind.
-pub const EC_RETRY_PAUSE: Duration = Duration::from_millis(5);
+/// The live E2 measurement established the failure mechanism as theft/race
+/// (a timed-out transaction NEVER produces a late output byte, and passive
+/// noise is zero on this machine) with successful responses arriving in
+/// 0.4-4 ms; a 5 ms pause is far inside the window in which the aborted
+/// transaction's firmware state collides with the retry command, turning
+/// one stolen byte into a self-sustaining desynchronization cascade. 75 ms
+/// gives the firmware two orders of magnitude of settling headroom over the
+/// observed healthy-response maximum while keeping the worst-case bounded
+/// operation cost inside the qualification-time budget.
+pub const EC_RETRY_PAUSE: Duration = Duration::from_millis(75);
 
 pub type PortIoResult<T> = Result<T, String>;
 

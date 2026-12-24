@@ -346,17 +346,23 @@ fn read_ec_whitelist_cold_start_tolerant(
     device: &PawnIoDevice,
     include_qualification_extras: bool,
 ) -> Result<EcReadOutcome, String> {
-    const BATCH_ATTEMPTS: usize = 3;
+    const BATCH_ATTEMPTS: usize = 2;
     const RETRY_PAUSE_MS: u64 = 400;
     let mut last_error = String::new();
     for attempt in 1..=BATCH_ATTEMPTS {
-        // Sacrificial warm-up: one control-safe read whose result is thrown
-        // away. If the cold-start failure is a first-transaction effect it
-        // is absorbed here instead of inside the evidence batch. The fan
-        // duty register is the cheapest harmless choice: always present,
-        // never written by a read, already whitelisted.
+        // Sacrificial warm-up: exactly one control-safe register read whose
+        // result is thrown away. The round-3 stall analysis showed why this
+        // must be a single read and not a full batch: the batch is the
+        // expensive object, and doubling its cost inside a retry wrapper
+        // multiplies the worst-case time every IPC caller waits behind the
+        // backend lock. The fan duty register is the cheapest harmless
+        // choice: always present, never written by a read, whitelisted.
         if attempt == 1 {
-            let _ = read_ec_whitelist(device, false);
+            let guard = AccessEcGuard::acquire();
+            if let Ok(_guard) = guard {
+                let mut ports = PawnEcPorts { device };
+                let _ = crate::ecproto::ec_read_byte(&mut ports, crate::hwqual::EC_REG_FAN_DUTY);
+            }
         }
         match read_ec_whitelist(device, include_qualification_extras) {
             Ok(outcome) => return Ok(outcome),

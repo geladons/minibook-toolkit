@@ -23,7 +23,13 @@ fn print_usage() {
 fn main() {
     let command = std::env::args().nth(1).unwrap_or_default();
     let result = match command.as_str() {
-        "--service" => power_mode::hwservice::run_service().map_err(|error| error.to_string()),
+        "--service" => {
+            // Earliest-possible lifecycle evidence: the round-2 SCM 1053
+            // investigation needs to discriminate a process that never
+            // started from one that reached the dispatcher slowly.
+            power_mode::hwservice::service_log_line("service: process entry reached, entering SCM dispatcher");
+            power_mode::hwservice::run_service().map_err(|error| error.to_string())
+        }
         "--console" => power_mode::hwservice::run_console(),
         "--install" => power_mode::hwservice::install_service().map_err(|error| error.to_string()),
         "--uninstall" => power_mode::hwservice::uninstall_service().map_err(|error| error.to_string()),

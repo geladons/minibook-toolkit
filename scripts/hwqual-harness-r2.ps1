@@ -80,7 +80,28 @@ if (-not $pipeReady) {
 #    energy counters before the write validation begins.
 Start-Sleep -Seconds 3
 $probeExe = Join-Path $root 'target\debug\examples\hwclient_probe.exe'
-cmd /c "`"$probeExe`" > `"$(Join-Path $out 'warmup-probe.txt')`" 2>&1"
+
+# Bounded probe invocation: the round-3 stall showed that a worst-case EC
+# qualification cascade behind the backend lock can hold IPC callers for
+# minutes. A hung probe must become honest evidence, not a silent freeze
+# of the whole round. 150-180 seconds is an order of magnitude beyond the
+# healthy worst case.
+function Invoke-BoundedProbe {
+    param($exe, $outFile, $timeoutSec, $logFile)
+    $proc = Start-Process -PassThru -NoNewWindow -FilePath $exe `
+        -RedirectStandardOutput $outFile `
+        -RedirectStandardError ("$outFile.stderr")
+    $null = $proc | Wait-Process -Timeout $timeoutSec -ErrorAction SilentlyContinue
+    if (-not $proc.HasExited) {
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        "PROBE TIMEOUT after ${timeoutSec}s; process killed - evidence of lock starvation or IPC hang" |
+            Out-File -Append -Encoding utf8 $logFile
+        return $false
+    }
+    return $true
+}
+
+$null = Invoke-BoundedProbe $probeExe (Join-Path $out 'warmup-probe.txt') 150 (Join-Path $out 'harness-log.txt')
 Start-Sleep -Seconds 2
 
 # 5a. PASS 1 with ThrottleStop still running: the RAPL apply is expected to
@@ -89,8 +110,8 @@ Start-Sleep -Seconds 2
 #    itself was already visible in the warm-up capabilities capture.
 $liveExe = Join-Path $root 'target\debug\examples\hw_live_validation_probe.exe'
 $pass1Out = Join-Path $out 'live-validation-pass1-throttlestop-running.txt'
-cmd /c "`"$liveExe`" > `"$pass1Out`" 2>&1"
-"pass1 (throttlestop running) exit=$LASTEXITCODE" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
+$p1ok = Invoke-BoundedProbe $liveExe $pass1Out 180 (Join-Path $out 'harness-log.txt')
+"pass1 (throttlestop running) completed=$p1ok" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
 
 # 5b. Suspend the competing writer for the real write validation. The user
 #    explicitly authorized this inside the elevated round: ThrottleStop is
@@ -117,8 +138,8 @@ cmd /c "`"$probeExe`" > `"$(Join-Path $out 'post-kill-probe.txt')`" 2>&1"
 # 5d. PASS 2: the real write validation - RAPL apply/readback/reset then fan
 #    takeover/ramp/release, self-releasing, bounded under 30 seconds.
 $liveOut = Join-Path $out 'live-validation.txt'
-cmd /c "`"$liveExe`" > `"$liveOut`" 2>&1"
-"pass2 (write validation) exit=$LASTEXITCODE" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
+$p2ok = Invoke-BoundedProbe $liveExe $liveOut 180 (Join-Path $out 'harness-log.txt')
+"pass2 (write validation) completed=$p2ok" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
 
 # 5e. Restore the user's machine state: restart ThrottleStop if we killed it.
 if ($null -ne $tsPath -and (Test-Path $tsPath)) {

@@ -1081,3 +1081,28 @@ hwstate ended empty again: nothing was ever owned. ThrottleStop killed and resta
 ## UAC WAIT MARKER - round 3 (2026-12-24)
 
 Waiting for user approval of the THIRD consolidated elevated round. Round 2 unblocked the state directory and attempted writes, exposing defect 4 (descriptor-base-as-DACL, now fixed with read-back verification plus inheritance) and confirming defect 5 (intermittent EC transaction failure) as the remaining hard blocker. Round 3 carries: the unblocked RAPL write/readback/reset validation, fan takeover attempt, fixed SCM lifecycle validation, and the decisive E2 theft-versus-slow EC mechanism experiment.
+
+## Round 9 — round 3 first attempt stalled and died writeless; E2 mechanism DECODED; corrective round prepared (2026-12-24)
+
+Round 3's first firing never completed: the warmup probe hung behind the backend lock for minutes, the entire elevated session later vanished with zero writes performed (nothing was ever owned; the machine is provably safe — hwstate empty, no broker processes left). But the round still delivered the single most important missing fact plus a full capture of the failure shape:
+
+### E2 decisive result: the EC failure mechanism is theft/race, not slowness
+
+- Success latencies: 0.4-4 ms (median 1.5-2.5 ms) — the EC answers fast when transactions complete.
+- Failures are full 500 ms timeouts, and the post-timeout watch NEVER sees a late output byte (watched 1000 ms). A slow EC would eventually raise OBF; this one does not — the response is consumed by a racer or the firmware state machine resets mid-collision.
+- Passive noise baseline: ZERO unsolicited OBF/SCI raises in 2000 ms — the EC does not generate async events at idle, so corruption comes from host-side racing (acpi.sys), not firmware events.
+- Failure rate in the diagnostic burst: ~7% per transaction. Yet the service context fails far more often — the amplification mechanism is the retry cascade: a 5 ms pause before command re-issue is far inside the window in which the aborted transaction's firmware state collides with the retry, turning one stolen byte into a self-sustaining desynchronization cascade. This explains why the non-retrying inline series was mostly clean while the retrying ecproto series alternated failures in round 1.
+- Cold-start theory dead: E0 succeeded on the very first transaction in both rounds 2 and 3.
+
+### Corrective changes (evidence-aligned, 279/279 green)
+
+- EC_RETRY_PAUSE 5 ms -> 75 ms: two orders of magnitude of settling headroom over the observed healthy-response maximum, bounded worst case preserved.
+- Sacrificial warm-up reduced to exactly one register read (the full batch was doubling the cost inside its own retry wrapper).
+- Qualification batch attempts 3 -> 2: the 15 s requalification cadence is the outer retry; the lock-holding inner path must stay short.
+- Harness probe invocations are now bounded (150-180 s): a hung probe becomes honest killed-evidence instead of a silent whole-round freeze.
+- Service startup gained earliest-possible lifecycle logging to discriminate never-started from slow-to-dispatch if 1053 repeats.
+- Bonus evidence harvested from the log: the round-2 SCM service DID reach IPC broker ready and executed a clean stop path (fan/rapl shutdown release paths correct) despite the harness reporting 1053 — the lifecycle logic works; the timing relationship is what remains to be explained.
+
+## UAC WAIT MARKER - round 3 retry (2026-12-24)
+
+Waiting for user approval to re-fire the third consolidated round. The first attempt stalled writeless behind the qualification lock convoy and the elevated session died (presumably user-closed after minutes of silence). Corrective changes are in: retry settling pause, bounded qualification cost, bounded harness probes. Nothing was written in the stalled attempt; the machine is clean.
