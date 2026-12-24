@@ -47,6 +47,10 @@ The settings window — power button and lid close actions with independent plug
   - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
   - Linux: XDG autostart `.desktop` file.
 - Works with zero configuration. A TOML file is created for users who want hooks or explicit settings.
+- **Per-app power automation** (opt-in, off by default): user-defined rules map the foreground application's executable name to a power mode — "game.exe in front → Max". The contract is deliberately strict and spelled out in the settings text itself: automation acts only through explicit rules (never guesses), acts on foreground *transitions* only (never re-asserts in between), any manual mode choice wins instantly and holds until the foreground genuinely changes again, and the previous mode is restored when the rule's application leaves the foreground — unless the user changed modes in between, in which case nothing is ever clobbered. The panel and settings show *why* the machine runs the current mode ("rule: game.exe" / "restored" / live automaton state). Detection is a lightweight foreground monitor running only while the feature is enabled; unreadable foregrounds (UAC prompts, secure desktops) are transparent rather than mode-flapping.
+- **Global hotkeys** for mode switching, display-off, fan-override cycling and opening the panel: capture-based recording in settings, per-binding conflict detection against both internal duplicates and combos owned by other applications. Every binding defaults empty — no key is captured until the user binds one.
+- **Quick system controls in the panel**: WiFi/Bluetooth radio toggles, brightness and volume sliders — each row appears only when the capability actually exists on the machine, with write verification and honest error surfaces.
+- **Driver hub**: a device-health scan with problem-code explanations and an exportable report for forum help posts.
 - Generates all icons procedurally; there are no third-party image assets.
 
 ## Download and install (Windows)

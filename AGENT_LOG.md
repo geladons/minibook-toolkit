@@ -1194,3 +1194,47 @@ Community reverse-engineering cross-reference (pxgray/minibook-x-u300-tablet-mod
 - In stock Windows the whole chain lived inside the vendor driver `mxc6655angle.dll` — the same pipeline whose service is stopped here.
 
 Conclusion: the robust dual-accelerometer method is physically impossible through documented surfaces (one unit unreachable without kernel I2C access or reverse-engineering the vendor UMDF interface); single-accelerometer heuristics cannot distinguish folded-flat from tilted-laptop usage (a user typing reclined would lose their keyboard — exactly the community's existing complaint, and precisely the "сломанная полуавтоматика" the spec forbids). NO-GO, documented. Residual uncertainty, stated honestly: whether INT33D3/firmware correctly auto-disables the keyboard on physical folding on THIS revision cannot be tested without physically folding the machine in-use; if the user observes Windows tablet mode engaging correctly on folding, the firmware path works natively and no feature is needed at all. The probe found no implementable surface justifying automation.
+
+## Round 10 — phase 5 per-app power automation: WRITTEN VERDICT (2026-12-24)
+
+Verdict: **POSITIVE — implemented, policy-tested, and live-validated end-to-end on the real desktop.** Full evidence chain with the machine restored exactly as found.
+
+### The honest-logic contract (spec-mandated, implemented exactly)
+
+* **Whitelist only**: automation acts exclusively through explicit user rules (process exe-name → mode). No built-in rules, no heuristics. Master switch defaults OFF.
+* **Transition-only**: acts when the settled foreground situation CHANGES; never re-asserts in between. The user owns the machine absolutely inside a stable situation.
+* **Manual override always wins**: any manual mode selection (tray/panel/widget/hotkey — all funnel through `apply_mode`, automation alone rides `apply_mode_inner`) instantly disengages the automaton. Suppression memory keeps same-process re-evaluations inert (including same-process window-focus noise); only a genuinely different foreground process re-arms evaluation.
+* **Baseline restore**: engagement remembers the pre-automation mode; disengage restores it strictly when the machine still runs exactly what automation applied (current != applied → quiet, never clobbered). Rule-to-rule chains keep the ORIGINAL baseline. Custom/foreign-scheme baselines are never fake-restored. App restart mid-engagement loses the baseline memory (documented honest limitation: the user owns whatever mode is active after a restart; automation re-evaluates fresh).
+* **Unreadable foregrounds are transparent** (NOT no-matches): UAC secure desktops, elevated windows, lock screens neither end nor start engagements — otherwise every UAC consent would flap the mode. Discovered during design review, pinned by tests.
+
+### Implementation facts
+
+* `src/appautomate.rs`: pure state machine (`Automaton`) — timing-free by design, all policy tests drive it. Monitor: 2 Hz `GetForegroundWindow` + process-resolution poll inside a thread that exists strictly while the feature is enabled. Process-identity keyed (immune to hwnd recycling and same-process window hops). 2 s stability debounce — alt-tab storms never reach the state machine. Documented cost accounting: one microsecond-scale syscall + one OpenProcess/Query pair twice a second, only while opted in. `SetWinEventHook` was considered and rejected in writing: the hook still needs a permanent pump thread waking at comparable frequency for debounce timing — same cost, more complexity.
+* Config schema 7: `[automation]` + `[[automation.rules]]`, additive, disabled-empty default. Validation drops invalid rules (empty/path-bearing names, unknown mode slugs, duplicates first-wins) with per-rule explanations rendered in settings — never silently reinterpreted.
+* Settings section: enable switch, live automaton state line (disabled / watching / rule active: X → Mode / manual override inside rule: X), rule rows (process commits on focus-loss only — half-typed names never hit the disk; mode combo; delete), rejected-rules enumeration.
+* "Why this mode" indication: panel effective-summary carries `rule: game.exe` / `restored` inline; manual stays unannotated (noise would drown signal). Settings shows the live automaton state.
+* Mode matching is exact case-insensitive exe file-name only; paths are rejected (any-location matching is what users mean; path rules invite spoofing and brittleness).
+
+### Live validation evidence (2026-12-24, this machine)
+
+Artifacts: `examples/automation_probe.rs`, `examples/foreground_driver.rs`. Real log capture (dev instance beside production via the debug-only `POWER_MODE_CONFIG_DIR` escape hatch, rule winver.exe→max, machine baseline Eco):
+
+```
+automation: settled foreground Some("winver.exe") (enabled=true)
+automation: rule winver.exe in foreground; applying Max
+switched to Max mode; backend set_mode+es elapsed 887.8 ms
+automation: settled foreground Some("moonlight.exe") (enabled=true)
+automation: rule disengaged; restoring baseline Eco
+```
+
+powercfg verified before/after: machine returned to the exact pre-test scheme. Facts burned into the driver from live failures:
+
+1. Windows foreground-lock is real: a background process's child cannot steal foreground. Documented solution: SendInput grants last-input-sender rights, then SetForegroundWindow is legal (what UI-automation tools do).
+2. Modern notepad is a PACKAGED app: the spawned launcher pid neither owns the window nor kills it — a probe left a zombie notepad behind (cleaned). winver.exe is the correct classic test subject.
+3. The 2 s debounce correctly rejects quick in-and-out transitions: the first driver iteration restored too fast and the app rightfully never engaged — the debounce doing exactly its documented job, not a bug.
+4. Test-harness lesson: two dev instances sharing one config dir fight through the external-edit reload path (each instance's save becomes the other's foreign edit). The convergence is correct behavior — the file is the truth — but a test setup must run exactly one instance per config dir.
+5. Resolution proven against real foregrounds: moonlight.exe (active streaming session), shellhost.exe, searchhost.exe, winver.exe all resolved correctly; lowercase bare-file-name invariant validated.
+
+### Policy test coverage (spec criterion "policy тесты полные")
+
+15 automaton tests + 4 config tests: engagement/baseline memory, transition-free re-evaluation, exact-baseline restore, transparent-unreadable foregrounds, rule-chain baseline preservation, manual-override suppression lifecycle (same-process inert, genuine-transition re-arm, case-insensitivity), no-clobber guarantees (both the manual-event path and the current!=applied guard), custom-scheme never-restore, empty-ruleset inertness, disengage-quiet, validation rules, TOML roundtrip. Suite: 357 green, linux check 0 errors.
