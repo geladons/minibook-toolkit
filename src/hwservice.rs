@@ -681,6 +681,79 @@ pub fn stop_service() -> windows_service::Result<()> {
     Ok(())
 }
 
+/// Bounded wait for the running state, mirroring `wait_for_stopped`. The
+/// 1053 investigation established that the service reaches IPC-ready in
+/// milliseconds once the process starts, so 15 s is generous rather than
+/// tight; the deadline exists because SCM start failures must surface to the
+/// deploying user as honest terminal errors, not hangs.
+fn wait_for_running(service: &windows_service::service::Service, timeout: Duration) -> windows_service::Result<()> {
+    let started = Instant::now();
+    loop {
+        let status = service.query_status()?;
+        if status.current_state == ServiceState::Running {
+            return Ok(());
+        }
+        if started.elapsed() >= timeout {
+            return Err(windows_service::Error::Winapi(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "service did not reach running state before the bounded deadline",
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Composite product operation behind one elevation: install (idempotently)
+/// and start the service, waiting for the running state. The UI elevates
+/// exactly this one command so the user sees a single UAC prompt for the
+/// whole deployment. Re-running against an already-deployed service is a
+/// honest no-op report, not an error.
+pub fn deploy_service() -> Result<String, String> {
+    install_service().map_err(|error| format!("install service: {error}"))?;
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|error| format!("open service manager: {error}"))?;
+    let service = open_service_for_change(&manager)
+        .map_err(|error| format!("open installed service: {error}"))?;
+    let status = service
+        .query_status()
+        .map_err(|error| format!("query service state: {error}"))?;
+    if status.current_state == ServiceState::Running {
+        return Ok(format!("{SERVICE_NAME} was already installed and running; nothing changed"));
+    }
+    service
+        .start::<&str>(&[])
+        .map_err(|error| format!("start service: {error}"))?;
+    wait_for_running(&service, Duration::from_secs(15))
+        .map_err(|error| format!("service start did not complete: {error}"))?;
+    Ok(format!("{SERVICE_NAME} installed and running"))
+}
+
+/// Composite removal behind one elevation: stop if needed, then delete.
+/// Absence of the service is the desired end state, so an already-absent
+/// service reports success rather than failing — the user asked for no
+/// service, and there is no service.
+pub fn remove_service() -> Result<String, String> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|error| format!("open service manager: {error}"))?;
+    match open_service_for_change(&manager) {
+        Ok(service) => {
+            if let Ok(status) = service.query_status() {
+                if status.current_state != ServiceState::Stopped {
+                    let _ = service.stop();
+                    let _ = wait_for_stopped(&service, Duration::from_secs(12));
+                }
+            }
+            service
+                .delete()
+                .map_err(|error| format!("delete service: {error}"))?;
+            Ok(format!(
+                "{SERVICE_NAME} stopped and uninstalled; ownership evidence under %ProgramData%\\power-mode was preserved"
+            ))
+        }
+        Err(_) => Ok(format!("{SERVICE_NAME} is not installed; nothing to remove")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

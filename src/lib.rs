@@ -13,6 +13,7 @@ pub mod hwclient;
 pub mod hwcore;
 pub mod hwproto;
 pub mod hwqual;
+pub mod hwsetup;
 #[cfg(windows)]
 pub mod hwbackend;
 #[cfg(windows)]

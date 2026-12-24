@@ -15,7 +15,9 @@ fn print_usage() {
            --install     install the Windows service (elevated)\n\
            --uninstall   stop and delete the Windows service (elevated)\n\
            --start       start the installed service (elevated)\n\
-           --stop        request service stop (elevated)"
+           --stop        request service stop (elevated)\n\
+           --deploy      install and start in one elevated step (idempotent)\n\
+           --remove      stop and uninstall in one elevated step (idempotent)"
     );
 }
 
@@ -35,6 +37,12 @@ fn main() {
         "--uninstall" => power_mode::hwservice::uninstall_service().map_err(|error| error.to_string()),
         "--start" => power_mode::hwservice::start_service().map_err(|error| error.to_string()),
         "--stop" => power_mode::hwservice::stop_service().map_err(|error| error.to_string()),
+        "--deploy" => power_mode::hwservice::deploy_service().map(|detail| {
+            println!("{detail}");
+        }),
+        "--remove" => power_mode::hwservice::remove_service().map(|detail| {
+            println!("{detail}");
+        }),
         _ => {
             print_usage();
             std::process::exit(2);
@@ -42,7 +50,7 @@ fn main() {
     };
     if let Err(error) = result {
         eprintln!("power-mode-hw: {error}");
-        if matches!(command.as_str(), "--install" | "--uninstall" | "--start" | "--stop") {
+        if matches!(command.as_str(), "--install" | "--uninstall" | "--start" | "--stop" | "--deploy" | "--remove") {
             eprintln!("service control operations require an elevated administrator console");
         }
         std::process::exit(1);
