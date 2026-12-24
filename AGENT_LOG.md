@@ -1159,3 +1159,38 @@ devscan_probe (read-only): all 10 curated roles resolve to the correct functiona
 - src/driverdb.rs: 10 curated roles with revision-tolerant patterns, official sources only (intel.com, Microsoft Update Catalog, forum.chuwi.com where nothing official exists) — NO file-hoster links, no redistribution, no install/verify of third-party packages (spec legal/security boundary). Markdown report export to Documents with static install-order guidance.
 - Settings Devices section: two-stage worker scan (never a hidden poll), problem cards with humanized CM explanations, expected-hardware checklist with official-source hyperlinks, export report. All strings EN+RU including cm/role lookup tables; coverage enforced by tests (every problem_code_key resolves in both languages, every role has name+advice).
 - 308/308 tests green, linux target compiles.
+
+## Round 10 — phase 3 quick-panel enrichment: validation record (2026-12-24)
+
+Implementation: `src/syscontrol.rs` (radios/brightness/volume through documented unprivileged OS surfaces), quick-controls card in the flyout panel (spec row style icon+title+subtitle+control), 8 new pure-logic tests.
+
+Live validation facts (all on the real machine, machine always restored):
+
+- WinRT Radio API confirmed working unpackaged: Bluetooth toggle round-trip accepted (`RadioAccessStatus::Allowed`), state readback verified Off then restored On — no access denial. Wi-Fi uses the identical dispatch.
+- Brightness WMI write lands exactly (60→50 verified); the output type is unit (void return) — the first deserialization failure proved the write lands even when output parsing fails. Pacing hazard confirmed even at ~400 ms spacing: the first restore write was silently dropped, retry verified — panel paces slider writes at 500 ms with debounced flush and verify-via-telemetry semantics.
+- Volume Core Audio write exact (16→21→16 restored clean).
+- Warm per-pass sampling cost measured: radio enum ~30 ms, brightness ~9 ms, volume ~2 ms (worker thread only, strictly while the panel is open). Cold first pass ~640 ms (COM+WMI init) — too slow for panel-open, so presence probes once at startup in a terminating worker.
+- End-to-end synthetic-input validation through the real panel UI: BT switch click → `quick radio write Bluetooth -> false` in log → independent OS readback `Bluetooth: Off` (Wi-Fi untouched) → second click restored On. Brightness slider track click → debounce chain → `brightness 8% written` in log (restored to 60 via verified WMI write).
+- Validation defect found by screenshot and fixed: async row pop-in grew the bottom-anchored panel past the screen bottom edge. Fixed with the startup presence probe plus height-change re-anchor; re-validated screenshot — full panel (all cards incl. quick controls) fits on screen.
+
+## Round 10 — phase 4 tablet-mode probe: WRITTEN VERDICT (2026-12-24)
+
+Verdict: **NEGATIVE for the auto-keyboard-disable feature as specced — hinge angle is not readable through documented unprivileged Windows surfaces on this machine.** The spec's own escape clause applies ("Если нет: честный негатив с доказательствами"); no half-working automation was built. Evidence chain:
+
+Probe artifact: `examples/tablet_probe.rs` (read-only, safe to re-run). Measured facts:
+
+1. PnP inventory: `MEMSIC Dual Accelerometer Driver` (ACPI\MDA6655, UMDF/WUDFRd user-mode driver) + `Simple Device Orientation Sensor` + `GPIO Laptop or Slate Indicator Driver` (ACPI\INT33D3, service msgpiowin32, status OK). The vendor accelerometer service `WinAccelCx0101` (WinAccelCx.sys) is STOPPED on this machine — the vendor's own angle pipeline is not even running.
+2. Win32 sensor enumeration: exactly TWO sensor objects total, exactly ONE accelerometer (`\.\Acc`, ACCELEROMETER-3D) — despite the "Dual" hardware name. No second accelerometer is exposed to Windows.
+3. The exposed unit reads X=-0.97g Y=-0.02g Z=+0.02g with the machine flat on a desk — gravity almost fully IN the sensor plane, i.e. the sensor plane is vertical: this is the DISPLAY/LID unit, consistent with community raw data (Linux dual-accel table: display unit at typing angle dominated by -X). The BASE unit is invisible.
+4. WinRT HingeAngleSensor.GetDefaultAsync completes with a null object (surfaced as a confusing 0x00000000 error) — no hinge sensor exists.
+5. WinRT Accelerometer works: magnitude 0.985g stationary sanity. SimpleOrientation reports NotRotated (correct for the landscape desktop). The display is portrait-native 1200x1920 (Win32_VideoController) — corroborating the rotation-aware sensor corrections.
+6. Firmware facts: chassis type reads 31 (Convertible) — correct on this U300 revision (older N100 units reported 10/Notebook). SM_CONVERTIBLESLATEMODE=1 (Windows correctly believes laptop mode right now). SM_DIGITIZER=0xc1 — touch present.
+
+Community reverse-engineering cross-reference (pxgray/minibook-x-u300-tablet-mode — the exact U300 machine; rhalkyard, fstanis, lschans projects):
+
+- Two physical MXC6655 chips exist (display+base), but ACPI auto-enumerates ONLY ONE (display, I2C1); the base unit sits on I2C3 with no OS-visible device. On Linux the base unit required a custom out-of-tree kernel driver.
+- The validated hinge method is arccos(dot(v1,v2)/(|v1||v2|)) across BOTH vectors — mathematically impossible with one unit.
+- On the U300 the firmware tablet-mode signal is a raw GPIO MMIO write with no ACPI Notify — there is no OS-visible hinge event stream to consume either.
+- In stock Windows the whole chain lived inside the vendor driver `mxc6655angle.dll` — the same pipeline whose service is stopped here.
+
+Conclusion: the robust dual-accelerometer method is physically impossible through documented surfaces (one unit unreachable without kernel I2C access or reverse-engineering the vendor UMDF interface); single-accelerometer heuristics cannot distinguish folded-flat from tilted-laptop usage (a user typing reclined would lose their keyboard — exactly the community's existing complaint, and precisely the "сломанная полуавтоматика" the spec forbids). NO-GO, documented. Residual uncertainty, stated honestly: whether INT33D3/firmware correctly auto-disables the keyboard on physical folding on THIS revision cannot be tested without physically folding the machine in-use; if the user observes Windows tablet mode engaging correctly on folding, the firmware path works natively and no feature is needed at all. The probe found no implementable surface justifying automation.
