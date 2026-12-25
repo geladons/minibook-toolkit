@@ -1252,3 +1252,32 @@ Engineering decisions and facts burned in this round:
 5. **No fake telemetry:** sub-watt power draw renders as real sub-watt values rather than a rounded fake zero; GPU frequency is never synthesized from driver-specific guesses.
 
 Suite at round close: 387 green on windows-gnu, clippy clean, linux target check clean. 9 commits, `1064bac` final. Prod deployment and Gitea push remain team-lead actions.
+
+## Round 12 — phase 0 EC charge-control reconnaissance: PRE-CAPTURE VERDICT + read-only tooling (2026-12-25)
+
+Verdict before the physical plug/unplug capture: **NEGATIVE for a presently implementable/responsible charge-control feature on the verified U300 interface; only a narrow experimental host-window hypothesis remains.** This is not yet the final post-capture verdict because the agent must not perform the user's physical charger transitions.
+
+Exact-machine research facts burned in:
+
+- The U300-specific `minibookx-ctl` reverse-engineering record states that a 90% charge limit is not implemented: neither the BIOS `Normal/Fast Charging` menu nor the currently known EC host interface is a verified percentage setter.
+- U300 normal host offsets map to internal XDATA `0x0400 + offset`; host `0x93` is battery-percentage telemetry, not a threshold. The charger path is EC-owned: TI BQ24780S-compatible charger on the EC SMBus, charge-current target at internal XDATA `0x05D4:0x05D5` outside the host window, with cyclic firmware writes. Direct charger writes would race the EC and are architecturally rejected.
+- IT5570-family hypotheses worth observing but not writing: N161A policy byte at internal `0x0414` (coincident with U300 host offset `0x14` because of the `0x0400` host base), N155A FlexiCharger-style threshold bytes at host-window-equivalent `0xBB/0xBC` if that layout exists here. Clevo FlexiCharger uses a mailbox sequence in a memory-mapped EC RAM layout and must not be numerologically mapped onto host `0xF8..0xFB`.
+- Passive AC/battery diffs can miss static threshold bytes. The diff renderer therefore reports the key IT5570-family watch bytes even when unchanged; a plausible static value is still only a hypothesis.
+
+Implemented artifacts:
+
+- `src/ecrecon.rs`: pure snapshot schema/validation, 256-byte map encoding (`??` for honest unreadable bytes), A-B-A stability/reversibility classification, telemetry-vs-family heuristics and Markdown report rendering. Seven focused tests.
+- `examples/ec_charge_recon.rs`: elevated Windows capture mode plus offline diff mode. Capture emits no EC RAM write command; the only port writes are read command `0x80` and the register offset in the standard ACPI read transaction, ports are constrained to `0x62/0x66`, `Global\Access_EC` is held per transaction, and 16 consecutive byte failures abort without a partial evidence file. Three CLI tests.
+- `scripts/capture-ec-charge-maps.ps1`: elevated guided battery → charging → battery capture with settle delays and automatic diff-report generation. ASCII-only because Windows PowerShell 5.1 mis-decodes UTF-8-no-BOM Cyrillic as smart quotes; parser validation passes. The script explicitly warns that raw full-window JSON can contain battery/firmware identity bytes and must stay local/uncommitted.
+- `docs/EC-CHARGE-RECON.md`: full research evidence, interpretation matrix, capture instructions and decision gate.
+
+Validation performed without touching EC hardware:
+
+- `cargo test --lib`: 397/397 green in the current integrated round-12 workspace (including the parallel visual work present in the tree).
+- `cargo test ecrecon --lib`: 7/7 green; `cargo test --example ec_charge_recon`: 3/3 green; `cargo check --example ec_charge_recon` green.
+- Synthetic battery/charging/battery JSON smoke test through the compiled binary produced the expected reversible watchlist for `0x14`/`0xBB`, expected battery-telemetry classification for `0x80/0x8D/0x8E`, and the static-family-watch section.
+- PowerShell `System.Management.Automation.Language.Parser` validation: syntax OK.
+- Clippy on the example completed; no diagnostics were attributable to `src/ecrecon.rs` or `examples/ec_charge_recon.rs` (the wider in-progress tree still emits pre-existing/non-phase-0 warnings).
+- The physical capture was deliberately NOT run by the agent: it requires the user to unplug/replug the charger. The next measurement is exactly `scripts\capture-ec-charge-maps.ps1` elevated, then recording the resulting decision in `docs/EC-CHARGE-RECON.md` and this log.
+
+Integration note: `src/ecrecon.rs` and the `pub mod ecrecon` line were swept into local commit `776d488` together with parallel visual-work changes by the concurrent round-12 workflow. The remaining phase-0 files are committed separately. No production service, EC RAM write, charger write, sleep/hibernate action, reboot or remote push was performed.
