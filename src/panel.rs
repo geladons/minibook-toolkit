@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 // round 9 adds GPU/memory/battery-health rows to the telemetry card, so the
 // full-content maximum is intentionally taller than the round-8 surface.
 pub const PANEL_WIDTH: f32 = 348.0;
-pub const PANEL_MAX_HEIGHT: f32 = 820.0;
+pub const PANEL_MAX_HEIGHT: f32 = 812.0;
 /// Telemetry rows use a real two-column grid: short capability labels in the
 /// first column and width-padded values starting at one invariant x position.
 /// This is what stops the 1 Hz monitoring block from looking like six
@@ -73,13 +73,6 @@ impl StatusLineVisibility {
             + self.memory as u32
             + self.hardware as u32
     }
-
-    /// Text-pitch rows only: the hardware line is not a 20 px text row since
-    /// round 12 — it renders as the thermal visual block with its own fixed
-    /// height, so it must not participate in row-pitch arithmetic.
-    pub fn text_rows(self) -> u32 {
-        self.rows() - self.hardware as u32
-    }
 }
 
 /// Round-12 thermal visual block height: three hero readouts (temperature,
@@ -88,33 +81,38 @@ impl StatusLineVisibility {
 /// valuable hardware data the product owns was invisible at that size.
 pub const THERMAL_BLOCK_HEIGHT: f32 = 108.0;
 
+/// System mini-grid height: one row of up to three mini-readouts (CPU, GPU,
+/// memory) — caps label, medium value, micro proportion bar. Replaces three
+/// separate 20 px text rows with one visual surface.
+pub const SYSTEM_GRID_HEIGHT: f32 = 46.0;
+
 /// Thermal history ring capacity: ninety 1 Hz samples ≈ a minute and a half
 /// of visible trend — long enough for fan-control feedback loops and short
 /// bursts under load to be readable, short enough to stay a sparkline.
 pub const HW_HISTORY_CAP: usize = 90;
 
-/// Height of the live-data status card including its 12 px trailing gap.
-/// Rows use a compact 20 px pitch; zero rows remove the card and its gap
-/// from the layout entirely. Pure layout arithmetic, separated for tests.
-pub fn status_card_height(rows: u32) -> f32 {
-    if rows == 0 {
-        0.0
-    } else {
-        rows as f32 * 20.0 + 10.0 + 12.0
-    }
-}
-
-/// Round-12 height arithmetic: text rows at 20 px pitch plus the thermal
-/// visual block at its own height when hardware telemetry is visible.
+/// Round-12 height arithmetic, second iteration: the status card is fully
+/// block-based now — battery hero block, system mini-grid, thermal visual
+/// block — no 20 px text rows survive except the orphaned battery-details
+/// fallback (details enabled while the battery row itself is hidden).
 /// Pure layout arithmetic, unit-tested.
-pub fn status_card_height_r12(text_rows: u32, thermal_visible: bool) -> f32 {
-    if text_rows == 0 && !thermal_visible {
+pub fn status_card_height_r12(lines: StatusLineVisibility) -> f32 {
+    let mut content = 0.0;
+    if lines.battery {
+        content += if lines.battery_details { 46.0 } else { 34.0 };
+    } else if lines.battery_details {
+        content += 20.0;
+    }
+    if lines.cpu || lines.gpu || lines.memory {
+        content += SYSTEM_GRID_HEIGHT;
+    }
+    if lines.hardware {
+        content += THERMAL_BLOCK_HEIGHT;
+    }
+    if content == 0.0 {
         0.0
     } else {
-        text_rows as f32 * 20.0
-            + if thermal_visible { THERMAL_BLOCK_HEIGHT } else { 0.0 }
-            + 10.0
-            + 12.0
+        content + 10.0 + 12.0
     }
 }
 
@@ -160,14 +158,22 @@ mod tests {
     #[test]
     fn full_content_reproduces_round12_height() {
         assert_eq!(quick_card_height(4), 158.0);
-        // Five text rows (battery + details + cpu + gpu + memory) plus the
-        // thermal visual block: 5*20 + 108 + 22 = 230.
-        assert_eq!(status_card_height_r12(5, true), 230.0);
+        let full = StatusLineVisibility {
+            battery: true,
+            battery_details: true,
+            cpu: true,
+            gpu: true,
+            memory: true,
+            hardware: true,
+        };
+        // battery hero with details (46) + system grid (46) + thermal (108)
+        // + card chrome (22) = 222.
+        assert_eq!(status_card_height_r12(full), 222.0);
         assert_eq!(sleep_card_height(2), 118.0);
         assert_eq!(
             panel_height_for(
                 quick_card_height(4),
-                status_card_height_r12(5, true),
+                status_card_height_r12(full),
                 sleep_card_height(2)
             ),
             PANEL_MAX_HEIGHT
@@ -175,32 +181,42 @@ mod tests {
     }
 
     #[test]
-    fn thermal_block_absent_falls_back_to_text_only_arithmetic() {
-        assert_eq!(status_card_height_r12(0, false), 0.0);
-        assert_eq!(status_card_height_r12(5, false), 122.0);
-        assert_eq!(status_card_height_r12(0, true), 130.0);
-    }
+    fn status_card_blocks_are_independently_collapsible() {
+        let nothing = StatusLineVisibility {
+            battery: false,
+            battery_details: false,
+            cpu: false,
+            gpu: false,
+            memory: false,
+            hardware: false,
+        };
+        assert_eq!(status_card_height_r12(nothing), 0.0);
 
-    #[test]
-    fn empty_status_removes_only_its_own_card() {
-        assert_eq!(status_card_height(0), 0.0);
-        assert_eq!(quick_card_height(0), 0.0);
-        assert_eq!(
-            panel_height_for(quick_card_height(4), status_card_height(0), sleep_card_height(1)),
-            PANEL_MIN_HEIGHT + quick_card_height(4) + sleep_card_height(1)
-        );
-    }
+        let thermal_only = StatusLineVisibility {
+            hardware: true,
+            ..nothing
+        };
+        assert_eq!(status_card_height_r12(thermal_only), THERMAL_BLOCK_HEIGHT + 22.0);
 
-    #[test]
-    fn single_line_status_is_shorter_than_full() {
-        let height = panel_height_for(
-            quick_card_height(4),
-            status_card_height(1),
-            sleep_card_height(2),
-        );
-        assert!(height < PANEL_MAX_HEIGHT);
-        assert!(status_card_height(4) < status_card_height(5));
-        assert!(quick_card_height(3) < quick_card_height(4));
+        let battery_no_details = StatusLineVisibility {
+            battery: true,
+            ..nothing
+        };
+        // 34 hero + grid 46 (cpu/gpu/mem all on in this fixture? no — none) —
+        // battery-only card is hero plus chrome.
+        assert_eq!(status_card_height_r12(battery_no_details), 34.0 + 22.0);
+
+        let orphaned_details = StatusLineVisibility {
+            battery_details: true,
+            ..nothing
+        };
+        assert_eq!(status_card_height_r12(orphaned_details), 20.0 + 22.0);
+
+        let grid_only = StatusLineVisibility {
+            cpu: true,
+            ..nothing
+        };
+        assert_eq!(status_card_height_r12(grid_only), SYSTEM_GRID_HEIGHT + 22.0);
     }
 
     #[test]
@@ -686,7 +702,7 @@ impl ToolkitApp {
             PANEL_WIDTH,
             panel_height_for(
                 quick_card_height(self.quick_panel_row_count()),
-                status_card_height_r12(lines.text_rows(), lines.hardware),
+                status_card_height_r12(lines),
                 sleep_card_height(self.sleep_panel_row_count()),
             ),
         ]
@@ -991,7 +1007,7 @@ impl ToolkitApp {
         // by line; disabling everything removes the card entirely (and the
         // window shrinks accordingly — see `panel_size`).
         let status_lines = self.status_line_visibility();
-        let card_height = status_card_height_r12(status_lines.text_rows(), status_lines.hardware);
+        let card_height = status_card_height_r12(status_lines);
         if card_height > 0.0 {
             let card_body = card_height - 12.0;
             let status_rect = egui::Rect::from_min_size(
@@ -1779,188 +1795,37 @@ impl ToolkitApp {
             frequency_mhz: None,
         });
 
-        // Compact round-9 grid: first baseline at +12, every further row 20 px
-        // lower. Rows are independently allocated before painting so hidden
-        // items collapse without leaving holes.
-        let mut line_index = 0.0;
-        let mut next_y = || {
-            let y = rect.min.y + 12.0 + line_index * 20.0;
-            line_index += 1.0;
-            y
-        };
+        // Round-12 block layout: battery hero, system mini-grid, thermal
+        // visual block. Explicit block cursor arithmetic — the 20 px text-row
+        // pitch is gone from this card entirely.
+        let mut cursor = rect.min.y + 10.0;
 
-        // Battery summary: icon plus the user-enabled subset of percent,
-        // watts and remaining time. The direction arrow carries the charging
-        // meaning when watts are truthful; textual state is the fallback.
-        let battery_y = if lines.battery { Some(next_y()) } else { None };
-        if let (Some(battery_y), Some(battery)) = (battery_y, battery.filter(|b| b.present)) {
-            let fill = battery.percent.unwrap_or(0) as f32 / 100.0;
-            let color = if battery.on_ac {
-                Color32::from_rgb(120, 200, 130)
-            } else {
-                theme::text_secondary()
-            };
-            theme::draw_battery(
-                ui.painter(),
-                Pos2::new(rect.min.x + 16.0, battery_y),
-                fill,
-                battery.charging,
-                color,
-            );
-            let watts = if items.watts {
-                crate::sysmon::watts_display(&battery)
-            } else {
-                None
-            };
-            let mut parts: Vec<String> = Vec::new();
-            if items.battery_percent {
-                if let Some(percent) = battery.percent {
-                    // Numeric fields are width-padded so a 1 Hz telemetry
-                    // refresh does not make the row rhythmically jump when
-                    // 100% ↔ 99% or 9.9 W ↔ 10.0 W changes one digit.
-                    parts.push(format!("{percent:>3}%"));
-                }
-            }
-            match watts {
-                Some((w, crate::sysmon::WattsDirection::Charging)) => {
-                    parts.push(format!(
-                        "↑ {} W {}",
-                        crate::sysmon::watts_value_text(w),
-                        strings.panel_watts_charging
-                    ));
-                }
-                Some((w, crate::sysmon::WattsDirection::Discharging)) => {
-                    parts.push(format!(
-                        "↓ {} W {}",
-                        crate::sysmon::watts_value_text(w),
-                        strings.panel_watts_consumption
-                    ));
-                }
-                None => {
-                    if battery.charging {
-                        parts.push(strings.panel_battery_charging.to_owned());
-                    } else if !battery.on_ac {
-                        parts.push(strings.panel_battery_on_battery.to_owned());
-                    }
-                }
-            }
-            if items.time_remaining {
-                if let Some(seconds) = battery.seconds_remaining {
-                    if !battery.on_ac && seconds > 0 {
-                        let hours = seconds / 3600;
-                        let minutes = seconds % 3600 / 60;
-                        parts.push(format!(
-                            "{hours}:{minutes:02} {}",
-                            strings.panel_battery_time_remaining
-                        ));
-                    }
-                }
-            }
+        // --- battery hero ---------------------------------------------------
+        let mut battery_y = None;
+        if lines.battery {
+            battery_y = Some(cursor + 16.0);
+            paint_battery_hero(ui, rect, cursor, battery, battery_wmi, &items, strings, lines.battery_details);
+            cursor += if lines.battery_details { 46.0 } else { 34.0 };
+        } else if lines.battery_details {
+            // Orphaned quasi-static health facts: the user hid the live
+            // battery row but kept firmware details — small honest text row.
             ui.painter().text(
-                Pos2::new(rect.min.x + 32.0, battery_y),
-                Align2::LEFT_CENTER,
-                parts.join(" · "),
-                FontId::proportional(11.0),
-                theme::text_primary(),
-            );
-        }
-
-        // Firmware/WMI battery facts are intentionally a separate small row:
-        // they are quasi-static health data, not another live power number.
-        if lines.battery_details {
-            let details_y = next_y();
-            ui.painter().text(
-                Pos2::new(rect.min.x + 16.0, details_y),
+                Pos2::new(rect.min.x + 16.0, cursor + 10.0),
                 Align2::LEFT_CENTER,
                 ellipsize(&battery_details_text(battery_wmi, strings), 62),
                 FontId::proportional(9.7),
                 theme::text_secondary(),
             );
+            cursor += 20.0;
         }
 
-        // CPU line: usage percent plus frequency when the kernel reports it,
-        // each independently toggleable.
-        if lines.cpu {
-            let cpu_y = next_y();
-            ui.painter().text(
-                Pos2::new(rect.min.x + STATUS_LABEL_X, cpu_y),
-                Align2::LEFT_CENTER,
-                strings.panel_cpu,
-                FontId::proportional(10.5),
-                theme::text_secondary(),
-            );
-            let mut parts: Vec<String> = Vec::new();
-            if items.cpu_load {
-                match cpu_percent {
-                    Some(fraction) => parts.push(format!("{:>3.0}%", fraction * 100.0)),
-                    None => parts.push(strings.panel_unavailable.to_owned()),
-                }
-            }
-            if items.cpu_freq {
-                if let Some(mhz) = cpu_mhz {
-                    parts.push(format!("{:>4.1} GHz", mhz as f32 / 1000.0));
-                }
-            }
-            ui.painter().text(
-                Pos2::new(rect.min.x + STATUS_VALUE_X, cpu_y),
-                Align2::LEFT_CENTER,
-                parts.join("  ·  "),
-                FontId::proportional(10.5),
-                theme::text_primary(),
-            );
-            if items.cpu_load {
-                paint_load_bar(ui, rect, cpu_y, cpu_percent, Color32::from_rgb(112, 170, 220));
-            }
+        // --- system mini-grid ------------------------------------------------
+        if lines.cpu || lines.gpu || lines.memory {
+            paint_system_grid(ui, rect, cursor, cpu_percent, cpu_mhz, gpu, memory, &items, strings, lines);
+            cursor += SYSTEM_GRID_HEIGHT;
         }
 
-        if lines.gpu {
-            let gpu_y = next_y();
-            ui.painter().text(
-                Pos2::new(rect.min.x + STATUS_LABEL_X, gpu_y),
-                Align2::LEFT_CENTER,
-                strings.panel_gpu,
-                FontId::proportional(10.5),
-                theme::text_secondary(),
-            );
-            ui.painter().text(
-                Pos2::new(rect.min.x + STATUS_VALUE_X, gpu_y),
-                Align2::LEFT_CENTER,
-                ellipsize(&gpu_value_text(gpu, strings), 34),
-                FontId::proportional(10.5),
-                theme::text_primary(),
-            );
-            paint_load_bar(
-                ui,
-                rect,
-                gpu_y,
-                gpu.utilization_percent.map(|percent| percent / 100.0),
-                Color32::from_rgb(178, 142, 220),
-            );
-        }
-
-        if lines.memory {
-            let memory_y = next_y();
-            ui.painter().text(
-                Pos2::new(rect.min.x + STATUS_LABEL_X, memory_y),
-                Align2::LEFT_CENTER,
-                strings.panel_memory,
-                FontId::proportional(10.5),
-                theme::text_secondary(),
-            );
-            ui.painter().text(
-                Pos2::new(rect.min.x + STATUS_VALUE_X, memory_y),
-                Align2::LEFT_CENTER,
-                ellipsize(&memory_value_text(memory, strings), 34),
-                FontId::proportional(10.5),
-                theme::text_primary(),
-            );
-        }
-
-        // Round-12 thermal visual block: the privileged broker's telemetry
-        // as hero readouts, trend sparkline and duty bar — the Tesla-service
-        // language. Positioned after the text rows by explicit arithmetic
-        // (it is always the last block in the card) rather than the 20 px
-        // row pitch, because it owns THERMAL_BLOCK_HEIGHT of vertical space.
+        // --- thermal visual block --------------------------------------------
         if lines.hardware {
             if let Some(hw) = panel.and_then(|panel| panel.hw) {
                 let history: Vec<f32> = panel
@@ -1974,8 +1839,7 @@ impl ToolkitApp {
                             .collect()
                     })
                     .unwrap_or_default();
-                let block_top = rect.min.y + 12.0 + line_index * 20.0 + 4.0;
-                paint_thermal_block(ui, rect, block_top, hw, &history, strings);
+                paint_thermal_block(ui, rect, cursor, hw, &history, strings);
             }
         }
 
@@ -1994,6 +1858,268 @@ impl ToolkitApp {
         }
     }
 
+}
+
+/// Round-12 battery hero: the charge percent as the large hero number with
+/// the battery glyph, live power flow direction in watts and remaining time
+/// — the same facts the text row carried, visual-first. Firmware health
+/// facts fold in as a small-caps line when the details item is enabled.
+/// Every field degrades independently; nothing invented.
+fn paint_battery_hero(
+    ui: &mut egui::Ui,
+    card_rect: egui::Rect,
+    top: f32,
+    battery: Option<BatteryStatus>,
+    battery_wmi: Option<BatteryWmiDetails>,
+    items: &crate::config::DisplayItems,
+    strings: &crate::i18n::Strings,
+    with_details: bool,
+) {
+    let painter = ui.painter();
+    let left = card_rect.min.x + 16.0;
+    let Some(battery) = battery.filter(|b| b.present) else {
+        painter.text(
+            Pos2::new(left, top + 14.0),
+            Align2::LEFT_CENTER,
+            strings.panel_unavailable,
+            FontId::proportional(10.5),
+            theme::text_secondary(),
+        );
+        return;
+    };
+
+    let fill = battery.percent.unwrap_or(0) as f32 / 100.0;
+    let state_color = if battery.on_ac {
+        Color32::from_rgb(120, 200, 130)
+    } else {
+        theme::text_secondary()
+    };
+    theme::draw_battery(
+        painter,
+        Pos2::new(left + 2.0, top + 15.0),
+        fill,
+        battery.charging,
+        state_color,
+    );
+
+    // Hero percent — the same 24 px visual weight as the thermal readouts.
+    if items.battery_percent {
+        viz::paint_big_readout(
+            painter,
+            left + 76.0,
+            top,
+            &battery.percent.map_or_else(|| "\u{2014}".to_owned(), |p| format!("{p}")),
+            "%",
+            "",
+            if battery.on_ac {
+                Color32::from_rgb(126, 200, 132)
+            } else {
+                theme::text_primary()
+            },
+        );
+    }
+
+    // Power flow + time remaining as the state line right of the hero: the
+    // semantic content of the old text row, minus the sentence noise.
+    let mut state_parts: Vec<String> = Vec::new();
+    if items.watts {
+        match crate::sysmon::watts_display(&battery) {
+            Some((w, crate::sysmon::WattsDirection::Charging)) => {
+                state_parts.push(format!("\u{2191} {} W", crate::sysmon::watts_value_text(w)));
+            }
+            Some((w, crate::sysmon::WattsDirection::Discharging)) => {
+                state_parts.push(format!("\u{2193} {} W", crate::sysmon::watts_value_text(w)));
+            }
+            None => {}
+        }
+    }
+    if items.time_remaining {
+        if let Some(seconds) = battery.seconds_remaining {
+            if !battery.on_ac && seconds > 0 {
+                state_parts.push(format!("{}:{:02}", seconds / 3600, seconds % 3600 / 60));
+            }
+        }
+    }
+    if state_parts.is_empty() {
+        if battery.charging {
+            state_parts.push(strings.panel_battery_charging.to_owned());
+        } else if !battery.on_ac {
+            state_parts.push(strings.panel_battery_on_battery.to_owned());
+        }
+    }
+    painter.text(
+        Pos2::new(left + 148.0, top + 12.0),
+        Align2::LEFT_CENTER,
+        state_parts.join("  \u{00b7}  "),
+        FontId::proportional(12.5),
+        state_color,
+    );
+
+    if with_details {
+        painter.text(
+            Pos2::new(left, top + 36.0),
+            Align2::LEFT_CENTER,
+            ellipsize(&battery_details_text(battery_wmi, strings), 66).to_uppercase(),
+            FontId::proportional(8.0),
+            viz::label_color(),
+        );
+    }
+}
+
+/// Round-12 system mini-grid: CPU, GPU and memory as equal-width visual
+/// mini-readouts — caps label, medium value, micro proportion bar. Replaces
+/// the three text rows; honors the same per-item display toggles.
+fn paint_system_grid(
+    ui: &mut egui::Ui,
+    card_rect: egui::Rect,
+    top: f32,
+    cpu_percent: Option<f32>,
+    cpu_mhz: Option<u32>,
+    gpu: GpuStatus,
+    memory: Option<MemoryStatus>,
+    items: &crate::config::DisplayItems,
+    strings: &crate::i18n::Strings,
+    lines: StatusLineVisibility,
+) {
+    let painter = ui.painter();
+    let left = card_rect.min.x + 16.0;
+    let width = card_rect.width() - 32.0;
+    let third = width / 3.0;
+
+    let mut column = 0usize;
+
+    if lines.cpu {
+        let center = left + third * (column as f32 + 0.5);
+        column += 1;
+        let value = if items.cpu_load {
+            cpu_percent.map_or_else(|| "\u{2014}".to_owned(), |fraction| format!("{:.0}", fraction * 100.0))
+        } else {
+            cpu_mhz.map_or_else(|| "\u{2014}".to_owned(), |mhz| format!("{:.1}", mhz as f32 / 1000.0))
+        };
+        let unit = if items.cpu_load { "%" } else { "GHz" };
+        let sub = if items.cpu_load && items.cpu_freq {
+            cpu_mhz.map(|mhz| format!("{:.1} GHz", mhz as f32 / 1000.0))
+        } else {
+            None
+        };
+        paint_grid_cell(
+            painter,
+            center,
+            third - 12.0,
+            top,
+            strings.panel_cpu,
+            &value,
+            unit,
+            sub.as_deref(),
+            if items.cpu_load { cpu_percent } else { None },
+            Color32::from_rgb(112, 170, 220),
+        );
+    }
+
+    if lines.gpu {
+        let center = left + third * (column as f32 + 0.5);
+        column += 1;
+        let value = gpu
+            .utilization_percent
+            .map_or_else(|| "\u{2014}".to_owned(), |percent| format!("{percent:.0}"));
+        let sub = gpu
+            .shared_memory_bytes
+            .map(|bytes| format!("{:.1} GiB", bytes as f32 / (1u64 << 30) as f32));
+        paint_grid_cell(
+            painter,
+            center,
+            third - 12.0,
+            top,
+            strings.panel_gpu,
+            &value,
+            "%",
+            sub.as_deref(),
+            gpu.utilization_percent.map(|percent| percent / 100.0),
+            Color32::from_rgb(178, 142, 220),
+        );
+    }
+
+    if lines.memory {
+        let center = left + third * (column as f32 + 0.5);
+        let (value, sub, fraction) = match memory {
+            Some(memory) if memory.total_bytes > 0 => {
+                let used = memory.total_bytes - memory.available_bytes;
+                let fraction = used as f32 / memory.total_bytes as f32;
+                (
+                    format!("{:.0}", fraction * 100.0),
+                    Some(format!(
+                        "{:.1}/{:.1} GiB",
+                        used as f32 / (1u64 << 30) as f32,
+                        memory.total_bytes as f32 / (1u64 << 30) as f32
+                    )),
+                    Some(fraction),
+                )
+            }
+            _ => ("\u{2014}".to_owned(), None, None),
+        };
+        paint_grid_cell(
+            painter,
+            center,
+            third - 12.0,
+            top,
+            strings.panel_memory,
+            &value,
+            "%",
+            sub.as_deref(),
+            fraction,
+            Color32::from_rgb(126, 200, 160),
+        );
+    }
+}
+
+/// One mini-readout cell of the system grid: caps label on top, medium
+/// value with unit, optional tiny subline fact, micro proportion bar.
+#[allow(clippy::too_many_arguments)]
+fn paint_grid_cell(
+    painter: &egui::Painter,
+    center_x: f32,
+    width: f32,
+    top: f32,
+    label: &str,
+    value: &str,
+    unit: &str,
+    subline: Option<&str>,
+    fraction: Option<f32>,
+    color: Color32,
+) {
+    painter.text(
+        Pos2::new(center_x, top),
+        Align2::CENTER_TOP,
+        label.to_uppercase(),
+        FontId::proportional(8.0),
+        viz::label_color(),
+    );
+    let value_font = FontId::proportional(15.0);
+    let unit_color = Color32::from_rgba_unmultiplied(255, 255, 255, 140);
+    let value_galley = painter.layout_no_wrap(value.to_owned(), value_font, theme::text_primary());
+    let unit_galley = painter.layout_no_wrap(format!(" {unit}"), FontId::proportional(8.5), unit_color);
+    let total_w = value_galley.size().x + unit_galley.size().x;
+    let value_w = value_galley.size().x;
+    let start_x = center_x - total_w / 2.0;
+    painter.galley(Pos2::new(start_x, top + 11.0), value_galley, theme::text_primary());
+    painter.galley(Pos2::new(start_x + value_w, top + 17.0), unit_galley, unit_color);
+
+    if let Some(subline) = subline {
+        painter.text(
+            Pos2::new(center_x, top + 29.0),
+            Align2::CENTER_TOP,
+            subline,
+            FontId::proportional(8.0),
+            theme::text_secondary(),
+        );
+    }
+    if let Some(fraction) = fraction {
+        let bar_rect = egui::Rect::from_min_size(
+            Pos2::new(center_x - width / 2.0, top + 40.0),
+            Vec2::new(width, 3.0),
+        );
+        viz::paint_proportion_bar(painter, bar_rect, fraction, color);
+    }
 }
 
 /// Round-12 thermal visual block — the Tesla-service surface: hero readouts
