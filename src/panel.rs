@@ -1699,18 +1699,32 @@ impl ToolkitApp {
             return;
         };
 
-        let average = snapshot
-            .stats
-            .weighted_percent_per_hour
-            .map(|value| format!("{value:.2}%/h"))
-            .unwrap_or_else(|| strings.panel_sleep_average_unknown.to_owned());
-        ui.painter().text(
-            Pos2::new(rect.min.x + 12.0, rect.min.y + 31.0),
-            Align2::LEFT_CENTER,
-            format!("{}: {average}", strings.panel_sleep_average_label),
-            FontId::proportional(10.0),
-            theme::text_primary(),
-        );
+        // Round-12 sleep visual block: the weighted drain rate as the hero
+        // metric, guardian state as a semantic line, recent sessions as a
+        // colored timeline strip — sleep quality visible at a glance instead
+        // of a wall of timestamps. Card geometry is unchanged.
+        let content_left = rect.min.x + 12.0;
+        let content_width = rect.width() - 24.0;
+
+        if let Some(rate) = snapshot.stats.weighted_percent_per_hour {
+            viz::paint_big_readout(
+                ui.painter(),
+                content_left + 56.0,
+                rect.min.y + 22.0,
+                &format!("{rate:.2}"),
+                "%/h",
+                strings.panel_sleep_average_label,
+                theme::text_primary(),
+            );
+        } else {
+            ui.painter().text(
+                Pos2::new(content_left, rect.min.y + 32.0),
+                Align2::LEFT_CENTER,
+                format!("{}: {}", strings.panel_sleep_average_label, strings.panel_sleep_average_unknown),
+                FontId::proportional(10.0),
+                theme::text_primary(),
+            );
+        }
 
         let thresholds = crate::sleepguardian::GuardianThresholds {
             ac_minutes: self.store.config.hibernate_after_sleep_minutes_ac,
@@ -1723,54 +1737,83 @@ impl ToolkitApp {
                 .operational_auto_hibernate_blockers(thresholds)
                 .is_empty();
         let activations = snapshot.guardian.hibernate_requests + snapshot.guardian.rehibernate_requests;
+        let guardian_state = if !guardian_on {
+            strings.panel_sleep_guardian_off
+        } else if guardian_blocked {
+            strings.panel_sleep_guardian_blocked
+        } else {
+            strings.panel_sleep_guardian_active
+        };
+        let guardian_color = if !guardian_on {
+            theme::text_faint()
+        } else if guardian_blocked {
+            Color32::from_rgb(224, 168, 88)
+        } else {
+            Color32::from_rgb(126, 200, 132)
+        };
         let savings = snapshot
             .guardian
             .estimated_saved_percent_points
-            .map(|value| format!("{} ≈{value:.1}%", strings.panel_sleep_saved_estimate))
-            .unwrap_or_else(|| strings.panel_sleep_estimate_unknown.to_owned());
-        let guardian_text = ellipsize(
-            &format!(
-                "{}: {} · ×{} · {}",
-                strings.panel_sleep_guardian_label,
-                if !guardian_on {
-                    strings.panel_sleep_guardian_off
-                } else if guardian_blocked {
-                    strings.panel_sleep_guardian_blocked
-                } else {
-                    strings.panel_sleep_guardian_active
-                },
-                activations,
-                savings
-            ),
-            62,
-        );
+            .map(|value| format!(" ≈{value:.1}%", ))
+            .unwrap_or_default();
         ui.painter().text(
-            Pos2::new(rect.min.x + 12.0, rect.min.y + 48.0),
-            Align2::LEFT_CENTER,
-            guardian_text,
-            FontId::proportional(9.5),
-            theme::text_secondary(),
+            Pos2::new(rect.max.x - 12.0, rect.min.y + 30.0),
+            Align2::RIGHT_CENTER,
+            ellipsize(&format!("{guardian_state} ×{activations}{savings}"), 34),
+            FontId::proportional(10.0),
+            guardian_color,
         );
 
+        // Session timeline: up to eight recent sessions as duration-scaled
+        // segments, oldest on the left. Color encodes measured drain quality
+        // — green is healthy sleep, red is the machine burning battery in
+        // its bag. Hibernated or unmeasurable sessions are intentionally
+        // neutral rather than dressed up as good or bad news.
+        let strip_y = rect.min.y + 64.0;
+        let strip_height = 9.0;
         if snapshot.recent_sessions.is_empty() {
             ui.painter().text(
-                Pos2::new(rect.min.x + 12.0, rect.min.y + 67.0),
+                Pos2::new(content_left, strip_y + 4.0),
                 Align2::LEFT_CENTER,
                 strings.panel_sleep_no_sessions,
                 FontId::proportional(9.5),
                 theme::text_faint(),
             );
-            return;
-        }
-
-        for (index, session) in snapshot.recent_sessions.iter().take(2).enumerate() {
-            let y = rect.min.y + 67.0 + index as f32 * 17.0;
+        } else {
+            let sessions: Vec<&crate::sleepjournal::SleepSession> = snapshot
+                .recent_sessions
+                .iter()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let total_ms: i64 = sessions
+                .iter()
+                .map(|session| session.duration_ms().max(1))
+                .sum();
+            let gap = 2.0;
+            let usable = content_width - gap * (sessions.len().saturating_sub(1)) as f32;
+            let mut cursor_x = content_left;
+            for session in &sessions {
+                let width = (usable * session.duration_ms().max(1) as f32 / total_ms as f32).max(3.0);
+                let color = session_color(session);
+                let segment = egui::Rect::from_min_size(
+                    Pos2::new(cursor_x, strip_y),
+                    Vec2::new(width, strip_height),
+                );
+                ui.painter().rect_filled(segment, 2.0, color);
+                cursor_x += width + gap;
+            }
+            // Duration captions under the strip: total span covered and the
+            // newest session's length — the facts the text rows carried,
+            // minus the timestamp noise.
             ui.painter().text(
-                Pos2::new(rect.min.x + 12.0, y),
-                Align2::LEFT_CENTER,
-                sleep_session_line(session, strings),
-                FontId::proportional(9.3),
-                theme::text_secondary(),
+                Pos2::new(content_left, strip_y + strip_height + 5.0),
+                Align2::LEFT_TOP,
+                timeline_span_text(&sessions, strings),
+                FontId::proportional(8.0),
+                theme::text_faint(),
             );
         }
     }
@@ -2409,6 +2452,51 @@ pub(crate) fn drain_measurement_text(
                 )
             }
         }
+    }
+}
+
+/// Round-12 timeline segment color: measured drain quality drives the hue.
+/// Thresholds mirror the guardian's own notion of healthy sleep — under
+/// 0.75 %/h the machine is sleeping properly, above 2 %/h something kept it
+/// awake. Hibernate sessions and sessions without endpoints are neutral.
+fn session_color(session: &crate::sleepjournal::SleepSession) -> Color32 {
+    if crate::sleepforensics::is_hibernate_session(session) {
+        return Color32::from_rgb(88, 106, 138);
+    }
+    match crate::sleepjournal::assess_drain(session) {
+        Some(measurement) if measurement.percent_per_hour <= 0.75 => {
+            Color32::from_rgb(96, 178, 120)
+        }
+        Some(measurement) if measurement.percent_per_hour <= 2.0 => {
+            Color32::from_rgb(206, 164, 84)
+        }
+        Some(_) => Color32::from_rgb(206, 96, 84),
+        None => Color32::from_rgb(72, 76, 92),
+    }
+}
+
+/// Compact caption of the timeline coverage: number of sessions and the
+/// span they cover, e.g. "8 sessions · 3 days". Honest degradation to
+/// hours when the journal is young.
+fn timeline_span_text(
+    sessions: &[&crate::sleepjournal::SleepSession],
+    strings: &crate::i18n::Strings,
+) -> String {
+    let _ = strings;
+    let Some(first) = sessions.first() else {
+        return String::new();
+    };
+    let Some(last) = sessions.last() else {
+        return String::new();
+    };
+    let span_ms = last.wake_unix_ms - first.sleep_unix_ms;
+    let hours = span_ms / 3_600_000;
+    if hours >= 48 {
+        format!("{} sessions · {} days", sessions.len(), hours / 24)
+    } else if hours >= 1 {
+        format!("{} sessions · {hours} h", sessions.len())
+    } else {
+        format!("{} sessions", sessions.len())
     }
 }
 
