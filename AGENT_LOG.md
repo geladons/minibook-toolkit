@@ -1281,3 +1281,61 @@ Validation performed without touching EC hardware:
 - The physical capture was deliberately NOT run by the agent: it requires the user to unplug/replug the charger. The next measurement is exactly `scripts\capture-ec-charge-maps.ps1` elevated, then recording the resulting decision in `docs/EC-CHARGE-RECON.md` and this log.
 
 Integration note: `src/ecrecon.rs` and the `pub mod ecrecon` line were swept into local commit `776d488` together with parallel visual-work changes by the concurrent round-12 workflow. The remaining phase-0 files are committed separately. No production service, EC RAM write, charger write, sleep/hibernate action, reboot or remote push was performed.
+
+## Round 12 (in progress) — visual transformation (Tesla-service language) + advanced fan control
+
+### Visual transformation of the panel status surfaces (cee6795, bb6c903, 776d488)
+
+The round-11 panel carried correct data as small text rows; the round-12 redesign
+moves every status surface to visual-first blocks while keeping the exact same
+telemetry semantics and visibility toggles:
+
+- battery hero: large percent readout, power-flow direction in watts, time
+  remaining, firmware health facts as a small-caps line; redundant captions
+  dropped where the glyph context already carries them;
+- system mini-grid: CPU/GPU/memory as centered mini-readouts (caps label,
+  medium value, subline fact, micro proportion bar) replacing three text rows;
+- thermal visual block: package temperature/power/fan rpm as 24 px hero
+  readouts, live temperature sparkline from a 90-sample ring buffer, fan duty
+  proportion bar — the privileged broker's data presented at the priority it
+  deserves;
+- sleep visual block: weighted drain rate hero, guardian state with semantic
+  color, recent sessions as a duration-scaled timeline strip colored by
+  measured drain quality (green <=0.75 %/h, amber <=2 %/h, red above; hibernate
+  and unmeasured sessions intentionally neutral rather than dressed up).
+- layout arithmetic fully block-based and pure-tested; the panel height
+  adapts per visibility block.
+
+### Advanced fan control (8c76711)
+
+The fan controller was already curve-based internally (two-anchor linear
+interpolation with ramping, readback verification, thermal-emergency override,
+fail-closed release); what was primitive was exposure. Round 12 opens it:
+
+- wire protocol: FanModeWire::Custom{anchors}/Manual{duty} flow through the
+  existing set_mode path with unchanged safety machinery;
+- validation contract (hard refusal pre-hardware): duties inside the validated
+  write envelope 32..=74, temperatures 30..=95 C, anchors >=3 C apart,
+  non-decreasing progression; invalid input is indistinguishable from unknown
+  mode;
+- manual hold implemented as a degenerate flat curve — zero control-loop
+  special cases, emergency override still wins (pinned by test);
+- settings UI: visual curve editor with two draggable anchors, the validated
+  envelope as a highlighted band, pixel-level enforcement of the monotonicity
+  rules so the UI cannot produce a curve the service would refuse; commit on
+  drag release only;
+- manual mode slider whose range IS the validated envelope;
+- config schema in canonical raw units (whole degrees C, duty/255 exactly as
+  the panel displays) — one scale everywhere, no conversion ambiguity;
+- hotkey rotation documents advanced shapes cycling out to auto rather than
+  morphing into presets;
+- 8 new safety-contract tests; 403/403 lib tests green; clippy clean for the
+  touched files.
+
+### Known boundary honestly presented to the user
+
+The validated write envelope (raw duty 32..=74 of 255, i.e. roughly the quiet
+half of the fan's range) is a live-qualification boundary, not a hardware
+limit. Extending it requires a controlled sustained-load qualification
+ceremony on the machine — deferred as its own exercise, not rushed inside a
+feature round. The editor visualizes this boundary instead of hiding it.
