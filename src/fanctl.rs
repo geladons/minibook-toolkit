@@ -121,6 +121,57 @@ pub fn curve_for_mode(mode: FanModeWire) -> Option<FanCurve> {
             high_temp_centic: 7_000,
             high_duty: MAX_VALIDATED_FAN_DUTY,
         }),
+        FanModeWire::Custom {
+            low_temp_centic,
+            low_duty,
+            high_temp_centic,
+            high_duty,
+        } => custom_curve_validated(FanCurve {
+            low_temp_centic,
+            low_duty,
+            high_temp_centic,
+            high_duty,
+        }),
+        FanModeWire::Manual { duty } => {
+            if duty_write_valid(duty) && duty != 0 {
+                // Flat degenerate curve: the interpolation arithmetic is a
+                // constant function here, so every pipeline invariant holds
+                // without special-casing the control loop.
+                Some(FanCurve {
+                    low_temp_centic: 0,
+                    low_duty: duty,
+                    high_temp_centic: 1,
+                    high_duty: duty,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Validation contract for user-shaped curves (round 12). Every rule is a
+/// hard refusal computed before any hardware mutation; invalid input must
+/// behave exactly like an unknown mode — the unsupported error path, never
+/// a partial application. Rules:
+/// * both duties inside the validated write set {0 excluded — a stopped fan
+///   is never a curve endpoint outside the emergency/release paths};
+/// * temperatures inside the physically sane sensor band 30..=95 °C;
+/// * strictly ordered anchors with at least 3 °C of separation, so the
+///   interpolation never degenerates into a division-by-zero-adjacent cliff;
+/// * non-decreasing duty with temperature — an inverted curve is not a
+///   cooling policy, it is a mistake the UI failed to prevent.
+pub fn custom_curve_validated(curve: FanCurve) -> Option<FanCurve> {
+    let duties_valid = (MIN_VALIDATED_FAN_DUTY..=MAX_VALIDATED_FAN_DUTY).contains(&curve.low_duty)
+        && (MIN_VALIDATED_FAN_DUTY..=MAX_VALIDATED_FAN_DUTY).contains(&curve.high_duty);
+    let temps_valid = (3_000..=9_500).contains(&curve.low_temp_centic)
+        && (3_000..=9_500).contains(&curve.high_temp_centic);
+    let ordered = curve.high_temp_centic >= curve.low_temp_centic + 300;
+    let monotone = curve.high_duty >= curve.low_duty;
+    if duties_valid && temps_valid && ordered && monotone {
+        Some(curve)
+    } else {
+        None
     }
 }
 
@@ -1179,6 +1230,8 @@ fn mode_name(mode: FanModeWire) -> &'static str {
         FanModeWire::Quiet => "quiet",
         FanModeWire::Balanced => "balanced",
         FanModeWire::Performance => "performance",
+        FanModeWire::Custom { .. } => "custom",
+        FanModeWire::Manual { .. } => "manual",
     }
 }
 
@@ -1802,5 +1855,131 @@ mod tests {
         assert!(ctl.is_owned());
         assert!(marker_in(&dir).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    // ---- round-12 advanced control: custom curve and manual validation ----
+
+    #[test]
+    fn custom_curve_valid_input_accepted_unchanged() {
+        let curve = curve_for_mode(FanModeWire::Custom {
+            low_temp_centic: 5_000,
+            low_duty: 34,
+            high_temp_centic: 7_500,
+            high_duty: 70,
+        });
+        assert_eq!(
+            curve,
+            Some(FanCurve {
+                low_temp_centic: 5_000,
+                low_duty: 34,
+                high_temp_centic: 7_500,
+                high_duty: 70,
+            })
+        );
+    }
+
+    #[test]
+    fn custom_curve_rejects_duties_outside_validated_envelope() {
+        // 30 is inside the untested 1..=31 band; 75+ exceeds the validated
+        // maximum. Both must be refused before hardware.
+        for (low, high) in [(30u8, 60u8), (34, 75), (0, 60), (34, 0)] {
+            assert_eq!(
+                curve_for_mode(FanModeWire::Custom {
+                    low_temp_centic: 5_000,
+                    low_duty: low,
+                    high_temp_centic: 7_500,
+                    high_duty: high,
+                }),
+                None,
+                "duty pair {low}/{high} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_curve_rejects_inverted_or_crowded_temperatures() {
+        // inverted anchors
+        assert_eq!(
+            curve_for_mode(FanModeWire::Custom {
+                low_temp_centic: 7_500,
+                low_duty: 34,
+                high_temp_centic: 5_000,
+                high_duty: 70,
+            }),
+            None
+        );
+        // 2 °C separation — below the 3 °C minimum margin
+        assert_eq!(
+            curve_for_mode(FanModeWire::Custom {
+                low_temp_centic: 5_000,
+                low_duty: 34,
+                high_temp_centic: 5_200,
+                high_duty: 70,
+            }),
+            None
+        );
+        // physically absurd sensor values
+        assert_eq!(
+            curve_for_mode(FanModeWire::Custom {
+                low_temp_centic: 500,
+                low_duty: 34,
+                high_temp_centic: 12_000,
+                high_duty: 70,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn custom_curve_rejects_inverted_duty_progression() {
+        assert_eq!(
+            curve_for_mode(FanModeWire::Custom {
+                low_temp_centic: 5_000,
+                low_duty: 70,
+                high_temp_centic: 7_500,
+                high_duty: 34,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn custom_flat_curve_is_accepted() {
+        // Equal duties at both anchors is the curve-shaped way of holding a
+        // fixed level with hysteresis-free monotonicity — valid.
+        assert!(curve_for_mode(FanModeWire::Custom {
+            low_temp_centic: 5_000,
+            low_duty: 50,
+            high_temp_centic: 7_500,
+            high_duty: 50,
+        })
+        .is_some());
+    }
+
+    #[test]
+    fn manual_duty_produces_flat_curve_inside_envelope() {
+        let curve = curve_for_mode(FanModeWire::Manual { duty: 48 }).expect("valid manual");
+        // target is the same at every temperature a sensor can report
+        for temp in [0, 3_000, 6_500, 8_499, 9_500] {
+            assert_eq!(curve_target(curve, temp), 48);
+        }
+    }
+
+    #[test]
+    fn manual_duty_rejects_invalid_values() {
+        assert_eq!(curve_for_mode(FanModeWire::Manual { duty: 0 }), None);
+        assert_eq!(curve_for_mode(FanModeWire::Manual { duty: 20 }), None);
+        assert_eq!(curve_for_mode(FanModeWire::Manual { duty: 100 }), None);
+    }
+
+    #[test]
+    fn emergency_override_wins_over_manual_hold() {
+        // The one safety property that must survive every advanced shape:
+        // a manual hold at minimum duty must still jump to maximum at the
+        // thermal emergency threshold. The loop computes emergency before
+        // consulting the curve — this test pins the arithmetic contract.
+        let curve = curve_for_mode(FanModeWire::Manual { duty: 32 }).expect("valid manual");
+        assert_eq!(curve_target(curve, THERMAL_EMERGENCY_CENTIC - 1), 32);
+        // ramp_step with emergency=true jumps directly regardless of curve
+        assert_eq!(ramp_step(32, MAX_VALIDATED_FAN_DUTY, true), Some(MAX_VALIDATED_FAN_DUTY));
     }
 }

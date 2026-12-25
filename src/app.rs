@@ -2811,6 +2811,13 @@ impl ToolkitApp {
                         FanModeWire::Quiet => FanModeWire::Balanced,
                         FanModeWire::Balanced => FanModeWire::Performance,
                         FanModeWire::Performance => FanModeWire::Auto,
+                        // Advanced shapes are outside the hotkey rotation:
+                        // cycling from a user-shaped curve or manual hold
+                        // returns to firmware auto rather than silently
+                        // discarding the shape into a named preset.
+                        FanModeWire::Custom { .. } | FanModeWire::Manual { .. } => {
+                            FanModeWire::Auto
+                        }
                     };
                     crate::hwclient::set_fan_mode(next).map_err(|error| error.to_string())
                 })();

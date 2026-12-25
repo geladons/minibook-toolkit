@@ -1932,19 +1932,100 @@ impl ToolkitApp {
                     Mode::Normal => strings.mode_normal,
                     Mode::Max => strings.mode_max,
                 };
+                let current = self.store.config.hardware.fan_for(power_mode);
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(mode_name)
                             .size(11.0)
                             .color(theme::text_secondary()),
                     );
-                    let current = self.store.config.hardware.fan_for(power_mode);
                     for (fan_mode, label) in fan_modes {
-                        if ui.selectable_label(current == fan_mode, label).clicked() && current != fan_mode {
+                        if ui
+                            .selectable_label(fan_mode_same_variant(current, fan_mode), label)
+                            .clicked()
+                            && !fan_mode_same_variant(current, fan_mode)
+                        {
                             self.settings_actions.push(SettingsAction::SetFanMode(power_mode, fan_mode));
                         }
                     }
+                    // Advanced shapes round out the row: seeded from the
+                    // balanced preset anchors so the first editor open is a
+                    // sensible curve rather than an arbitrary one.
+                    let custom_seed = crate::config::FanModeConfig::Custom {
+                        low_temp_c: 50,
+                        low_duty_raw: 38,
+                        high_temp_c: 75,
+                        high_duty_raw: 74,
+                    };
+                    let manual_seed = crate::config::FanModeConfig::Manual { duty_raw: 46 };
+                    for (seed, label) in [
+                        (custom_seed, strings.fan_mode_custom),
+                        (manual_seed, strings.fan_mode_manual),
+                    ] {
+                        if ui
+                            .selectable_label(fan_mode_same_variant(current, seed), label)
+                            .clicked()
+                            && !fan_mode_same_variant(current, seed)
+                        {
+                            self.settings_actions.push(SettingsAction::SetFanMode(power_mode, seed));
+                        }
+                    }
                 });
+                // Inline editors: the curve graph for Custom, the hold
+                // slider for Manual. Editor mutations write through the
+                // same SettingsAction path as preset selection — intent is
+                // uniform, the app layer applies.
+                match current {
+                    crate::config::FanModeConfig::Custom {
+                        low_temp_c,
+                        low_duty_raw,
+                        high_temp_c,
+                        high_duty_raw,
+                    } => {
+                        if let Some(updated) = fan_curve_editor(
+                            ui,
+                            strings,
+                            power_mode,
+                            (low_temp_c, low_duty_raw, high_temp_c, high_duty_raw),
+                        ) {
+                            self.settings_actions.push(SettingsAction::SetFanMode(
+                                power_mode,
+                                crate::config::FanModeConfig::Custom {
+                                    low_temp_c: updated.0,
+                                    low_duty_raw: updated.1,
+                                    high_temp_c: updated.2,
+                                    high_duty_raw: updated.3,
+                                },
+                            ));
+                        }
+                    }
+                    crate::config::FanModeConfig::Manual { duty_raw } => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(strings.fan_manual_duty_label)
+                                    .size(10.0)
+                                    .color(theme::text_secondary()),
+                            );
+                            let mut value = duty_raw;
+                            // The slider's range IS the validated write
+                            // envelope — the honest contract, not a subset
+                            // the user must discover by error.
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut value, 32..=74)
+                                        .suffix("/255"),
+                                )
+                                .changed()
+                            {
+                                self.settings_actions.push(SettingsAction::SetFanMode(
+                                    power_mode,
+                                    crate::config::FanModeConfig::Manual { duty_raw: value },
+                                ));
+                            }
+                        });
+                    }
+                    _ => {}
+                }
             }
         });
         // Platform contention semantics: validated live in round 4 — the
@@ -2411,6 +2492,224 @@ impl ToolkitApp {
                 .color(theme::text_faint()),
         );
     }
+}
+
+/// Variant-identity comparison for fan intents: Custom/Manual carry
+/// parameters, so equality must not depend on the payload — the selector
+/// shows which SHAPE is active, not which exact numbers.
+fn fan_mode_same_variant(a: crate::config::FanModeConfig, b: crate::config::FanModeConfig) -> bool {
+    use crate::config::FanModeConfig::*;
+    matches!(
+        (a, b),
+        (Auto, Auto)
+            | (Quiet, Quiet)
+            | (Balanced, Balanced)
+            | (Performance, Performance)
+            | (Custom { .. }, Custom { .. })
+            | (Manual { .. }, Manual { .. })
+    )
+}
+
+/// Round-12 visual fan curve editor: a temperature→duty graph with two
+/// draggable anchors. The validated write envelope (32..=74 raw) is the
+/// highlighted band; everything outside is visibly dimmed because the
+/// hardware contract does not yet reach there. Dragging clamps into the
+/// envelope and enforces the monotonicity/ordering rules the controller
+/// validates — the UI cannot produce a curve the service would refuse.
+/// Returns the updated anchors once, at drag release (no per-frame intent
+/// spam; the in-progress shape lives in egui memory for painting only).
+fn fan_curve_editor(
+    ui: &mut egui::Ui,
+    strings: &crate::i18n::Strings,
+    power_mode: Mode,
+    committed: (i32, u8, i32, u8),
+) -> Option<(i32, u8, i32, u8)> {
+    use egui::{Pos2, Sense, Vec2};
+
+    const TEMP_MIN: f32 = 30.0;
+    const TEMP_MAX: f32 = 95.0;
+    const DUTY_MAX: f32 = 100.0;
+    const ENVELOPE_LO: f32 = 32.0;
+    const ENVELOPE_HI: f32 = 74.0;
+
+    let width = ui.available_width().min(330.0);
+    let height = 148.0f32;
+    let margin_left = 30.0f32;
+    let margin_bottom = 27.0f32;
+    let margin_top = 6.0f32;
+    let margin_right = 8.0f32;
+
+    let (canvas_id, canvas_rect) = ui.allocate_space(Vec2::new(width, height));
+    let _ = canvas_id;
+    let response = ui.interact(canvas_rect, ui.id().with(("fan_curve", power_mode)), Sense::drag());
+    let painter = ui.painter_at(canvas_rect);
+
+    let plot = egui::Rect::from_min_max(
+        Pos2::new(canvas_rect.min.x + margin_left, canvas_rect.min.y + margin_top),
+        Pos2::new(canvas_rect.max.x - margin_right, canvas_rect.max.y - margin_bottom),
+    );
+    let temp_to_x = |temp_c: f32| {
+        plot.min.x + (temp_c - TEMP_MIN) / (TEMP_MAX - TEMP_MIN) * plot.width()
+    };
+    let duty_to_y = |duty: f32| plot.max.y - duty / DUTY_MAX * plot.height();
+    let x_to_temp = |x: f32| {
+        TEMP_MIN + (x - plot.min.x) / plot.width() * (TEMP_MAX - TEMP_MIN)
+    };
+    let y_to_duty = |y: f32| (plot.max.y - y) / plot.height() * DUTY_MAX;
+
+    // Validated envelope band + dimmed outer regions: the write contract
+    // made visible rather than documented.
+    painter.rect_filled(plot, 3.0, Color32::from_rgb(24, 26, 38));
+    let band = egui::Rect::from_min_max(
+        Pos2::new(plot.min.x, duty_to_y(ENVELOPE_HI)),
+        Pos2::new(plot.max.x, duty_to_y(ENVELOPE_LO)),
+    );
+    painter.rect_filled(band, 0.0, Color32::from_rgb(32, 44, 42));
+
+    // Grid ticks: temperature every 10 °C on the x axis, duty envelope
+    // bounds on the y axis.
+    for temp in [40.0f32, 50.0, 60.0, 70.0, 80.0, 90.0] {
+        let x = temp_to_x(temp);
+        painter.line_segment(
+            [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
+            egui::Stroke::new(0.5, Color32::from_rgb(44, 48, 66)),
+        );
+        painter.text(
+            Pos2::new(x, plot.max.y + 2.0),
+            egui::Align2::CENTER_TOP,
+            format!("{temp:.0}"),
+            egui::FontId::proportional(7.5),
+            theme::text_faint(),
+        );
+    }
+    painter.text(
+        Pos2::new(plot.max.x, plot.max.y + 2.0),
+        egui::Align2::RIGHT_TOP,
+        strings.fan_curve_temp_axis,
+        egui::FontId::proportional(7.5),
+        theme::text_faint(),
+    );
+    for duty in [ENVELOPE_LO, ENVELOPE_HI] {
+        let y = duty_to_y(duty);
+        painter.text(
+            Pos2::new(plot.min.x - 3.0, y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{duty:.0}"),
+            egui::FontId::proportional(7.5),
+            theme::text_faint(),
+        );
+    }
+    painter.text(
+        Pos2::new(plot.min.x - 3.0, plot.min.y),
+        egui::Align2::RIGHT_TOP,
+        strings.fan_curve_duty_axis,
+        egui::FontId::proportional(7.0),
+        theme::text_faint(),
+    );
+
+    // In-progress drag state: which anchor is held, and the work-in-progress
+    // curve painted while dragging. Committed config is the source of truth
+    // whenever no drag is active.
+    let memory_id = ui.id().with(("fan_curve_drag", power_mode));
+    let mut memory = ui.memory_mut(|memory| {
+        memory
+            .data
+            .get_temp::<(usize, (i32, u8, i32, u8))>(memory_id)
+    });
+    let effective = memory.map(|(_, curve)| curve).unwrap_or(committed);
+
+    if response.drag_started() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let low_pos = Pos2::new(
+                temp_to_x(effective.0 as f32),
+                duty_to_y(effective.1 as f32),
+            );
+            let high_pos = Pos2::new(
+                temp_to_x(effective.2 as f32),
+                duty_to_y(effective.3 as f32),
+            );
+            let anchor = if pointer.distance(low_pos) <= pointer.distance(high_pos) {
+                0usize
+            } else {
+                1usize
+            };
+            memory = Some((anchor, effective));
+        }
+    }
+
+    let mut released_value = None;
+    if response.dragged() {
+        if let (Some((anchor, mut curve)), Some(pointer)) = (memory, response.interact_pointer_pos()) {
+            let temp = x_to_temp(pointer.x).clamp(TEMP_MIN, TEMP_MAX).round() as i32;
+            let duty = y_to_duty(pointer.y).clamp(ENVELOPE_LO, ENVELOPE_HI).round() as u8;
+            if anchor == 0 {
+                // Low anchor: temperature stays at least 3 °C under the
+                // high anchor; duty never exceeds the high anchor's — the
+                // monotonicity rule enforced at the pixel level.
+                curve.0 = temp.min(curve.2 - 3);
+                curve.1 = duty.min(curve.3);
+            } else {
+                curve.2 = temp.max(curve.0 + 3);
+                curve.3 = duty.max(curve.1);
+            }
+            memory = Some((anchor, curve));
+            ui.memory_mut(|mem| mem.data.insert_temp(memory_id, (anchor, curve)));
+        }
+    }
+    if response.drag_stopped() {
+        // Release frame: commit the final shape exactly once. egui reports
+        // dragged()=false on this frame, so this must live outside the
+        // dragging branch.
+        if let Some((_, curve)) = memory {
+            released_value = Some(curve);
+        }
+        ui.memory_mut(|mem| mem.data.remove::<(usize, (i32, u8, i32, u8))>(memory_id));
+    } else if !response.dragged() && memory.is_some() {
+        // Drag interrupted without a release frame (pointer lost, window
+        // focus change) — drop the in-progress shape honestly rather than
+        // committing a half-finished edit.
+        ui.memory_mut(|mem| mem.data.remove::<(usize, (i32, u8, i32, u8))>(memory_id));
+    }
+
+    let (low_t, low_d, high_t, high_d) = effective;
+    let low_pos = Pos2::new(temp_to_x(low_t as f32), duty_to_y(low_d as f32));
+    let high_pos = Pos2::new(temp_to_x(high_t as f32), duty_to_y(high_d as f32));
+
+    // Flat extension segments to the plot edges, then the interpolation
+    // line — the curve exactly as the controller evaluates it.
+    let curve_color = Color32::from_rgb(112, 170, 220);
+    painter.line_segment(
+        [Pos2::new(plot.min.x, low_pos.y), low_pos],
+        egui::Stroke::new(1.2, curve_color),
+    );
+    painter.line_segment([low_pos, high_pos], egui::Stroke::new(1.6, curve_color));
+    painter.line_segment(
+        [high_pos, Pos2::new(plot.max.x, high_pos.y)],
+        egui::Stroke::new(1.2, curve_color),
+    );
+
+    // Anchors with value captions.
+    for (pos, temp, duty) in [(low_pos, low_t, low_d), (high_pos, high_t, high_d)] {
+        painter.circle_filled(pos, 6.0, curve_color);
+        painter.circle_stroke(pos, 6.0, egui::Stroke::new(1.5, Color32::WHITE));
+        painter.text(
+            Pos2::new(pos.x, pos.y - 9.0),
+            egui::Align2::CENTER_BOTTOM,
+            format!("{temp}° · {duty}"),
+            egui::FontId::proportional(8.0),
+            theme::text_primary(),
+        );
+    }
+
+    painter.text(
+        Pos2::new(plot.min.x, canvas_rect.max.y - 2.0),
+        egui::Align2::LEFT_BOTTOM,
+        strings.fan_curve_envelope_note,
+        egui::FontId::proportional(7.5),
+        theme::text_faint(),
+    );
+
+    released_value
 }
 
 /// Actions the settings UI defers to the app shell because applying them

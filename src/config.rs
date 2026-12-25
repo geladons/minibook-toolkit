@@ -209,7 +209,22 @@ pub enum FanModeConfig {
     Quiet,
     Balanced,
     Performance,
+    /// Round-12 advanced control: a user-shaped two-anchor curve in the
+    /// product's canonical units — whole degrees Celsius and the raw EC
+    /// duty byte exactly as the panel displays it ("duty 46/255"). One
+    /// scale everywhere, no conversion ambiguity. Validation against the
+    /// engineering envelope happens at the wire boundary in the
+    /// controller; the config layer stores intent, not verdicts.
+    Custom {
+        low_temp_c: i32,
+        low_duty_raw: u8,
+        high_temp_c: i32,
+        high_duty_raw: u8,
+    },
+    /// Round-12 advanced control: fixed duty hold, raw byte units.
+    Manual { duty_raw: u8 },
 }
+
 
 impl Default for FanModeConfig {
     fn default() -> Self {
@@ -224,6 +239,18 @@ impl FanModeConfig {
             Self::Quiet => crate::hwproto::FanModeWire::Quiet,
             Self::Balanced => crate::hwproto::FanModeWire::Balanced,
             Self::Performance => crate::hwproto::FanModeWire::Performance,
+            Self::Custom {
+                low_temp_c,
+                low_duty_raw,
+                high_temp_c,
+                high_duty_raw,
+            } => crate::hwproto::FanModeWire::Custom {
+                low_temp_centic: low_temp_c * 100,
+                low_duty: low_duty_raw,
+                high_temp_centic: high_temp_c * 100,
+                high_duty: high_duty_raw,
+            },
+            Self::Manual { duty_raw } => crate::hwproto::FanModeWire::Manual { duty: duty_raw },
         }
     }
 }

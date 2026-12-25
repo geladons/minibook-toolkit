@@ -92,6 +92,23 @@ pub enum FanModeWire {
     Quiet,
     Balanced,
     Performance,
+    /// Round-12 advanced control: a user-shaped two-anchor linear curve,
+    /// validated against the same write whitelist and temperature sanity
+    /// band as the named presets before it ever reaches hardware. The
+    /// controller's safety machinery (ramping, readback verification,
+    /// thermal-emergency override, fail-closed release) applies unchanged —
+    /// custom shape, identical contract.
+    Custom {
+        low_temp_centic: i32,
+        low_duty: u8,
+        high_temp_centic: i32,
+        high_duty: u8,
+    },
+    /// Round-12 advanced control: a fixed duty hold. Represented as a
+    /// degenerate flat curve so every invariant of the curve pipeline
+    /// holds; the emergency override still wins above the thermal
+    /// threshold — manual never means unsafe.
+    Manual { duty: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
