@@ -1339,3 +1339,61 @@ half of the fan's range) is a live-qualification boundary, not a hardware
 limit. Extending it requires a controlled sustained-load qualification
 ceremony on the machine — deferred as its own exercise, not rushed inside a
 feature round. The editor visualizes this boundary instead of hiding it.
+
+## Round 13 — app-wide visual transformation + v0.13.0 production deploy (2025-12-25)
+
+User verdict on round 12: direction confirmed, two requests — battery time
+forecast in the panel, and the same visual language across the WHOLE app,
+"beautiful, professional". Round 13 delivers both.
+
+### Engineering decisions and measurements
+
+1. **settings_card() grouping primitive** — the panel's card idiom scaled to
+   document surfaces: elevated fill rgb(31,34,44), corner radius 10, symmetric
+   inner margin 14/11. Applied to all 13 settings sections; logical control
+   units (power-button branches, lid-native, lid-custom, sleep guardian,
+   capabilities, sessions, wake diagnostics, hw service, fan, RAPL, device
+   groups, ...) are now scannable cards instead of a flat wall of controls.
+   Presentation-only change: every validation contract, action path and
+   worker chain untouched — verified by the unchanged 403/403 test suite.
+
+2. **Typography layer** — section headings carry the accent-bar treatment;
+   in-card group labels render as spaced caps (the Tesla service-mode group
+   idiom). Inner pseudo-headings in the power-button section demoted to
+   subheadings inside their cards.
+
+3. **Borrow-scope surgery** — card closures capture by scope; two hoists were
+   required and are documented for future section edits: the sleep snapshot
+   unwrap (`let Some(snapshot) ... else` serves all cards, the early-return
+   error path renders the report card alone), and the hardware cross-card
+   state (pipe_reachable / setup_state / controls_on computed before the
+   first card). Rule of thumb: anything used by more than one card lives
+   outside all cards.
+
+4. **Fan selector wrapping** — six intent labels plus the mode name overflow
+   the card width; switched to horizontal_wrapped with tightened spacing and
+   shortened "Auto (firmware)" to "Auto"/"Авто" (the honesty detail already
+   lives in the mandatory warning text above the rows).
+
+5. **Battery time-remaining hero readout** — prominent right-aligned h:mm in
+   the battery hero, rendered only when discharging: on AC the number is
+   meaningless and honestly absent (was previously cramped into the small
+   status text line).
+
+6. **Deploy process hardening** — round-12 taught two lessons now encoded in
+   the r13 scripts: the user phase waits for full process exit before copying
+   (the old race let the locked exe survive), and both phases verify staged
+   binaries byte-for-byte (SHA256) before launching/starting anything.
+   Deploy evidence: app instance count exactly 1, FileVersion 0.13.0,
+   service minibook-toolkit-hw Running, service binary hash matches the
+   release build. windres needed both the binutils dir AND the rcpp-shim
+   dir on PATH — the build script warning text already documented this.
+
+7. egui deprecation sweep: Ui::id() -> Ui::scope_id() in the fan curve
+   editor; the crate now compiles with zero warnings on the windows target.
+
+Open items carried forward: EC charge-control capture ritual awaiting the
+user's yes/no; fan duty-envelope expansion qualification ceremony (needs
+~20 minutes of loud sustained load, user not yet scheduled); open-panel-on-
+wake/unlock automation offered as the honest power-button substitute, user
+has not decided.
