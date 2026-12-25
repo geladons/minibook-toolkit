@@ -1238,3 +1238,17 @@ powercfg verified before/after: machine returned to the exact pre-test scheme. F
 ### Policy test coverage (spec criterion "policy тесты полные")
 
 15 automaton tests + 4 config tests: engagement/baseline memory, transition-free re-evaluation, exact-baseline restore, transparent-unreadable foregrounds, rule-chain baseline preservation, manual-override suppression lifecycle (same-process inert, genuine-transition re-arm, case-insensitivity), no-clobber guarantees (both the manual-event path and the current!=applied guard), custom-scheme never-restore, empty-ruleset inertness, disengage-quiet, validation rules, TOML roundtrip. Suite: 357 green, linux check 0 errors.
+
+## Round 11 — rebrand to MiniBook Toolkit, first-run experience, visual polish (0.11.0)
+
+Owner decision: the product is renamed **MiniBook Toolkit**; crate, binaries (`minibook-toolkit.exe`, `minibook-toolkit-hw.exe`), user-facing strings, installer and docs follow. Historical entries above keep the `power-mode` name as written at the time.
+
+Engineering decisions and facts burned in this round:
+
+1. **Migration over abandonment.** Existing power-mode installations carry config, backups and the sleep journal. The first run of the renamed binary moves the whole legacy tree to the new config dir with rename semantics; a copy fallback publishes exact bytes at final names and NEVER overwrites or deletes the source on collision. Crash-interrupted migration converges on rerun (test: `interrupted_migration_converges_on_rerun`). Migrated configs are upgrades, not first runs — the onboarding wizard is suppressed for them (test: `migrated_tree_config_is_upgrade_not_first_run_and_preserves_backups`).
+2. **Installer AppId decision (deliberate, documented in scripts/installer.iss):** the installer KEEPS the power-mode AppId so Windows sees one upgrade path instead of duplicate uninstall entries; legacy service names are queried and cleaned alongside the new `minibook-toolkit-hw` name because `sc.exe query` exit status is service-presence truth and is not localized.
+3. **First-run wizard** (4 steps, skippable at every point, state persisted, reopenable from Settings → About): welcome with honest unofficial/community framing, live device scan reusing the Driver Hub enrichment, hardware-dependent recommendations (sleep guardian, hardware service) with explanations, and a done page pointing at tray/panel/settings. Sleep recommendations read the same read-only snapshot as the sleep settings — the scan worker is single-flight and terminating, first-run insight is not a hidden poll.
+4. **Visual polish facts:** unicode status dingbats render as tofu under the exact egui font/fallback path on Windows — status glyphs are drawn vector geometry like the rest of the product icons. Telemetry values are width-padded so 1 Hz updates do not jump horizontally when a digit is gained or lost. Interaction states (inactive/hovered/active) share one accent-driven language; semantic Eco/Normal/Max colors stay reserved for modes.
+5. **No fake telemetry:** sub-watt power draw renders as real sub-watt values rather than a rounded fake zero; GPU frequency is never synthesized from driver-specific guesses.
+
+Suite at round close: 387 green on windows-gnu, clippy clean, linux target check clean. 9 commits, `1064bac` final. Prod deployment and Gitea push remain team-lead actions.
