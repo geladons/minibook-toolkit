@@ -1,4 +1,4 @@
-# power-mode round-9 CONSOLIDATED live round - ONE user-approved elevation
+# minibook-toolkit round-9 CONSOLIDATED live round - ONE user-approved elevation
 # validates everything, in this order:
 #
 #   Phase A (hwqual-harness-r2.ps1): signature enforcement, EC diagnostic,
@@ -9,7 +9,7 @@
 #     leftover-state verification.
 #
 # What this round NEVER does: trigger sleep/hibernate, touch the unprivileged
-# power-mode tray application, write outside the qualified whitelist, or leave
+# minibook-toolkit tray application, write outside the qualified whitelist, or leave
 # anything installed. The service registration is REMOVED at the end; the
 # ownership-marker directory is deliberately preserved if release evidence
 # exists (it should not exist - that absence is itself the evidence).
@@ -47,11 +47,11 @@ Start-Sleep -Seconds 2
     Out-File -Append -Encoding utf8 $svcLog
 
 # B2. SCM start.
-sc.exe start power-mode-hw | Out-File -Append -Encoding utf8 $svcLog
+sc.exe start minibook-toolkit-hw | Out-File -Append -Encoding utf8 $svcLog
 
 $pipeReady = $false
 foreach ($i in 1..60) {
-    if (Test-Path '\\.\pipe\power-mode-hw') { $pipeReady = $true; break }
+    if (Test-Path '\\.\pipe\minibook-toolkit-hw') { $pipeReady = $true; break }
     Start-Sleep -Milliseconds 250
 }
 "service pipe_ready=$pipeReady" | Out-File -Append -Encoding utf8 $svcLog
@@ -63,7 +63,7 @@ if ($pipeReady) {
     $probeExe = Join-Path $root 'target\debug\examples\hwclient_probe.exe'
     "--- service probe output ---" | Out-File -Append -Encoding utf8 $svcLog
     cmd /c "`"$probeExe`" 2>&1" | Out-File -Append -Encoding utf8 $svcLog
-    Get-Service -Name 'power-mode-hw' |
+    Get-Service -Name 'minibook-toolkit-hw' |
         Format-List Name, Status, StartType |
         Out-File -Append -Encoding utf8 $svcLog
 } else {
@@ -72,9 +72,9 @@ if ($pipeReady) {
 }
 
 # B4. Controlled stop: exercises the SCM shutdown release path.
-sc.exe stop power-mode-hw | Out-File -Append -Encoding utf8 $svcLog
+sc.exe stop minibook-toolkit-hw | Out-File -Append -Encoding utf8 $svcLog
 Start-Sleep -Seconds 4
-Get-Service -Name 'power-mode-hw' -ErrorAction SilentlyContinue |
+Get-Service -Name 'minibook-toolkit-hw' -ErrorAction SilentlyContinue |
     Format-List Name, Status |
     Out-File -Append -Encoding utf8 $svcLog
 
@@ -82,11 +82,11 @@ Get-Service -Name 'power-mode-hw' -ErrorAction SilentlyContinue |
 & (Join-Path $root 'scripts\uninstall-service.ps1') |
     Out-File -Append -Encoding utf8 $svcLog
 
-$gone = $null -eq (Get-Service -Name 'power-mode-hw' -ErrorAction SilentlyContinue)
+$gone = $null -eq (Get-Service -Name 'minibook-toolkit-hw' -ErrorAction SilentlyContinue)
 "service fully removed=$gone" | Out-File -Append -Encoding utf8 $svcLog
 
 # B6. Copy the elevated service log evidence if present.
-$svcLogSrc = Join-Path $env:PROGRAMDATA 'power-mode\hw-service.log'
+$svcLogSrc = Join-Path $env:PROGRAMDATA 'minibook-toolkit\hw-service.log'
 if (Test-Path $svcLogSrc) {
     Copy-Item $svcLogSrc (Join-Path $out 'hw-service-log-final.txt') -Force
     "service log captured" | Out-File -Append -Encoding utf8 $svcLog

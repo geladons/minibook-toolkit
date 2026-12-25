@@ -12,7 +12,7 @@
 //! The measured cost of the parent/child repaint coupling is bounded by the
 //! panel's own 1 Hz refresh and only exists while the panel is open.
 
-use crate::app::PowerModeApp;
+use crate::app::ToolkitApp;
 use crate::mode::Mode;
 use crate::sysmon::{
     BatteryStatus, BatteryWmiDetails, CpuSampler, GpuSampler, GpuStatus, MemoryStatus,
@@ -39,7 +39,7 @@ pub const PANEL_MAX_HEIGHT: f32 = 712.0;
 pub const PANEL_MIN_HEIGHT: f32 = 314.0;
 
 /// Backwards-compatible constant for the anchoring fallback math; the live
-/// height comes from `PowerModeApp::panel_size`.
+/// height comes from `ToolkitApp::panel_size`.
 pub const PANEL_SIZE: [f32; 2] = [PANEL_WIDTH, PANEL_MAX_HEIGHT];
 
 /// Which independent telemetry lines are visible. The battery detail line is
@@ -385,7 +385,7 @@ fn spawn_panel_telemetry() -> (mpsc::Receiver<PanelTelemetry>, Arc<AtomicBool>) 
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
     let _ = std::thread::Builder::new()
-        .name("power-mode-panel-telemetry".to_owned())
+        .name("minibook-toolkit-panel-telemetry".to_owned())
         .spawn(move || {
             let mut cpu = CpuSampler::default();
             let mut gpu = GpuSampler::default();
@@ -539,7 +539,7 @@ impl Drop for PanelState {
     }
 }
 
-impl PowerModeApp {
+impl ToolkitApp {
     /// Open or toggle the flyout panel. Positioning: physical tray-icon rect
     /// converted into egui points with the monitor scale factor, clamped into
     /// the monitor bounds so the panel never leaves the screen (including
@@ -733,7 +733,7 @@ impl PowerModeApp {
         }
         let size = self.panel_size();
         let mut builder = egui::ViewportBuilder::default()
-            .with_title("power-mode panel")
+            .with_title("MiniBook Toolkit panel")
             .with_inner_size(size)
             .with_min_inner_size(size)
             .with_max_inner_size(size)
@@ -2051,9 +2051,9 @@ pub(crate) fn wake_source_text(
     session: &crate::sleepjournal::SleepSession,
     strings: &crate::i18n::Strings,
 ) -> String {
-    // The executable identity is power-mode itself, not a device-specific
+    // The executable identity is minibook-toolkit itself, not a device-specific
     // hardcoding. Owner/path evidence comes from the Power-Troubleshooter log.
-    let summary = crate::sleepforensics::summarize_wake_source(session, "power-mode.exe");
+    let summary = crate::sleepforensics::summarize_wake_source(session, "minibook-toolkit.exe");
     match summary.kind {
         crate::sleepforensics::WakeSourceKind::OurTimer => {
             strings.panel_sleep_wake_power_mode.to_owned()

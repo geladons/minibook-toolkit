@@ -1,6 +1,6 @@
 //! Fan-control state machine for the MiniBook X U300 EC profile.
 //!
-//! This is the most safety-critical module in power-mode. Every rule here is
+//! This is the most safety-critical module in minibook-toolkit. Every rule here is
 //! a direct implementation of the EC dossier's engineering contract; the
 //! module is platform-pure with injected EC/temperature access so each one of
 //! those rules is proven by synthetic tests rather than by hope:
@@ -25,7 +25,7 @@
 //!
 //! Heartbeat mapping (honest deviation note for the log): the dossier's
 //! policy→broker heartbeat exists because the reference architecture runs the
-//! curve outside the broker. power-mode runs the curve INSIDE the service, so
+//! curve outside the broker. minibook-toolkit runs the curve INSIDE the service, so
 //! there is no split-brain failure mode to detect: brain death is process
 //! death, covered by SCM restart and startup recovery. The ~1 Hz control tick
 //! IS the heartbeat: every iteration is a bounded fail-closed checkpoint over
@@ -172,9 +172,9 @@ pub fn ramp_step(current: u8, target: u8, emergency: bool) -> Option<u8> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ownership {
-    /// Firmware automatic control; power-mode holds nothing.
+    /// Firmware automatic control; minibook-toolkit holds nothing.
     Automatic,
-    /// power-mode holds manual control with a live marker.
+    /// minibook-toolkit holds manual control with a live marker.
     Owned,
     /// The manual bit is set by a foreign or unknown owner. All control —
     /// including takeover — is refused; only the supervised user-confirmed
@@ -427,7 +427,7 @@ impl<E: EcIo, T: TempSource> FanController<E, T> {
                 // construction at service start, so verify-and-release is the
                 // automatic recovery the dossier mandates.
                 self.events.push(format!(
-                    "orphaned power-mode fan ownership detected (pid {}, mode {:?}, created unix-ms {}); performing verify-and-release recovery",
+                    "orphaned MiniBook Toolkit fan ownership detected (pid {}, mode {:?}, created unix-ms {}); performing verify-and-release recovery",
                     marker.process_id, marker.mode_intent, marker.created_unix_ms
                 ));
                 match self.write_manual_bit(false) {
@@ -468,7 +468,7 @@ impl<E: EcIo, T: TempSource> FanController<E, T> {
         if self.ownership == Ownership::Foreign {
             return Err(BackendError::new(
                 HwErrorCode::Conflict,
-                "fan manual control is held by a foreign or unknown owner; power-mode does not race it — use supervised recovery after verifying no other fan tool is active",
+                "fan manual control is held by a foreign or unknown owner; MiniBook Toolkit does not race it — use supervised recovery after verifying no other fan tool is active",
             ));
         }
         let state_dir = self.require_state_dir()?.to_path_buf();
@@ -847,7 +847,7 @@ impl<E: EcIo, T: TempSource> FanController<E, T> {
                     // automatic — physically the safe end state. No writes;
                     // ownership evidence is stale and cleaned up honestly.
                     self.events.push(
-                        "manual bit was cleared underneath power-mode (firmware or foreign actor); ownership broken, hardware already automatic — marker retired without writes".to_owned(),
+                        "manual bit was cleared underneath MiniBook Toolkit (firmware or foreign actor); ownership broken, hardware already automatic — marker retired without writes".to_owned(),
                     );
                     if let Some(state_dir) = self.state_dir.clone() {
                         let _ = delete_fan_marker(&state_dir);
@@ -874,7 +874,7 @@ impl<E: EcIo, T: TempSource> FanController<E, T> {
             }
         }
 
-        // 4. Duty readback truth: the live value must be the one power-mode
+        // 4. Duty readback truth: the live value must be the one minibook-toolkit
         // last verified. Anything else is a foreign writer or firmware
         // override — evidence, never a rewrite war.
         match self.read_duty() {
@@ -1136,7 +1136,7 @@ impl<E: EcIo, T: TempSource> FanController<E, T> {
         };
         let mut detail = match control_state {
             FanControlState::OwnedManual => format!(
-                "power-mode owns manual control; mode {}; last verified duty {:?}",
+                "minibook-toolkit owns manual control; mode {}; last verified duty {:?}",
                 mode_name(self.mode_intent),
                 self.last_confirmed_duty
             ),
@@ -1271,7 +1271,7 @@ mod tests {
 
     fn test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "power-mode-fanctl-{name}-{}",
+            "minibook-toolkit-fanctl-{name}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

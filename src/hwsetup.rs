@@ -1,6 +1,6 @@
 //! UI-side orchestration of the privileged hardware service lifecycle.
 //!
-//! The hardware service is a separate elevated binary (`power-mode-hw.exe`)
+//! The hardware service is a separate elevated binary (`minibook-toolkit-hw.exe`)
 //! that normal users never invoke directly. This module gives the product UI
 //! three honest capabilities:
 //!
@@ -28,11 +28,11 @@ const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 /// Where the hardware service is in its deployment lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceSetupState {
-    /// `power-mode-hw.exe` does not exist next to the running power-mode
+    /// `minibook-toolkit-hw.exe` does not exist next to the running MiniBook Toolkit
     /// executable. Nothing can be deployed; this is a packaging/deployment
     /// fact, not a user-actionable state.
     BinaryMissing,
-    /// The binary exists but SCM has no `power-mode-hw` service.
+    /// The binary exists but SCM has no `minibook-toolkit-hw` service.
     NotInstalled,
     /// Installed but not running (includes paused/pending transitional
     /// states reported conservatively as not-yet-running).
@@ -66,7 +66,7 @@ pub fn service_binary_path() -> Result<PathBuf, String> {
     let dir = exe
         .parent()
         .ok_or_else(|| "current executable has no parent directory".to_owned())?;
-    Ok(dir.join("power-mode-hw.exe"))
+    Ok(dir.join("minibook-toolkit-hw.exe"))
 }
 
 #[cfg(windows)]
@@ -108,6 +108,30 @@ pub fn detect_setup_state() -> ServiceSetupState {
         }
         Err(error) => ServiceSetupState::Unknown(format!("query service status: {error}")),
     }
+}
+
+/// Whether the pre-rebrand service identity is still registered in SCM.
+/// Detection only needs CONNECT+QUERY access and never elevates. The
+/// settings UI uses this to surface the migration state honestly: a legacy
+/// entry means the machine carries a broken registration pointing at a
+/// deleted binary, and redeploying the service cleans it up.
+#[cfg(windows)]
+pub fn legacy_service_present() -> bool {
+    use windows_service::service::ServiceAccess;
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+
+    let manager = match ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) {
+        Ok(manager) => manager,
+        Err(_) => return false,
+    };
+    manager
+        .open_service(crate::hwservice::LEGACY_SERVICE_NAME, ServiceAccess::QUERY_STATUS)
+        .is_ok()
+}
+
+#[cfg(not(windows))]
+pub fn legacy_service_present() -> bool {
+    false
 }
 
 #[cfg(not(windows))]
@@ -196,7 +220,7 @@ fn launch_service_binary_elevated(argument: &str) -> Result<(), String> {
     }
     if !binary.exists() {
         return Err(format!(
-            "service binary {} does not exist next to power-mode",
+            "service binary {} does not exist next to MiniBook Toolkit",
             binary.display()
         ));
     }

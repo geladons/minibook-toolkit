@@ -89,7 +89,7 @@ impl AccessEcGuard {
                 {
                     // The well-known object is absent. Windows does not prove
                     // that acpi.sys participates in this cooperative object on
-                    // every system. Creating it still serializes all power-mode
+                    // every system. Creating it still serializes all minibook-toolkit
                     // broker transactions and any cooperating user-mode client;
                     // absence/participation is recorded honestly rather than
                     // silently assumed.
@@ -392,12 +392,12 @@ impl MsrIo for PawnIoDevice {
 
     fn write_msr(&mut self, msr: u32, value: u64) -> Result<(), String> {
         // Defense in depth below three other layers (IPC schema, controller
-        // policy, the signed module's own whitelist): power-mode's client
+        // policy, the signed module's own whitelist): minibook-toolkit's client
         // only ever writes one register, MSR_PKG_POWER_LIMIT. Any future code
         // path asking for anything else fails here no matter how it arose.
         if msr != MSR_PKG_POWER_LIMIT {
             return Err(format!(
-                "refusing MSR write outside the power-mode write whitelist: 0x{msr:X}"
+                "refusing MSR write outside the MiniBook Toolkit write whitelist: 0x{msr:X}"
             ));
         }
         self.execute("ioctl_write_msr", &[u64::from(msr), value], 0)
@@ -437,7 +437,7 @@ fn open_driver_only() -> Result<(PawnIoDevice, u32), String> {
 }
 
 pub fn default_module_directory() -> PathBuf {
-    if let Some(path) = std::env::var_os("POWER_MODE_HW_MODULE_DIR") {
+    if let Some(path) = std::env::var_os("MINIBOOK_TOOLKIT_HW_MODULE_DIR") {
         let path = PathBuf::from(path);
         if !path.as_os_str().is_empty() {
             return path;
@@ -454,7 +454,7 @@ pub fn default_module_directory() -> PathBuf {
     let root = std::env::var_os("PROGRAMDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    root.join("power-mode").join("modules")
+    root.join("minibook-toolkit").join("modules")
 }
 
 pub struct PawnIoBackend {
@@ -806,7 +806,7 @@ impl HardwareBackend for PawnIoBackend {
             "hardware-unavailable"
         };
         ServiceIdentity {
-            service_name: "power-mode-hw".to_owned(),
+            service_name: "minibook-toolkit-hw".to_owned(),
             service_version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol_version: crate::hwproto::PROTOCOL_VERSION,
             hardware_profile: hardware_profile.to_owned(),
@@ -877,7 +877,7 @@ impl HardwareBackend for PawnIoBackend {
             if qualification.compatible_read_only {
                 let mut detail = "read-only U300 EC whitelist qualified".to_owned();
                 if self.access_ec_mutex_preexisting == Some(false) {
-                    detail.push_str("; Access_EC was not preexisting (created cooperative power-mode mutex)");
+                    detail.push_str("; Access_EC was not preexisting (created cooperative MiniBook Toolkit mutex)");
                 }
                 if !qualification.warnings.is_empty() {
                     detail.push_str("; warnings: ");
@@ -1109,7 +1109,7 @@ impl HardwareBackend for PawnIoBackend {
             (u32::from(runtime.fan_speed_high) << 8) | u32::from(runtime.fan_speed_low),
         );
         let mut detail = if manual {
-            "manual fan bit is set by foreign or unknown ownership; power-mode has not adopted it"
+            "manual fan bit is set by foreign or unknown ownership; MiniBook Toolkit has not adopted it"
                 .to_owned()
         } else {
             "EC automatic fan control; read-only telemetry".to_owned()

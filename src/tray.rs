@@ -20,7 +20,7 @@ pub(crate) const TRAY_ICON_GUID: u128 = 0x6a6e39f4a3a947f2b74a8d7680bb51d1;
 pub(crate) fn effective_tray_icon_guid() -> u128 {
     #[cfg(debug_assertions)]
     {
-        if let Ok(text) = std::env::var("POWER_MODE_TRAY_GUID") {
+        if let Ok(text) = std::env::var("MINIBOOK_TOOLKIT_TRAY_GUID") {
             let hex = text
                 .trim()
                 .trim_start_matches("0x")
@@ -277,8 +277,8 @@ impl PreparedTray {
     fn register(self, mode: Option<Mode>, lang: Lang) -> Result<TrayParts, String> {
         let strings = strings(lang);
         let tooltip = match mode {
-            Some(mode) => format!("power-mode â€” {mode}"),
-            None => format!("power-mode â€” {}", strings.mode_custom),
+            Some(mode) => format!("minibook-toolkit â€” {mode}"),
+            None => format!("minibook-toolkit â€” {}", strings.mode_custom),
         };
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(self.menu))
@@ -420,8 +420,8 @@ impl TrayController {
             .map_err(|err| format!("update tray icon: {err}"))?;
         let strings = strings(self.lang);
         let tooltip = match mode {
-            Some(mode) => format!("power-mode â€” {mode}"),
-            None => format!("power-mode â€” {}", strings.mode_custom),
+            Some(mode) => format!("minibook-toolkit â€” {mode}"),
+            None => format!("minibook-toolkit â€” {}", strings.mode_custom),
         };
         parts
             .tray

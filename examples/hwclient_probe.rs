@@ -5,7 +5,7 @@
 //! whitelist protocol. It never opens PawnIO or any hardware resource
 //! itself, and it never issues a control operation.
 
-use power_mode::hwclient;
+use minibook_toolkit::hwclient;
 
 fn main() {
     match hwclient::identity() {

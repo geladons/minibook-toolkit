@@ -20,7 +20,24 @@ impl Mode {
         }
     }
 
+    /// Friendly name of the mode's Windows power scheme since the round-11
+    /// rebrand. Scheme identity is the GUID, never the name — see
+    /// `backend/windows.rs` for the legacy-name migration that renames
+    /// pre-rebrand schemes in place, keeping every GUID (and therefore every
+    /// backup keyed by GUID) valid.
     pub fn scheme_name(self) -> &'static str {
+        match self {
+            Mode::Eco => "MiniBook Toolkit Eco",
+            Mode::Normal => "MiniBook Toolkit Normal",
+            Mode::Max => "MiniBook Toolkit Max",
+        }
+    }
+
+    /// Friendly name the same scheme carried before the round-11 rebrand
+    /// (power-mode 0.10.0 and earlier). Used exclusively by the upgrade
+    /// migration: a scheme found under this name is renamed in place via
+    /// `powercfg /changename`, which preserves its GUID.
+    pub fn legacy_scheme_name(self) -> &'static str {
         match self {
             Mode::Eco => "PowerMode Eco",
             Mode::Normal => "PowerMode Normal",

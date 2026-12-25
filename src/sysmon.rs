@@ -176,7 +176,7 @@ pub fn read_battery() -> Option<BatteryStatus> {
 }
 
 /// Kernel `SYSTEM_BATTERY_STATE` projection used by the watts display. Only
-/// the fields power-mode consumes; the full structure is documented in
+/// the fields minibook-toolkit consumes; the full structure is documented in
 /// WinNT.h and its layout verified against ntpoapi.h.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy)]

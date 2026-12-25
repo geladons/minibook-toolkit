@@ -35,10 +35,15 @@ use windows_service::service::{
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_control_handler, service_dispatcher};
 
-pub const SERVICE_NAME: &str = "power-mode-hw";
-pub const SERVICE_DISPLAY_NAME: &str = "power-mode hardware service";
+pub const SERVICE_NAME: &str = "minibook-toolkit-hw";
+pub const SERVICE_DISPLAY_NAME: &str = "MiniBook Toolkit hardware service";
 pub const SERVICE_DESCRIPTION: &str =
-    "Privileged hardware broker for power-mode. Exposes only versioned whitelist operations over an ACL'd local named pipe.";
+    "Privileged hardware broker for MiniBook Toolkit. Exposes only versioned whitelist operations over an ACL'd local named pipe.";
+/// Pre-rebrand service identity (power-mode ≤ 0.10.0). Upgraded machines
+/// can carry this SCM entry pointing at a since-deleted binary path; both
+/// composite lifecycle operations clean it up, and the settings UI surfaces
+/// its presence honestly. Never used for anything but detection and removal.
+pub const LEGACY_SERVICE_NAME: &str = "power-mode-hw";
 /// Protected DACL. Generic read/write for authenticated local users is the
 /// intended UI boundary; no Everyone, Anonymous or network principal appears.
 pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
@@ -53,7 +58,32 @@ pub fn program_data_dir() -> PathBuf {
     let root = std::env::var_os("PROGRAMDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    root.join("minibook-toolkit")
+}
+
+/// Pre-rebrand machine-wide state root. Migrated once per machine at broker
+/// startup by [`migrate_legacy_program_data`]; never written afterwards.
+pub fn legacy_program_data_dir() -> PathBuf {
+    let root = std::env::var_os("PROGRAMDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
     root.join("power-mode")
+}
+
+/// Round-11 service-side migration: the machine-wide state (hardware-state
+/// records — the RAPL stock baseline and fan ownership evidence — plus the
+/// pinned signed driver modules) moves to the rebranded root. The same
+/// tested merge core as the per-user config migration is used, with no
+/// renames: every file keeps its exact name, collisions are never
+/// overwritten, and a converged legacy tree prunes itself. Runs at every
+/// broker startup; idempotent and effectively free once converged.
+pub fn migrate_legacy_program_data() {
+    let legacy = legacy_program_data_dir();
+    let target = program_data_dir();
+    let outcome = crate::migrate::migrate_tree(&legacy, &target, &[]);
+    if !matches!(outcome, crate::migrate::Migration::NotNeeded) {
+        service_log_line(&format!("service: ProgramData rebrand migration: {outcome}"));
+    }
 }
 
 pub fn service_log_line(message: &str) {
@@ -359,7 +389,7 @@ fn pipe_accept_loop(
         let client_backend = Arc::clone(&backend);
         let client_active = Arc::clone(&active);
         let _ = std::thread::Builder::new()
-            .name("power-mode-hw-ipc-client".to_owned())
+            .name("minibook-toolkit-hw-ipc-client".to_owned())
             .spawn(move || handle_pipe_client(pipe, client_backend, client_active));
     }
     service_log_line("ipc: accept loop stopped");
@@ -382,7 +412,7 @@ impl PipeServer {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
-            .name("power-mode-hw-ipc-accept".to_owned())
+            .name("minibook-toolkit-hw-ipc-accept".to_owned())
             .spawn(move || pipe_accept_loop(first_pipe, security, backend, thread_stop))
             .map_err(|error| format!("failed to spawn IPC accept thread: {error}"))?;
         Ok(Self {
@@ -434,10 +464,11 @@ fn service_status(state: ServiceState, controls: ServiceControlAccept, exit_code
 
 pub fn run_console() -> Result<(), String> {
     service_log_line("console: starting hardware broker pipe");
+    migrate_legacy_program_data();
     let backend = shared_backend();
     let _server = PipeServer::start(Arc::clone(&backend))?;
     service_log_line("console: broker ready");
-    println!("power-mode-hw console broker running on {}; press Ctrl+C to exit", hwproto::PIPE_NAME);
+    println!("minibook-toolkit-hw console broker running on {}; press Ctrl+C to exit", hwproto::PIPE_NAME);
     println!("note: Ctrl+C is a hard kill; ownership recovery runs at the next start by design");
     let mut tick_counter = 0_u32;
     loop {
@@ -465,6 +496,10 @@ fn service_main(_arguments: Vec<OsString>) {
 
 fn service_main_inner() -> windows_service::Result<()> {
     service_log_line("service: starting");
+    // Round-11 rebrand migration of the machine-wide state runs before the
+    // backend touches any of it. Idempotent; a converged machine pays one
+    // directory-existence check per boot.
+    migrate_legacy_program_data();
     let backend = shared_backend();
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
     let event_backend = Arc::clone(&backend);
@@ -661,7 +696,7 @@ pub fn uninstall_service() -> windows_service::Result<()> {
         }
     }
     service.delete()?;
-    println!("uninstalled service {SERVICE_NAME}; ownership evidence under %ProgramData%\\power-mode was preserved");
+    println!("uninstalled service {SERVICE_NAME}; ownership evidence under %ProgramData%\\minibook-toolkit was preserved");
     Ok(())
 }
 
@@ -703,12 +738,52 @@ fn wait_for_running(service: &windows_service::service::Service, timeout: Durati
     }
 }
 
+
+/// Best-effort removal of the pre-rebrand service identity, shared by both
+/// composite lifecycle operations. After a rebrand upgrade the legacy SCM
+/// entry points at a deleted binary path — it can never start again, and
+/// leaving it behind would be permanent broken residue in the machine's
+/// service list. Removal is exactly what the user means by both "deploy"
+/// (migrate forward) and "remove" (clean the machine). Failures are
+/// reported, never fatal: the current-identity operation is what matters.
+fn remove_legacy_service(manager: &ServiceManager) -> Option<String> {
+    let access = ServiceAccess::QUERY_STATUS
+        | ServiceAccess::STOP
+        | ServiceAccess::DELETE;
+    let service = match manager.open_service(LEGACY_SERVICE_NAME, access) {
+        Ok(service) => service,
+        Err(_) => return None,
+    };
+    if let Ok(status) = service.query_status() {
+        if status.current_state != ServiceState::Stopped {
+            let _ = service.stop();
+            let _ = wait_for_stopped(&service, Duration::from_secs(12));
+        }
+    }
+    match service.delete() {
+        Ok(()) => Some(format!(
+            "legacy {LEGACY_SERVICE_NAME} service removed (rebrand migration)"
+        )),
+        Err(error) => Some(format!(
+            "legacy {LEGACY_SERVICE_NAME} service removal failed: {error}"
+        )),
+    }
+}
+
 /// Composite product operation behind one elevation: install (idempotently)
 /// and start the service, waiting for the running state. The UI elevates
 /// exactly this one command so the user sees a single UAC prompt for the
 /// whole deployment. Re-running against an already-deployed service is a
 /// honest no-op report, not an error.
 pub fn deploy_service() -> Result<String, String> {
+    // Rebrand migration is part of deployment: the legacy pre-rebrand
+    // service must never run side-by-side with the new one (both would
+    // claim the same hardware), and deployment is the one elevated moment
+    // where cleaning it up is possible at all.
+    let legacy_manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT);
+    let mut legacy_note = legacy_manager
+        .ok()
+        .and_then(|manager| remove_legacy_service(&manager));
     install_service().map_err(|error| format!("install service: {error}"))?;
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|error| format!("open service manager: {error}"))?;
@@ -718,14 +793,20 @@ pub fn deploy_service() -> Result<String, String> {
         .query_status()
         .map_err(|error| format!("query service state: {error}"))?;
     if status.current_state == ServiceState::Running {
-        return Ok(format!("{SERVICE_NAME} was already installed and running; nothing changed"));
+        return Ok(match legacy_note.take() {
+            Some(note) => format!("{SERVICE_NAME} was already installed and running; {note}"),
+            None => format!("{SERVICE_NAME} was already installed and running; nothing changed"),
+        });
     }
     service
         .start::<&str>(&[])
         .map_err(|error| format!("start service: {error}"))?;
     wait_for_running(&service, Duration::from_secs(15))
         .map_err(|error| format!("service start did not complete: {error}"))?;
-    Ok(format!("{SERVICE_NAME} installed and running"))
+    Ok(match legacy_note.take() {
+        Some(note) => format!("{SERVICE_NAME} installed and running; {note}"),
+        None => format!("{SERVICE_NAME} installed and running"),
+    })
 }
 
 /// Composite removal behind one elevation: stop if needed, then delete.
@@ -735,7 +816,7 @@ pub fn deploy_service() -> Result<String, String> {
 pub fn remove_service() -> Result<String, String> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|error| format!("open service manager: {error}"))?;
-    match open_service_for_change(&manager) {
+    let mut result = match open_service_for_change(&manager) {
         Ok(service) => {
             if let Ok(status) = service.query_status() {
                 if status.current_state != ServiceState::Stopped {
@@ -747,11 +828,19 @@ pub fn remove_service() -> Result<String, String> {
                 .delete()
                 .map_err(|error| format!("delete service: {error}"))?;
             Ok(format!(
-                "{SERVICE_NAME} stopped and uninstalled; ownership evidence under %ProgramData%\\power-mode was preserved"
+                "{SERVICE_NAME} stopped and uninstalled; ownership evidence under %ProgramData%\\minibook-toolkit was preserved"
             ))
         }
         Err(_) => Ok(format!("{SERVICE_NAME} is not installed; nothing to remove")),
+    };
+    // Removal is the machine-cleaning operation: the pre-rebrand identity
+    // goes with it whenever it exists.
+    if let Some(note) = remove_legacy_service(&manager) {
+        if let Ok(text) = &mut result {
+            text.push_str(&format!("; {note}"));
+        }
     }
+    result
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
-use power_mode::icon_render::render_mode_icon;
-use power_mode::mode::Mode;
+use minibook_toolkit::icon_render::render_mode_icon;
+use minibook_toolkit::mode::Mode;
 use std::fs;
 use std::path::Path;
 

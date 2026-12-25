@@ -20,7 +20,7 @@ fn main() {
     // The egui context is only used for repaint nudges; a headless probe
     // never repaints, but the API requires one.
     let egui_ctx = eframe::egui::Context::default();
-    let monitor = power_mode::appautomate::spawn_foreground_monitor(
+    let monitor = minibook_toolkit::appautomate::spawn_foreground_monitor(
         tx,
         egui_ctx,
         Duration::from_secs(1),

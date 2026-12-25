@@ -283,7 +283,7 @@ pub(crate) struct SleepRemediationUiStatus {
     pub detail: String,
 }
 
-pub struct PowerModeApp {
+pub struct ToolkitApp {
     pub(crate) store: ConfigStore,
     backend: Option<Arc<dyn PowerBackend>>,
     backend_error: Option<String>,
@@ -463,7 +463,7 @@ pub struct PowerModeApp {
     exit_requested: bool,
 }
 
-impl PowerModeApp {
+impl ToolkitApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         store: ConfigStore,
@@ -546,7 +546,7 @@ impl PowerModeApp {
             let tx = backend_tx.clone();
             let egui_ctx = cc.egui_ctx.clone();
             let spawn_result = thread::Builder::new()
-                .name("power-mode-quick-presence".to_owned())
+                .name("minibook-toolkit-quick-presence".to_owned())
                 .spawn(move || {
                     let snapshot = crate::syscontrol::read_snapshot();
                     let presence = [
@@ -936,7 +936,7 @@ impl PowerModeApp {
         // Captured now on the UI thread with the rest of the immutable switch
         // decision: the worker never reads live config.
         let hardware = self.store.config.hardware;
-        let thread_name = format!("power-mode-switch-{mode}");
+        let thread_name = format!("minibook-toolkit-switch-{mode}");
         let spawn_result = thread::Builder::new().name(thread_name).spawn(move || {
             let started = Instant::now();
             // D10 batch ordering: the energy-saver WNF publication is
@@ -1022,7 +1022,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-refresh".to_owned())
+            .name("minibook-toolkit-refresh".to_owned())
             .spawn(move || {
                 let mode = backend.get_mode();
                 #[cfg(windows)]
@@ -1061,7 +1061,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-rapl-startup".to_owned())
+            .name("minibook-toolkit-rapl-startup".to_owned())
             .spawn(move || {
                 let mut reported = false;
                 if let Some(result) = rapl_apply_task(mode, &hardware) {
@@ -1107,7 +1107,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-hw-snapshot".to_owned())
+            .name("minibook-toolkit-hw-snapshot".to_owned())
             .spawn(move || {
                 let result = (|| {
                     let capabilities = crate::hwclient::capabilities()
@@ -1139,7 +1139,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-device-scan".to_owned())
+            .name("minibook-toolkit-device-scan".to_owned())
             .spawn(move || {
                 match crate::devhealth::scan_fast() {
                     Ok(scan) => {
@@ -1178,7 +1178,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-device-report".to_owned())
+            .name("minibook-toolkit-device-report".to_owned())
             .spawn(move || {
                 let result = export_device_report_impl(&scan);
                 let _ = tx.send(BackendEvent::DeviceReportFinished { result });
@@ -1207,7 +1207,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-hw-setup".to_owned())
+            .name("minibook-toolkit-hw-setup".to_owned())
             .spawn(move || {
                 let result = if deploy {
                     crate::hwsetup::deploy_with_elevation()
@@ -1224,7 +1224,7 @@ impl PowerModeApp {
     }
 
     /// Reset the machine's power limits to the captured stock baseline. This
-    /// is the user's explicit undo for every RAPL write power-mode has ever
+    /// is the user's explicit undo for every RAPL write minibook-toolkit has ever
     /// made; the service verifies the readback either way.
     pub(crate) fn reset_rapl_to_stock(&mut self) {
         if self.hw_rapl_reset_in_progress {
@@ -1235,7 +1235,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-rapl-reset".to_owned())
+            .name("minibook-toolkit-rapl-reset".to_owned())
             .spawn(move || {
                 let result = crate::hwclient::reset_rapl_to_stock()
                     .map_err(|error| error.to_string());
@@ -1252,7 +1252,7 @@ impl PowerModeApp {
     /// Persisting happens BEFORE the worker spawns: the intent is the user's
     /// regardless of whether this particular machine accepts it right now,
     /// and startup enforcement re-asserts it next session either way.
-    /// Persist one power-mode's fan intent. The atomic enforcement happens
+    /// Persist one minibook-toolkit's fan intent. The atomic enforcement happens
     /// at mode switches and startup like every per-mode hardware setting;
     /// additionally, when the edited mode IS the currently effective one,
     /// the new intent applies immediately so the click is never a dead
@@ -1269,7 +1269,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-fan-apply".to_owned())
+            .name("minibook-toolkit-fan-apply".to_owned())
             .spawn(move || {
                 let result = crate::hwclient::set_fan_mode(fan_mode.to_wire())
                     .map_err(|error| error.to_string());
@@ -1302,7 +1302,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-fan-recovery".to_owned())
+            .name("minibook-toolkit-fan-recovery".to_owned())
             .spawn(move || {
                 let result = crate::hwclient::supervised_fan_recovery()
                     .map_err(|error| error.to_string());
@@ -1338,7 +1338,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-quick-radio".to_owned())
+            .name("minibook-toolkit-quick-radio".to_owned())
             .spawn(move || {
                 let result = crate::syscontrol::set_radio_state(radio, on);
                 crate::logging::log_line(&format!(
@@ -1365,7 +1365,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-quick-level".to_owned())
+            .name("minibook-toolkit-quick-level".to_owned())
             .spawn(move || {
                 let result = match kind {
                     crate::syscontrol::QuickControlKind::Brightness => {
@@ -1394,7 +1394,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-quick-mute".to_owned())
+            .name("minibook-toolkit-quick-mute".to_owned())
             .spawn(move || {
                 let result = crate::syscontrol::write_mute(muted);
                 let _ = tx.send(BackendEvent::QuickControlFinished { kind, result });
@@ -1818,7 +1818,7 @@ impl PowerModeApp {
                 self.lid_resolver_op_in_progress = false;
                 // Foreign-scheme entries restored inline by the native-intent
                 // apply leave the backup: native management writes only
-                // PowerMode schemes, so those entries are obsolete.
+                // MiniBook Toolkit schemes, so those entries are obsolete.
                 if !purged.is_empty() {
                     for scheme in &purged {
                         self.store.config.windows.lid_backup.remove(scheme);
@@ -1904,7 +1904,7 @@ impl PowerModeApp {
                 if !backup_durable {
                     // Do not leave a phantom in-memory backup for a write that
                     // was refused. Otherwise a later disable could "restore"
-                    // values power-mode never actually changed.
+                    // values minibook-toolkit never actually changed.
                     self.store.config.windows.rtcwake_backup = backup_before_merge;
                     self.rtcwake_op_in_progress = false;
                     let strings = crate::i18n::strings(self.lang);
@@ -2087,7 +2087,7 @@ impl PowerModeApp {
                                 // Roll back the in-memory backup as well as
                                 // refusing the write. A phantom backup would
                                 // otherwise expose a rollback button for a
-                                // change power-mode never made.
+                                // change minibook-toolkit never made.
                                 self.store.config.windows = windows_before_backup;
                                 self.sleep_remediation_in_progress = None;
                                 let detail = crate::i18n::strings(self.lang)
@@ -2678,7 +2678,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-fan-override".to_owned())
+            .name("minibook-toolkit-fan-override".to_owned())
             .spawn(move || {
                 let result = (|| {
                     use crate::hwproto::FanModeWire;
@@ -2920,7 +2920,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-throttlestop".to_owned())
+            .name("minibook-toolkit-throttlestop".to_owned())
             .spawn(move || {
                 let started = Instant::now();
                 let result =
@@ -2967,7 +2967,7 @@ impl PowerModeApp {
             let tx = self.backend_tx.clone();
             let egui_ctx = self.egui_ctx.clone();
             let spawn_result = thread::Builder::new()
-                .name("power-mode-rtcwake-capture".to_owned())
+                .name("minibook-toolkit-rtcwake-capture".to_owned())
                 .spawn(move || {
                     let captured = crate::rtcwake::capture_phase(&configured);
                     let _ = tx.send(BackendEvent::RtcwakeCaptureFinished {
@@ -2997,7 +2997,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-rtcwake-apply".to_owned())
+            .name("minibook-toolkit-rtcwake-apply".to_owned())
             .spawn(move || {
                 let started = Instant::now();
                 let result = crate::rtcwake::apply_values(&backup, thresholds, &current);
@@ -3025,7 +3025,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-rtcwake-restore".to_owned())
+            .name("minibook-toolkit-rtcwake-restore".to_owned())
             .spawn(move || {
                 let started = Instant::now();
                 let (result, vanished) = crate::rtcwake::restore_values(&backup);
@@ -3091,7 +3091,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-sleep-forensics".to_owned())
+            .name("minibook-toolkit-sleep-forensics".to_owned())
             .spawn(move || {
                 let started = Instant::now();
                 let result = crate::sleepforensics::load_snapshot_with_event_import(journal_path);
@@ -3154,7 +3154,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-sleepfix-probe".to_owned())
+            .name("minibook-toolkit-sleepfix-probe".to_owned())
             .spawn(move || {
                 let caps = crate::sleepcap::probe();
                 let prepared = crate::sleepremediate::prepare_operation(&caps, operation);
@@ -3339,7 +3339,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-sleepfix".to_owned())
+            .name("minibook-toolkit-sleepfix".to_owned())
             .spawn(move || {
                 let started = Instant::now();
                 let result = crate::sleepremediate::run_with_elevation(operation);
@@ -3387,7 +3387,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-sleep-report".to_owned())
+            .name("minibook-toolkit-sleep-report".to_owned())
             .spawn(move || {
                 let started = Instant::now();
                 let result = crate::sleepreport::generate_detailed_reports(
@@ -3430,7 +3430,7 @@ impl PowerModeApp {
             let tx = self.backend_tx.clone();
             let egui_ctx = self.egui_ctx.clone();
             let spawn_result = thread::Builder::new()
-                .name("power-mode-button-capture".to_owned())
+                .name("minibook-toolkit-button-capture".to_owned())
                 .spawn(move || {
                     let (captured, errors) = crate::power_button::capture_values(&targets);
                     let _ = tx.send(BackendEvent::PowerButtonCaptureFinished {
@@ -3458,7 +3458,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-button-apply".to_owned())
+            .name("minibook-toolkit-button-apply".to_owned())
             .spawn(move || {
                 let started = Instant::now();
                 let result =
@@ -3483,7 +3483,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-button-restore".to_owned())
+            .name("minibook-toolkit-button-restore".to_owned())
             .spawn(move || {
                 let started = Instant::now();
                 let (result, vanished) = crate::power_button::restore_values(&backup);
@@ -3548,7 +3548,7 @@ impl PowerModeApp {
             let tx = self.backend_tx.clone();
             let egui_ctx = self.egui_ctx.clone();
             let spawn_result = thread::Builder::new()
-                .name("power-mode-lid-capture".to_owned())
+                .name("minibook-toolkit-lid-capture".to_owned())
                 .spawn(move || {
                     let (captured, errors) = crate::lid::capture_values(&configured);
                     let _ = tx.send(BackendEvent::LidResolverCaptureFinished {
@@ -3572,7 +3572,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-lid-apply".to_owned())
+            .name("minibook-toolkit-lid-apply".to_owned())
             .spawn(move || {
                 let started = Instant::now();
                 let (result, purged) = crate::lid::apply_intent(&backup, &configured, intent);
@@ -3598,7 +3598,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-lid-restore".to_owned())
+            .name("minibook-toolkit-lid-restore".to_owned())
             .spawn(move || {
                 let started = Instant::now();
                 let (result, vanished) = crate::lid::restore_subset(&backup, &schemes);
@@ -3653,7 +3653,7 @@ impl PowerModeApp {
             let tx = self.backend_tx.clone();
             let egui_ctx = self.egui_ctx.clone();
             let spawn_result = thread::Builder::new()
-                .name("power-mode-agent-capture".to_owned())
+                .name("minibook-toolkit-agent-capture".to_owned())
                 .spawn(move || {
                     let captured = crate::agent::capture_phase(&configured);
                     let _ = tx.send(BackendEvent::AgentCaptureFinished { captured });
@@ -3674,7 +3674,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-agent-apply".to_owned())
+            .name("minibook-toolkit-agent-apply".to_owned())
             .spawn(move || {
                 let started = Instant::now();
                 let result = crate::agent::apply_agent_zeros(&schemes);
@@ -3694,7 +3694,7 @@ impl PowerModeApp {
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
         let spawn_result = thread::Builder::new()
-            .name("power-mode-agent-restore".to_owned())
+            .name("minibook-toolkit-agent-restore".to_owned())
             .spawn(move || {
                 let started = Instant::now();
                 let (result, vanished) = crate::agent::restore_agent_values(&sleep_backup);
@@ -3877,7 +3877,7 @@ impl PowerModeApp {
                             let tx = self.backend_tx.clone();
                             let egui_ctx = self.egui_ctx.clone();
                             let spawn_result = thread::Builder::new()
-                                .name("power-mode-rapl-reenable".to_owned())
+                                .name("minibook-toolkit-rapl-reenable".to_owned())
                                 .spawn(move || {
                                     if let Some(result) = rapl_apply_task(mode, &hardware) {
                                         let _ = tx.send(BackendEvent::RaplApplyFinished { mode, result });
@@ -4016,7 +4016,7 @@ impl PowerModeApp {
         };
         let Some(scheme) = scheme else { return };
         thread::Builder::new()
-            .name("power-mode-brightness".to_owned())
+            .name("minibook-toolkit-brightness".to_owned())
             .spawn(move || {
                 let result = crate::backend::windows::write_brightness(&scheme, percent);
                 match result {
@@ -4246,7 +4246,7 @@ impl PowerModeApp {
     }
 }
 
-impl eframe::App for PowerModeApp {
+impl eframe::App for ToolkitApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         if close_requested && !self.exit_requested {
@@ -4488,14 +4488,14 @@ impl eframe::App for PowerModeApp {
     }
 }
 
-impl Drop for PowerModeApp {
+impl Drop for ToolkitApp {
     fn drop(&mut self) {
         self.flush_pending_widget_position();
         let _ = self.store.save();
     }
 }
 
-/// Scheme GUIDs currently recorded for the three PowerMode schemes. Missing
+/// Scheme GUIDs currently recorded for the three MiniBook Toolkit schemes. Missing
 /// entries (backend initialization never completed) are simply absent; the
 /// agent orchestration still covers a foreign active scheme in that case.
 fn configured_scheme_guids(windows: &crate::config::WindowsConfig) -> Vec<String> {

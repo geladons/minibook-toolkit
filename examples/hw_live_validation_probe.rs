@@ -18,8 +18,8 @@
 //! Phases: baseline capture -> RAPL apply/verify/reset -> fan
 //! takeover/ramp observation/release -> final state capture.
 
-use power_mode::hwclient;
-use power_mode::hwproto::{FanModeWire, HwMode, RaplProfileWire};
+use minibook_toolkit::hwclient;
+use minibook_toolkit::hwproto::{FanModeWire, HwMode, RaplProfileWire};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn ts() -> String {

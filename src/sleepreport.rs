@@ -192,7 +192,7 @@ pub fn generate_detailed_reports(
     // powercfg's report generation may need administrative ETW privileges on
     // some Windows builds while succeeding unelevated on others. Try the cheap
     // unelevated path first; only an actual failure asks for consent. The
-    // elevated helper is power-mode itself (GUI subsystem, no console flash)
+    // elevated helper is minibook-toolkit itself (GUI subsystem, no console flash)
     // and receives no caller-controlled output path.
     #[cfg(windows)]
     {

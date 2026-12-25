@@ -5,7 +5,7 @@
 //! distinguish unavailable hardware from detection failure.
 
 fn main() {
-    let caps = power_mode::sleepcap::probe();
+    let caps = minibook_toolkit::sleepcap::probe();
     println!("windows_platform: {}", caps.windows_platform);
     println!("hardware: {:?}", caps.hardware);
     println!("states: {:#?}", caps.states);

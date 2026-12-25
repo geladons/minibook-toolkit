@@ -4,7 +4,7 @@
 //! earlier wake-timer probe.
 
 fn main() {
-    match power_mode::sleepcontrol::hibernate_now() {
+    match minibook_toolkit::sleepcontrol::hibernate_now() {
         Ok(()) => println!("hibernate_now returned successfully"),
         Err(err) => {
             eprintln!("hibernate_now failed: {err}");

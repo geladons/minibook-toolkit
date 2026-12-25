@@ -17,13 +17,13 @@
 
 #[cfg(windows)]
 fn main() {
-    use power_mode::hotkeys::{
+    use minibook_toolkit::hotkeys::{
         spawn_hotkeys, Binding, HotkeyAction, HotkeyEvent, HotkeySpec, KeyCode,
     };
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    println!("=== power-mode hotkey smoke probe (round 10) ===");
+    println!("=== minibook-toolkit hotkey smoke probe (round 10) ===");
     let spec = HotkeySpec {
         ctrl: true,
         alt: true,
@@ -149,13 +149,13 @@ fn main() {
 
 #[cfg(windows)]
 fn wait_report(
-    rx: &std::sync::mpsc::Receiver<power_mode::hotkeys::HotkeyEvent>,
+    rx: &std::sync::mpsc::Receiver<minibook_toolkit::hotkeys::HotkeyEvent>,
     timeout: std::time::Duration,
-) -> Option<Vec<(power_mode::hotkeys::HotkeyAction, Result<(), String>)>> {
+) -> Option<Vec<(minibook_toolkit::hotkeys::HotkeyAction, Result<(), String>)>> {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(150)) {
-            Ok(power_mode::hotkeys::HotkeyEvent::RegistrationReport(report)) => {
+            Ok(minibook_toolkit::hotkeys::HotkeyEvent::RegistrationReport(report)) => {
                 return Some(report);
             }
             Ok(_) => continue,
@@ -167,13 +167,13 @@ fn wait_report(
 
 #[cfg(windows)]
 fn wait_pressed(
-    rx: &std::sync::mpsc::Receiver<power_mode::hotkeys::HotkeyEvent>,
+    rx: &std::sync::mpsc::Receiver<minibook_toolkit::hotkeys::HotkeyEvent>,
     timeout: std::time::Duration,
-) -> Option<power_mode::hotkeys::HotkeyAction> {
+) -> Option<minibook_toolkit::hotkeys::HotkeyAction> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(120)) {
-            Ok(power_mode::hotkeys::HotkeyEvent::Pressed(action)) => return Some(action),
+            Ok(minibook_toolkit::hotkeys::HotkeyEvent::Pressed(action)) => return Some(action),
             Ok(_) => continue,
             Err(_) => continue,
         }

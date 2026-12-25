@@ -31,7 +31,7 @@ const HELPER_ARG: &str = "--sleep-remediation-helper";
 
 /// Closed set of low-level operations the elevated helper can execute.
 /// Restore variants carry the exact original state captured before the first
-/// write; the helper does not read or trust power-mode's user config.
+/// write; the helper does not read or trust minibook-toolkit's user config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemediationOperation {
     HibernateOn,
@@ -778,7 +778,7 @@ pub fn run_helper_cli(job_path: &Path) -> i32 {
     let (operation, result_path) = match read_job_file(job_path) {
         Ok(values) => values,
         Err(err) => {
-            eprintln!("power-mode sleep remediation helper: {err}");
+            eprintln!("minibook-toolkit sleep remediation helper: {err}");
             return 2;
         }
     };
@@ -865,7 +865,7 @@ pub fn launch_elevated_helper(job_path: &Path) -> Result<(), String> {
         ));
     }
     let exe = std::env::current_exe()
-        .map_err(|err| format!("determine current power-mode executable path: {err}"))?;
+        .map_err(|err| format!("determine current minibook-toolkit executable path: {err}"))?;
     let params = format!("{} \"{}\"", HELPER_ARG, job_text);
     let operation = wide_null("runas");
     let file = wide_null(&exe.display().to_string());
@@ -897,7 +897,7 @@ pub fn run_with_elevation(operation: RemediationOperation) -> Result<Remediation
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
-    let unique = format!("power-mode-sleepfix-{}-{nonce}", std::process::id());
+    let unique = format!("minibook-toolkit-sleepfix-{}-{nonce}", std::process::id());
     let job_path = std::env::temp_dir().join(format!("{unique}.job"));
     let result_path = std::env::temp_dir().join(format!("{unique}.result"));
 
@@ -959,7 +959,7 @@ pub fn run_detailed_reports_with_elevation(
 ) -> Result<RemediationReport, String> {
     std::fs::create_dir_all(output_dir)
         .map_err(|err| format!("create {}: {err}", output_dir.display()))?;
-    let job_path = output_dir.join(format!("power-mode-report-{nonce}.job"));
+    let job_path = output_dir.join(format!("minibook-toolkit-report-{nonce}.job"));
     let result_path = result_path_for_job(&job_path);
     let operation = RemediationOperation::GenerateDetailedReports {
         sleepstudy,
@@ -1034,7 +1034,7 @@ mod tests {
     #[test]
     fn job_roundtrip_preserves_closed_operation_and_result_path() {
         let unique = format!(
-            "power-mode-remediation-test-{}-{}",
+            "minibook-toolkit-remediation-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1077,7 +1077,7 @@ mod tests {
     #[test]
     fn redirected_result_path_is_rejected() {
         let unique = format!(
-            "power-mode-remediation-redirection-test-{}-{}",
+            "minibook-toolkit-remediation-redirection-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1100,7 +1100,7 @@ mod tests {
     #[test]
     fn terminal_result_roundtrip_preserves_report() {
         let unique = format!(
-            "power-mode-remediation-result-test-{}-{}",
+            "minibook-toolkit-remediation-result-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

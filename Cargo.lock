@@ -1691,6 +1691,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "minibook-toolkit"
+version = "0.11.0"
+dependencies = [
+ "dirs",
+ "eframe",
+ "embed-resource",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+ "tray-icon",
+ "windows",
+ "windows-service",
+ "winreg",
+ "wmi",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2388,25 +2407,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
-]
-
-[[package]]
-name = "power-mode"
-version = "0.10.0"
-dependencies = [
- "dirs",
- "eframe",
- "embed-resource",
- "log",
- "serde",
- "serde_json",
- "sha2",
- "toml",
- "tray-icon",
- "windows",
- "windows-service",
- "winreg",
- "wmi",
 ]
 
 [[package]]

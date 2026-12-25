@@ -4,7 +4,7 @@
 //! API. It samples only the documented operating-system counters exposed by
 //! `sysmon`, prints them once, and exits.
 
-use power_mode::sysmon;
+use minibook_toolkit::sysmon;
 use std::time::Duration;
 
 fn main() {

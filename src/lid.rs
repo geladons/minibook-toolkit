@@ -7,7 +7,7 @@
 //! * **Agent mode** (rounds 5-6) needs lid-close to do nothing so headless
 //!   agents keep working with the lid closed.
 //! * **Native lid actions** (round 7, feature 3a) are the user's per-branch
-//!   AC/DC choice written into the PowerMode schemes — catching up with what
+//!   AC/DC choice written into the MiniBook Toolkit schemes — catching up with what
 //!   Windows exposes natively.
 //! * **Custom lid actions** (round 7, feature 3b) are app-side behaviors
 //!   (cycle modes, switch to a mode, run a command, turn the display off)
@@ -26,7 +26,7 @@
 //! Crash safety mirrors the power-button/agent-mode state machines: originals
 //! are captured into the config backup before the first write, never
 //! overwritten once present, and written back when the feature set becomes
-//! fully unmanaged. Writes target the configured PowerMode schemes plus the
+//! fully unmanaged. Writes target the configured MiniBook Toolkit schemes plus the
 //! foreign active scheme — lid behavior must be independent of which scheme
 //! is active, and the backup/restore makes foreign writes recoverable.
 //!
@@ -162,10 +162,10 @@ pub fn merge_backup(
     inserted
 }
 
-/// Worker phase: read current LIDACTION values of the configured PowerMode
+/// Worker phase: read current LIDACTION values of the configured MiniBook Toolkit
 /// schemes plus the foreign active scheme. The foreign scheme is included
 /// unconditionally: forced-zero writes must protect the user even outside
-/// PowerMode schemes, and capturing an original is always safe.
+/// MiniBook Toolkit schemes, and capturing an original is always safe.
 #[cfg(windows)]
 pub fn capture_values(configured: &[String]) -> (BTreeMap<String, [u32; 2]>, Vec<String>) {
     use crate::backend::windows as win;
@@ -187,9 +187,9 @@ pub fn capture_values(configured: &[String]) -> (BTreeMap<String, [u32; 2]>, Vec
 
 /// Worker phase: apply the resolved intent to every backup-covered scheme.
 ///
-/// `configured` is the PowerMode scheme list; foreign (non-configured)
+/// `configured` is the MiniBook Toolkit scheme list; foreign (non-configured)
 /// schemes receive special treatment under the native intent: native writes
-/// only target PowerMode schemes, so foreign entries are restored to their
+/// only target MiniBook Toolkit schemes, so foreign entries are restored to their
 /// backed-up originals inline and returned in the purge list — the caller
 /// drops them from the backup because native management no longer concerns
 /// them. Under ForceNothing everything gets zeros, nothing is purged.
@@ -502,7 +502,7 @@ mod imp {
     /// cannot be physically validated remotely and is documented as such.
     pub fn spawn(tx: mpsc::Sender<LidEvent>, egui_ctx: eframe::egui::Context) {
         let result = thread::Builder::new()
-            .name("power-mode-lidmonitor".to_owned())
+            .name("minibook-toolkit-lidmonitor".to_owned())
             .spawn(move || monitor_loop(tx, egui_ctx));
         if let Err(err) = result {
             crate::logging::log_line(&format!("lid monitor thread spawn failed: {err}"));
@@ -513,7 +513,7 @@ mod imp {
         unsafe {
             let params = Box::leak(Box::new(ThreadParams { tx, egui_ctx }));
             SENDER.with(|cell| cell.set(Some(params as *const ThreadParams)));
-            let class_name: Vec<u16> = "power-mode-lidmonitor\0".encode_utf16().collect();
+            let class_name: Vec<u16> = "minibook-toolkit-lidmonitor\0".encode_utf16().collect();
             let class = WndClassExW {
                 cb_size: core::mem::size_of::<WndClassExW>() as u32,
                 style: 0,

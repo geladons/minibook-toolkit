@@ -6,7 +6,7 @@
 //! delays it, so agent mode rewrites `STANDBYIDLE` (sleep-after idle
 //! timeout) to 0 = never in every power scheme the product can activate —
 //! plus a foreign active scheme, so the protection is real even when the
-//! machine is currently outside the PowerMode schemes.
+//! machine is currently outside the MiniBook Toolkit schemes.
 //!
 //! Round-7 architectural change: the `LIDACTION` half moved out of this
 //! module into [`crate::lid`], the unified lid resolver — three round-7
@@ -43,7 +43,7 @@
 
 use std::collections::BTreeMap;
 
-/// Target schemes for the agent rewrite: every configured PowerMode scheme
+/// Target schemes for the agent rewrite: every configured MiniBook Toolkit scheme
 /// plus the currently active scheme when it is a foreign one. Duplicates are
 /// removed while preserving a deterministic order (configured schemes first,
 /// foreign active last) so worker behavior and logs are reproducible.
@@ -90,7 +90,7 @@ pub struct CaptureResult {
 }
 
 /// Worker entry point for the capture phase: resolve the target scheme list
-/// (configured PowerMode schemes plus a foreign active scheme) and read all
+/// (configured MiniBook Toolkit schemes plus a foreign active scheme) and read all
 /// of their LIDACTION and STANDBYIDLE values. Runs entirely off the UI thread.
 #[cfg(windows)]
 pub fn capture_phase(configured: &[String]) -> CaptureResult {

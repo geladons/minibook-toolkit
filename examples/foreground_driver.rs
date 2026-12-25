@@ -40,7 +40,7 @@ fn main() {
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
             let ctx = &mut *(lparam.0 as *mut (String, Option<HWND>));
             if IsWindowVisible(hwnd).as_bool()
-                && power_mode::appautomate::process_name_for_window(hwnd).as_deref()
+                && minibook_toolkit::appautomate::process_name_for_window(hwnd).as_deref()
                     == Some(ctx.0.as_str())
             {
                 ctx.1 = Some(hwnd);
@@ -62,7 +62,7 @@ fn main() {
 
     let (tx, rx) = mpsc::channel();
     let egui_ctx = eframe::egui::Context::default();
-    let monitor = power_mode::appautomate::spawn_foreground_monitor(
+    let monitor = minibook_toolkit::appautomate::spawn_foreground_monitor(
         tx,
         egui_ctx,
         Duration::from_secs(1),
@@ -92,7 +92,7 @@ fn main() {
     grant_rights("initial");
 
     let original_foreground = unsafe { GetForegroundWindow() };
-    let original_process = power_mode::appautomate::process_name_for_window(original_foreground);
+    let original_process = minibook_toolkit::appautomate::process_name_for_window(original_foreground);
     println!("original foreground process: {original_process:?}");
 
     // Transition A→B: winver into the foreground.

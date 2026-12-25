@@ -67,7 +67,7 @@ pub fn create_backend(
     {
         let _ = config;
         Err(BackendError::from(
-            "power-mode currently supports only Windows and Linux",
+            "minibook-toolkit currently supports only Windows and Linux",
         ))
     }
 }

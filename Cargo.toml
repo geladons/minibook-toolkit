@@ -1,10 +1,10 @@
 [package]
-name = "power-mode"
-version = "0.10.0"
+name = "minibook-toolkit"
+version = "0.11.0"
 edition = "2021"
 license = "MIT"
 description = "A lightweight tray utility for switching Eco, Normal and Max power modes"
-default-run = "power-mode"
+default-run = "minibook-toolkit"
 
 [build-dependencies]
 # Windows VERSIONINFO resource embedding (validation defect D11).

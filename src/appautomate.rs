@@ -320,7 +320,7 @@ mod monitor {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
-            .name("power-mode-foreground-monitor".to_owned())
+            .name("minibook-toolkit-foreground-monitor".to_owned())
             .spawn(move || run(tx, egui_ctx, debounce, worker_stop))
             .ok()?;
         Some(ForegroundMonitor {

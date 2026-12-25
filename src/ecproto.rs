@@ -36,7 +36,7 @@ pub const EC_SPIN_PHASE: Duration = Duration::from_millis(8);
 /// Bounded whole-transaction retry count. The Linux driver restarts a failed
 /// transaction up to five times because interleaving kernel/firmware traffic
 /// and firmware-internal delays make single attempts genuinely lossy; a fresh
-/// command write is the de-facto transaction reset. power-mode is more
+/// command write is the de-facto transaction reset. minibook-toolkit is more
 /// conservative: three attempts, never unbounded.
 pub const EC_MAX_ATTEMPTS: u32 = 3;
 /// Quiet pause between whole-transaction attempts so the firmware can finish
@@ -99,7 +99,7 @@ fn ec_transaction_with_timeout<P: EcPortIo>(
 ) -> Result<(), EcTransactionError> {
     if write_data.len() > 2 || read_data.len() > 1 {
         return Err(EcTransactionError::Shape(
-            "ACPI EC transaction shape exceeds the bounded read/write forms used by power-mode",
+            "ACPI EC transaction shape exceeds the bounded read/write forms used by minibook-toolkit",
         ));
     }
     let start = Instant::now();

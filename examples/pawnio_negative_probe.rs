@@ -18,7 +18,7 @@
 
 #[cfg(windows)]
 fn run() -> Result<String, String> {
-    use power_mode::pawnio::{LPC_ACPI_EC_MODULE, PawnIoDevice, read_validated_module};
+    use minibook_toolkit::pawnio::{LPC_ACPI_EC_MODULE, PawnIoDevice, read_validated_module};
 
     let mut lines = Vec::new();
 
@@ -40,7 +40,7 @@ fn run() -> Result<String, String> {
     }
 
     // Locate the pinned signed module exactly as the backend does.
-    let module_dir = power_mode::hwbackend::default_module_directory();
+    let module_dir = minibook_toolkit::hwbackend::default_module_directory();
     let blob = read_validated_module(&module_dir, LPC_ACPI_EC_MODULE)
         .map_err(|error| format!("pinned module unreadable in {}: {error}", module_dir.display()))?;
 

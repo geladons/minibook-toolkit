@@ -4,9 +4,9 @@
 //! kind; WMI queries are read-only by nature.
 
 fn main() {
-    println!("=== power-mode device scan probe (round 10) ===");
+    println!("=== minibook-toolkit device scan probe (round 10) ===");
     let started = std::time::Instant::now();
-    let scan = match power_mode::devhealth::scan_fast() {
+    let scan = match minibook_toolkit::devhealth::scan_fast() {
         Ok(scan) => scan,
         Err(error) => {
             println!("scan_fast failed: {error}");
@@ -33,7 +33,7 @@ fn main() {
     );
 
     let enrich_start = std::time::Instant::now();
-    let scan = power_mode::devhealth::enrich_drivers(scan);
+    let scan = minibook_toolkit::devhealth::enrich_drivers(scan);
     println!("enrichment: {} ms, {} driver rows", enrich_start.elapsed().as_millis(), scan.driver_rows);
     for note in &scan.notes {
         println!("note: {note}");
@@ -51,12 +51,12 @@ fn main() {
     }
 
     println!("\n--- curated role verdicts ---");
-    for verdict in power_mode::driverdb::evaluate(&scan) {
+    for verdict in minibook_toolkit::driverdb::evaluate(&scan) {
         let status = match &verdict.status {
-            power_mode::driverdb::RoleStatus::Working => "working".to_owned(),
-            power_mode::driverdb::RoleStatus::Problem(code) => format!("PROBLEM CM{code}"),
-            power_mode::driverdb::RoleStatus::Disabled => "disabled".to_owned(),
-            power_mode::driverdb::RoleStatus::NotFound => "not found".to_owned(),
+            minibook_toolkit::driverdb::RoleStatus::Working => "working".to_owned(),
+            minibook_toolkit::driverdb::RoleStatus::Problem(code) => format!("PROBLEM CM{code}"),
+            minibook_toolkit::driverdb::RoleStatus::Disabled => "disabled".to_owned(),
+            minibook_toolkit::driverdb::RoleStatus::NotFound => "not found".to_owned(),
         };
         println!("{:<14} {:<14} {}", verdict.role.slug, status, verdict.device_name);
     }

@@ -30,7 +30,7 @@ impl GuardianThresholds {
 /// in Power-Troubleshooter events names the executable that armed the timer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeEvidence {
-    /// The wake timer owner/source text names this power-mode executable.
+    /// The wake timer owner/source text names this minibook-toolkit executable.
     OurTimer,
     /// The event names another timer/device or another executable.
     Other,
@@ -179,7 +179,7 @@ pub fn matching_power_event<'a>(
 }
 
 /// Classify wake ownership from a Power-Troubleshooter event. `exe_file_name`
-/// is the current executable's file name (`power-mode.exe` normally); matching
+/// is the current executable's file name (`minibook-toolkit.exe` normally); matching
 /// is ASCII-case-insensitive because Windows paths are case-insensitive.
 pub fn wake_evidence(event: &PowerSleepEvent, exe_file_name: &str) -> WakeEvidence {
     let exe = exe_file_name.to_ascii_lowercase();
@@ -452,16 +452,16 @@ mod tests {
         value.wake_timer_owner = Some(
             "\\Device\\HarddiskVolume4\\Users\\x\\Power-Mode.EXE".to_owned(),
         );
-        assert_eq!(wake_evidence(&value, "power-mode.exe"), WakeEvidence::OurTimer);
+        assert_eq!(wake_evidence(&value, "minibook-toolkit.exe"), WakeEvidence::OurTimer);
     }
 
     #[test]
     fn foreign_owner_and_empty_owner_are_distinguished() {
         let mut value = event(10, 0, 0);
         value.wake_timer_owner = Some("\\Device\\HarddiskVolume4\\other.exe".to_owned());
-        assert_eq!(wake_evidence(&value, "power-mode.exe"), WakeEvidence::Other);
+        assert_eq!(wake_evidence(&value, "minibook-toolkit.exe"), WakeEvidence::Other);
         value.wake_timer_owner = None;
-        assert_eq!(wake_evidence(&value, "power-mode.exe"), WakeEvidence::Unknown);
+        assert_eq!(wake_evidence(&value, "minibook-toolkit.exe"), WakeEvidence::Unknown);
     }
 
     #[test]

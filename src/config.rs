@@ -23,7 +23,11 @@ fn write_synced(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|err| format!("flush {}: {err}", path.display()))
 }
 
-const APP_DIR: &str = "power-mode";
+const APP_DIR: &str = "minibook-toolkit";
+/// Round-11 rebrand: the pre-migration configuration directory name. The
+/// migration itself lives in `migrate.rs`; this constant exists so the
+/// fallback-read and the migrator can never disagree about the name.
+pub(crate) const LEGACY_APP_DIR: &str = "power-mode";
 const CONFIG_FILE: &str = "config.toml";
 
 /// Per-mode energy-saver preference. The product applies it exactly once when
@@ -853,11 +857,23 @@ pub struct ConfigStore {
     pub config: Config,
     path: PathBuf,
     load_warning: Option<String>,
+    /// True when no configuration file existed at load time — the definition
+    /// of a first run. The first-run wizard keys off exactly this flag: an
+    /// upgraded installation's migrated configuration means the machine is
+    /// not a first run and the wizard stays silent, while a brand-new install
+    /// (or a deliberate config deletion) gets the onboarding exactly once.
+    fresh_install: bool,
 }
 
 impl ConfigStore {
     pub fn load() -> Self {
+        // Round-11 rebrand migration runs before the first read: an upgraded
+        // user's legacy configuration must be in place to be seen at all.
+        // The outcome is logged by the caller (logging itself writes into
+        // the config directory, so it cannot run earlier).
+        let migration = crate::migrate::migrate_legacy_config_dir();
         let path = default_config_path();
+        let file_existed = path.is_file();
         let mut warning = None;
         let config = match fs::read_to_string(&path) {
             Ok(text) => match toml::from_str::<Config>(&text) {
@@ -888,10 +904,14 @@ impl ConfigStore {
             }
         };
 
+        if !matches!(migration, crate::migrate::Migration::NotNeeded) {
+            crate::logging::log_line(&format!("rebrand migration: {migration}"));
+        }
         let store = Self {
             config,
             path,
             load_warning: warning,
+            fresh_install: !file_existed,
         };
         // Create a complete, commented-by-example file on first run. This makes
         // the zero-configuration promise concrete without forcing users to learn TOML.
@@ -907,6 +927,12 @@ impl ConfigStore {
         &self.path
     }
 
+    /// Whether this load is the machine's first run of the product: no
+    /// configuration file existed (post-migration) when the store was read.
+    pub fn is_fresh_install(&self) -> bool {
+        self.fresh_install
+    }
+
     pub fn load_warning(&self) -> Option<&str> {
         self.load_warning.as_deref()
     }
@@ -920,9 +946,9 @@ impl ConfigStore {
 
         let mut text = toml::to_string_pretty(&self.config)
             .map_err(|err| format!("serialize config: {err}"))?;
-        if !text.contains("power-mode configuration") {
+        if !text.contains("MiniBook Toolkit configuration") {
             text = format!(
-                "# power-mode configuration\n\
+                "# MiniBook Toolkit configuration\n\
                  # Hooks are optional shell commands run after entering a mode.\n\
                  # Example: on_max = \"C\\\\Tools\\\\cooling-profile.cmd high\"\n\n{text}"
             );
@@ -939,22 +965,47 @@ impl ConfigStore {
     }
 }
 
+/// Debug-only validation escape hatch: when an absolute override path is
+/// set, the instance is a development/test instance by definition and must
+/// never touch the production installation's directories — in particular
+/// the legacy-config migration is disabled entirely. The pre-rebrand
+/// `POWER_MODE_CONFIG_DIR` spelling stays accepted so round ≤10 validation
+/// harnesses keep working against debug builds.
+#[cfg(debug_assertions)]
+pub(crate) fn config_dir_override() -> Option<PathBuf> {
+    for var in ["MINIBOOK_TOOLKIT_CONFIG_DIR", "POWER_MODE_CONFIG_DIR"] {
+        if let Some(value) = std::env::var_os(var) {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 pub fn default_config_dir() -> PathBuf {
     // Debug-only validation escape hatch. Release binaries always use the
     // platform config directory; this hook lets a development instance run
     // beside an installed production instance without sharing its live config.
     #[cfg(debug_assertions)]
     {
-        if let Some(value) = std::env::var_os("POWER_MODE_CONFIG_DIR") {
-            let path = PathBuf::from(value);
-            if path.is_absolute() {
-                return path;
-            }
+        if let Some(path) = config_dir_override() {
+            return path;
         }
     }
     dirs::config_dir()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
         .join(APP_DIR)
+}
+
+/// Where the pre-rebrand product kept its configuration. Migration reads
+/// (and moves) this directory exactly once per machine; see `migrate.rs`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn legacy_config_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        .join(LEGACY_APP_DIR)
 }
 
 pub fn default_config_path() -> PathBuf {

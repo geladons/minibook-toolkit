@@ -1,4 +1,4 @@
-// Version resource for power-mode.exe (validation defect D11).
+// Version resource for minibook-toolkit.exe (validation defect D11).
 // Values are kept in sync with Cargo.toml by the release process; the
 // build does not rewrite this file, so bumping the crate version means
 // bumping it here as well — documented in AGENT_LOG.md.
@@ -18,8 +18,8 @@
 //   FILESUBTYPE   0x00000000  = VFT2_UNKNOWN
 
 1 VERSIONINFO
-FILEVERSION     0,10,0,0
-PRODUCTVERSION  0,10,0,0
+FILEVERSION     0,11,0,0
+PRODUCTVERSION  0,11,0,0
 FILEFLAGSMASK   0x0000003F
 FILEFLAGS       0
 FILEOS          0x00040004
@@ -30,14 +30,14 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName",      "power-mode open source project"
-            VALUE "FileDescription",  "power-mode — Eco/Normal/Max power switching"
-            VALUE "FileVersion",      "0.10.0"
-            VALUE "InternalName",     "power-mode"
+            VALUE "CompanyName",      "MiniBook Toolkit open source project"
+            VALUE "FileDescription",  "MiniBook Toolkit — Eco/Normal/Max power switching"
+            VALUE "FileVersion",      "0.11.0"
+            VALUE "InternalName",     "minibook-toolkit"
             VALUE "LegalCopyright",   "MIT License — clean-room implementation"
-            VALUE "OriginalFilename", "power-mode.exe"
-            VALUE "ProductName",      "power-mode"
-            VALUE "ProductVersion",   "0.10.0"
+            VALUE "OriginalFilename", "minibook-toolkit.exe"
+            VALUE "ProductName",      "MiniBook Toolkit"
+            VALUE "ProductVersion",   "0.11.0"
         END
     END
     BLOCK "VarFileInfo"

@@ -6,7 +6,7 @@
 //!
 //! 1. The flags are per-thread state. They remain in effect only while the
 //!    thread that set them keeps existing, so [`apply`] must be called from a
-//!    long-lived thread. `power-mode` calls it exclusively on the UI/main
+//!    long-lived thread. `minibook-toolkit` calls it exclusively on the UI/main
 //!    thread, which lives for the whole process lifetime. Calling it from one
 //!    of the short-lived power worker threads would silently lose the
 //!    assertion when the worker exits.

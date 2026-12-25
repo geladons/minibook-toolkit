@@ -2,7 +2,7 @@
 //!
 //! Rounds 1-5 shipped an executable with no VERSIONINFO at all — properties
 //! showed nothing, and enterprise/consumer tooling could not identify the
-//! binary. The resource is compiled from `power-mode.rc` by the embed-resource
+//! binary. The resource is compiled from `minibook-toolkit.rc` by the embed-resource
 //! crate, which uses `windres` on the GNU target (part of the same MSYS2
 //! binutils the linker already requires) and `rc.exe` on MSVC.
 //!
@@ -16,7 +16,7 @@ fn main() {
     if std::env::var("CARGO_CFG_WINDOWS").is_err() {
         return;
     }
-    println!("cargo:rerun-if-changed=power-mode.rc");
+    println!("cargo:rerun-if-changed=minibook-toolkit.rc");
 
     // Probe the resource compiler first: on GNU `windres` must be on PATH
     // (it ships with the same MSYS2 binutils as `as`/`ld`), on MSVC `rc.exe`
@@ -47,7 +47,7 @@ fn main() {
     // to `gcc -E` unconditionally). Silence is the worst outcome here, so
     // any non-Ok result becomes a visible cargo warning while the build
     // itself still succeeds, as designed.
-    match embed_resource::compile("power-mode.rc", embed_resource::NONE) {
+    match embed_resource::compile("minibook-toolkit.rc", embed_resource::NONE) {
         embed_resource::CompilationResult::Ok | embed_resource::CompilationResult::NotWindows => {}
         other => {
             println!(

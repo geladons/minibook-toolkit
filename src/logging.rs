@@ -10,7 +10,7 @@ pub fn log_line(message: &str) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let path = dir.join("power-mode.log");
+    let path = dir.join("minibook-toolkit.log");
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

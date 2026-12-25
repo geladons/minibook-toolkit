@@ -28,6 +28,7 @@ pub mod i18n;
 pub mod icon_render;
 pub mod lid;
 pub mod logging;
+pub mod migrate;
 pub mod mode;
 pub mod panel;
 pub mod pawnio;

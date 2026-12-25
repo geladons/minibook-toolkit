@@ -210,10 +210,10 @@ impl SleepJournalRecord {
 /// Where the timestamps/metadata of a reconstructed session came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionProvenance {
-    /// Only power-mode's live broadcast observations exist.
+    /// Only minibook-toolkit's live broadcast observations exist.
     Live,
     /// Only the Windows Power-Troubleshooter event exists; battery endpoints
-    /// may be absent because power-mode cannot measure the past.
+    /// may be absent because minibook-toolkit cannot measure the past.
     EventLog,
     /// Event-log endpoints/metadata merged with live battery observations.
     Merged,
@@ -965,7 +965,7 @@ mod tests {
     #[test]
     fn journal_append_load_and_event_dedupe_work() {
         let unique = format!(
-            "power-mode-test-{}-{}",
+            "minibook-toolkit-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

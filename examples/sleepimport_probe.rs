@@ -4,13 +4,13 @@
 //! as argv[1]), never into the production config directory. Run it twice to
 //! inspect composite dedupe behavior on a live machine.
 
-use power_mode::sleepjournal::SleepJournal;
+use minibook_toolkit::sleepjournal::SleepJournal;
 
 fn main() {
     let path = std::env::args_os()
         .nth(1)
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("power-mode-sleepimport-probe.jsonl"));
+        .unwrap_or_else(|| std::env::temp_dir().join("minibook-toolkit-sleepimport-probe.jsonl"));
     let mut journal = match SleepJournal::load(&path) {
         Ok(journal) => journal,
         Err(err) => {
@@ -18,7 +18,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    match power_mode::sleepevents::import_recent_sessions(&mut journal, 5) {
+    match minibook_toolkit::sleepevents::import_recent_sessions(&mut journal, 5) {
         Ok(report) => {
             println!("path: {}", journal.path().display());
             println!("report: {:?}", report);

@@ -15,8 +15,8 @@
 
 #[cfg(windows)]
 mod imp {
-    use power_mode::ecproto::{self, EcPortIo};
-    use power_mode::pawnio::{LPC_ACPI_EC_MODULE, PawnIoDevice, read_validated_module};
+    use minibook_toolkit::ecproto::{self, EcPortIo};
+    use minibook_toolkit::pawnio::{LPC_ACPI_EC_MODULE, PawnIoDevice, read_validated_module};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
@@ -174,7 +174,7 @@ mod imp {
     }
 
     pub fn diagnose() -> Result<String, String> {
-        let module_dir = power_mode::hwbackend::default_module_directory();
+        let module_dir = minibook_toolkit::hwbackend::default_module_directory();
         let blob = read_validated_module(&module_dir, LPC_ACPI_EC_MODULE)
             .map_err(|error| format!("pinned module unreadable: {error}"))?;
         let dev = PawnIoDevice::open().map_err(|error| error.to_string())?;

@@ -294,7 +294,7 @@ pub fn render_report(
     bios_version: &str,
 ) -> String {
     let mut out = String::with_capacity(4096);
-    out.push_str("# power-mode device health report\n\n");
+    out.push_str("# MiniBook Toolkit device health report\n\n");
     out.push_str(&format!("- Machine: {machine_model}\n"));
     out.push_str(&format!("- OS: {os_caption}\n"));
     out.push_str(&format!("- BIOS: {bios_version}\n"));
@@ -424,7 +424,7 @@ pub fn export_report(scan: &DeviceScan) -> Result<String, String> {
         .filter(|ch| ch.is_ascii_digit())
         .take(14)
         .collect();
-    let filename = format!("power-mode-device-report-{stamp}.md");
+    let filename = format!("minibook-toolkit-device-report-{stamp}.md");
     let dir = dirs::document_dir()
         .unwrap_or_else(crate::config::default_config_dir);
     std::fs::create_dir_all(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
@@ -552,7 +552,7 @@ mod tests {
         };
         let verdicts = evaluate(&scan);
         let report = render_report(&scan, &verdicts, "MiniBook X", "Windows 11", "ZW.RP11D");
-        assert!(report.contains("# power-mode device health report"));
+        assert!(report.contains("# MiniBook Toolkit device health report"));
         assert!(report.contains("Expected MiniBook X hardware"));
         assert!(report.contains("CM code 28"));
         assert!(report.contains("NONE ATTACHED"));

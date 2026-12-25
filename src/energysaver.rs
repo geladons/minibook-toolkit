@@ -22,7 +22,7 @@
 //! Because the API is undocumented it carries an inherent risk: Microsoft may
 //! change or remove the state name in a future Windows build without notice.
 //! The failure mode is benign by design — publication either succeeds or
-//! returns a non-zero NTSTATUS that is logged, and every other power-mode
+//! returns a non-zero NTSTATUS that is logged, and every other minibook-toolkit
 //! feature is independent of it. The registry/kernel read channels below are
 //! used to detect and log what actually happened instead of trusting the
 //! write blindly.
@@ -55,7 +55,7 @@
 //! `HKLM\Software\Policies\Microsoft\Power\EnergySaver` DWORD
 //! `EnableEnergySaver` = 1 is Microsoft's documented group policy "Enable
 //! Energy Saver to Always Be On" (Power.admx). When the system policy owns
-//! the energy saver, user-level writes are meaningless; power-mode detects
+//! the energy saver, user-level writes are meaningless; minibook-toolkit detects
 //! the policy, skips its write and logs the fact instead of fighting the
 //! policy.
 //!

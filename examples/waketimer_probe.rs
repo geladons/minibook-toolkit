@@ -320,7 +320,7 @@ fn spawn_broadcast_window(
             fast_seconds,
         }));
         WINDOW_PARAMS.with(|cell| cell.set(Some(params as *const WindowParams)));
-        let class_name: Vec<u16> = "power-mode-waketimer-probe\0".encode_utf16().collect();
+        let class_name: Vec<u16> = "minibook-toolkit-waketimer-probe\0".encode_utf16().collect();
         let class = WndClassExW {
             cb_size: core::mem::size_of::<WndClassExW>() as u32,
             style: 0,

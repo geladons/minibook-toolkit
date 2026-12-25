@@ -605,13 +605,13 @@ mod tests {
     #[test]
     fn wake_source_prefers_owner_leaf_and_detects_our_exe() {
         let mut item = session(0, 1, Some(4), 0);
-        item.wake_timer_owner = Some("\\Device\\HarddiskVolume4\\apps\\power-mode.exe".to_owned());
-        let summary = summarize_wake_source(&item, "power-mode.exe");
+        item.wake_timer_owner = Some("\\Device\\HarddiskVolume4\\apps\\minibook-toolkit.exe".to_owned());
+        let summary = summarize_wake_source(&item, "minibook-toolkit.exe");
         assert_eq!(summary.kind, WakeSourceKind::OurTimer);
-        assert_eq!(summary.object_name.as_deref(), Some("power-mode.exe"));
+        assert_eq!(summary.object_name.as_deref(), Some("minibook-toolkit.exe"));
 
         item.wake_timer_owner = Some("\\Device\\HarddiskVolume4\\apps\\other.exe".to_owned());
-        let summary = summarize_wake_source(&item, "power-mode.exe");
+        let summary = summarize_wake_source(&item, "minibook-toolkit.exe");
         assert_eq!(summary.kind, WakeSourceKind::OtherTimerOrSource);
         assert_eq!(summary.object_name.as_deref(), Some("other.exe"));
     }

@@ -10,7 +10,7 @@
 
 #[cfg(windows)]
 fn main() {
-    use power_mode::syscontrol;
+    use minibook_toolkit::syscontrol;
     use std::thread::sleep;
     use std::time::Duration;
 

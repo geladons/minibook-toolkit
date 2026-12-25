@@ -61,7 +61,7 @@ pub struct CaptureResult {
     pub errors: Vec<String>,
 }
 
-/// Worker capture phase: target all PowerMode schemes plus a foreign active
+/// Worker capture phase: target all MiniBook Toolkit schemes plus a foreign active
 /// scheme, exactly like agent mode. The guardian must still work if the user
 /// is temporarily outside a product scheme; backup/restore makes that write
 /// recoverable rather than a hidden permanent foreign mutation.

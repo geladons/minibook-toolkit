@@ -11,12 +11,12 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const PROTOCOL_VERSION: u16 = 1;
-pub const PIPE_NAME: &str = r"\\.\pipe\power-mode-hw";
+pub const PIPE_NAME: &str = r"\\.\pipe\minibook-toolkit-hw";
 pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024;
 pub const MAX_TEXT_CHARS: usize = 512;
 pub const MAX_LIST_ITEMS: usize = 16;
 
-/// Stable machine-facing power-mode identity used by IPC. This intentionally
+/// Stable machine-facing minibook-toolkit identity used by IPC. This intentionally
 /// duplicates the tiny mode identity rather than serializing UI types across
 /// a privilege boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

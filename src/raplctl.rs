@@ -1,4 +1,4 @@
-//! RAPL write-path controller: the one and only place in power-mode where
+//! RAPL write-path controller: the one and only place in minibook-toolkit where
 //! MSR_PKG_POWER_LIMIT writes are composed, executed, verified and restored.
 //!
 //! The controller is deliberately platform-pure: MSR access is a tiny trait,
@@ -10,14 +10,14 @@
 //! Safety contract, in order of importance:
 //!
 //! 1. **No write without durable restore evidence.** The stock baseline is
-//!    captured from the live register exactly once, *before* power-mode's
+//!    captured from the live register exactly once, *before* minibook-toolkit's
 //!    first write, and persisted atomically. If capture or persistence fails,
 //!    the write is refused outright.
 //! 2. **Corrupt evidence is never overwritten.** A malformed or unsupported
 //!    baseline record disables writes with a sticky error; remediation is a
 //!    deliberate user action outside this code.
 //! 3. **Every write is verified by readback** over exactly the bit fields
-//!    power-mode controls (semantic mask). Reserved bits and the lock bit are
+//!    minibook-toolkit controls (semantic mask). Reserved bits and the lock bit are
 //!    never part of equality judgement.
 //! 4. **Ownership is evidence, not assumption.** `rapl-active.json` records
 //!    what was written and verified. It is the only thing that entitles the
@@ -70,7 +70,7 @@ fn mode_from_name(name: &str) -> Option<HwMode> {
 pub enum OwnershipDrift {
     /// No ownership record exists; nothing to verify.
     NotOwned,
-    /// Live register semantic fields still equal what power-mode wrote.
+    /// Live register semantic fields still equal what minibook-toolkit wrote.
     Matches,
     /// Live register semantic fields differ from the verified write:
     /// firmware reset or a foreign writer. Evidence, never silent cause
@@ -149,7 +149,7 @@ impl<M: MsrIo> RaplController<M> {
     /// Load persistent records and reconcile ownership with the live
     /// register. Called once when the controller is created. A drifted or
     /// unreadable verification deletes the ownership *claim* but never the
-    /// baseline: the claim is power-mode's own bookkeeping, the baseline is
+    /// baseline: the claim is minibook-toolkit's own bookkeeping, the baseline is
     /// machine evidence.
     pub fn resync_on_start(&mut self) -> Vec<String> {
         let mut events = Vec::new();
@@ -243,7 +243,7 @@ impl<M: MsrIo> RaplController<M> {
     /// Load-or-capture the stock baseline. Must be called with the exact
     /// pre-write register contents and must succeed before any write is
     /// attempted. Capture-once semantics: the recorded state is what the
-    /// machine had immediately before power-mode's first write, which is
+    /// machine had immediately before minibook-toolkit's first write, which is
     /// precisely what restore must reproduce.
     fn ensure_baseline(&mut self, pre_write_raw: u64, throttlestop_observed: bool) -> BackendResult<()> {
         let state_dir = self.require_state_dir()?.to_path_buf();
@@ -279,7 +279,7 @@ impl<M: MsrIo> RaplController<M> {
         );
         store_rapl_baseline(&state_dir, &baseline).map_err(|error| {
             BackendError::unavailable(format!(
-                "refusing power-mode's first RAPL write: stock baseline could not be persisted atomically ({error}); without durable restore evidence no write is permitted"
+                "refusing minibook-toolkit's first RAPL write: stock baseline could not be persisted atomically ({error}); without durable restore evidence no write is permitted"
             ))
         })?;
         self.baseline = Some(baseline);
@@ -302,7 +302,7 @@ impl<M: MsrIo> RaplController<M> {
         if throttlestop_active {
             return Err(BackendError::new(
                 crate::hwproto::HwErrorCode::Conflict,
-                "ThrottleStop.exe is running. power-mode does not fight a foreign MSR writer silently: close ThrottleStop (or disable its power-limit control) before power-mode takes ownership of RAPL limits.",
+                "ThrottleStop.exe is running. MiniBook Toolkit does not fight a foreign MSR writer silently: close ThrottleStop (or disable its power-limit control) before MiniBook Toolkit takes ownership of RAPL limits.",
             ));
         }
         let units = self.units().map_err(BackendError::unavailable)?;
@@ -313,7 +313,7 @@ impl<M: MsrIo> RaplController<M> {
         let decoded = rapl::decode_pkg_power_limit(current, units);
         if decoded.locked {
             return Err(BackendError::unsupported(
-                "MSR_PKG_POWER_LIMIT is firmware-locked until reboot; writes would be silently discarded by hardware, so power-mode cannot honestly own or restore this register",
+                "MSR_PKG_POWER_LIMIT is firmware-locked until reboot; writes would be silently discarded by hardware, so MiniBook Toolkit cannot honestly own or restore this register",
             ));
         }
         // Fail-closed ordering invariant, tested synthetically: the durable
@@ -385,7 +385,7 @@ impl<M: MsrIo> RaplController<M> {
                 Ok(Some(baseline)) => self.baseline = Some(baseline),
                 Ok(None) => {
                     return Err(BackendError::unavailable(
-                        "no stock baseline exists: power-mode has never captured pre-write state on this machine, so there is nothing evidence-based to restore",
+                        "no stock baseline exists: MiniBook Toolkit has never captured pre-write state on this machine, so there is nothing evidence-based to restore",
                     ));
                 }
                 Err(error) => {
@@ -476,7 +476,7 @@ impl<M: MsrIo> RaplController<M> {
         }
     }
 
-    /// Post-resume maintenance of state power-mode already owns. This is not
+    /// Post-resume maintenance of state minibook-toolkit already owns. This is not
     /// fighting: it re-verifies ownership first and only rewrites when the
     /// owned value was lost underneath us (firmware reset during sleep).
     /// While ThrottleStop runs, even that is refused — drift is reported
@@ -532,19 +532,19 @@ impl<M: MsrIo> RaplController<M> {
             OwnershipDrift::NotOwned => None,
         };
         let conflict_detail = if decoded.locked {
-            "register is firmware-locked until reboot; power-mode cannot write or restore it".to_owned()
+            "register is firmware-locked until reboot; MiniBook Toolkit cannot write or restore it".to_owned()
         } else if throttlestop_active && self.ownership.is_some() {
-            "power-mode owns an applied profile AND ThrottleStop.exe is running; ThrottleStop may overwrite the owned values at any time — close it or disable its power-limit control".to_owned()
+            "minibook-toolkit owns an applied profile AND ThrottleStop.exe is running; ThrottleStop may overwrite the owned values at any time — close it or disable its power-limit control".to_owned()
         } else if throttlestop_active {
             "ThrottleStop.exe is running; RAPL apply is refused until it is closed or its power-limit control is disabled".to_owned()
         } else if drift == OwnershipDrift::Drifted {
-            "the live register no longer matches power-mode's verified write; firmware or a foreign writer changed it — ownership claim is stale".to_owned()
+            "the live register no longer matches minibook-toolkit's verified write; firmware or a foreign writer changed it — ownership claim is stale".to_owned()
         } else if let Some(error) = &self.baseline_error {
             format!("baseline evidence problem: {error}")
         } else if self.baseline.is_some() {
             "stock baseline captured; writes are enabled with readback verification".to_owned()
         } else {
-            "no writes yet; baseline will be captured atomically before power-mode's first write".to_owned()
+            "no writes yet; baseline will be captured atomically before minibook-toolkit's first write".to_owned()
         };
         Ok(RaplState {
             power_unit_shift: units.power_shift,
@@ -645,7 +645,7 @@ mod tests {
     }
 
     fn test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("power-mode-raplctl-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("minibook-toolkit-raplctl-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(result.unwrap_err().code, crate::hwproto::HwErrorCode::Unsupported);
         assert!(!ctl.msr_io().ops().iter().any(|op| op.starts_with("write")));
         // No baseline capture either: a machine that cannot be written has no
-        // power-mode write to restore from.
+        // minibook-toolkit write to restore from.
         assert!(crate::hwstate::load_rapl_baseline(&dir).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

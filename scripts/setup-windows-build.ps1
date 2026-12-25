@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Prepares the MinGW binutils required to build power-mode with the
+    Prepares the MinGW binutils required to build minibook-toolkit with the
     stable-x86_64-pc-windows-gnu toolchain on a machine without Visual Studio.
 
 .DESCRIPTION
@@ -92,12 +92,12 @@ if (-not (Test-Path $Assembler)) {
 # ----------------------------------------------------------------------------
 # Passthrough preprocessor shim for the version-resource build (defect D11).
 #
-# GNU windres - driven by the embed-resource crate to compile power-mode.rc -
+# GNU windres - driven by the embed-resource crate to compile minibook-toolkit.rc -
 # unconditionally shells out to `gcc -E -xc -DRC_INVOKED <input>` even for
 # macro-free rc files (measured on binutils 2.45; there is no skip flag).
 # This machine has no C compiler, so a truthful no-op preprocessor shim is
 # compiled from scripts/rcpp-shim.rs into target\tools\rcpp-shim\gcc.exe.
-# power-mode.rc is written with literal constants only, so copying the file
+# minibook-toolkit.rc is written with literal constants only, so copying the file
 # verbatim IS the correct preprocessing result. Prepend the shim directory
 # to PATH *ahead* of any real gcc: if a real MinGW installation ever appears
 # the shim can simply be deleted.

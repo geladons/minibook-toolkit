@@ -158,10 +158,10 @@ fn replace_limit_fields(
     raw
 }
 
-/// Mask covering exactly the bit fields power-mode writes per domain: limit
+/// Mask covering exactly the bit fields minibook-toolkit writes per domain: limit
 /// value (bits 14:0), enable (15), clamping (16) and time window (23:17),
 /// duplicated for the PL2 domain at +32 bits. Readback verification compares
-/// only these semantics: reserved bits are not power-mode's to interpret and
+/// only these semantics: reserved bits are not minibook-toolkit's to interpret and
 /// the lock bit is deliberately excluded so that a firmware lock applied
 /// after a write is reported as lock state rather than as a write mismatch.
 pub const PKG_POWER_LIMIT_SEMANTIC_MASK: u64 = 0x00FF_FFFF_00FF_FFFF;

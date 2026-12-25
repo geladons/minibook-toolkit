@@ -14,9 +14,9 @@
 //! ```
 //!
 //! Backup entries are merged before any write and are never overwritten once
-//! present. They therefore describe the system state before power-mode first
-//! managed the button, never one of power-mode's own later values. Writes are
-//! limited to the three configured PowerMode schemes: the action is per-scheme,
+//! present. They therefore describe the system state before minibook-toolkit first
+//! managed the button, never one of minibook-toolkit's own later values. Writes are
+//! limited to the three configured MiniBook Toolkit schemes: the action is per-scheme,
 //! so writing all three makes behavior independent of the selected power mode
 //! without silently modifying unrelated user schemes.
 
@@ -92,7 +92,7 @@ impl PowerButtonAction {
     }
 }
 
-/// Configured PowerMode schemes are the complete write scope for this feature.
+/// Configured MiniBook Toolkit schemes are the complete write scope for this feature.
 /// The list is normalized because backend initialization and TOML overrides
 /// can theoretically contain duplicate or differently cased GUIDs.
 pub fn target_schemes(configured: &[String]) -> Vec<String> {
@@ -107,7 +107,7 @@ pub fn target_schemes(configured: &[String]) -> Vec<String> {
 }
 
 /// Merge freshly captured originals without overwriting existing entries.
-/// This is the central crash-safety invariant: once a genuine pre-power-mode
+/// This is the central crash-safety invariant: once a genuine pre-minibook-toolkit
 /// value is known, later captures must never replace it with a value that the
 /// application itself wrote.
 pub fn merge_backup(

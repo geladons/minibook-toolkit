@@ -2,7 +2,7 @@
 //! without a C compiler (validation defect D11 build tooling).
 //!
 //! Background: `embed-resource` drives MinGW `windres` to compile
-//! `power-mode.rc` into a linkable COFF object. GNU windres shells out to a
+//! `minibook-toolkit.rc` into a linkable COFF object. GNU windres shells out to a
 //! C preprocessor — hardcoded default program name `gcc`, invoked as
 //! `gcc -E -xc -DRC_INVOKED <input>` with the preprocessed text read back
 //! from stdout — even when the rc file contains no preprocessor directives
@@ -17,7 +17,7 @@
 //! for a documented rc file, so this shim performs the one preprocessing
 //! feature the resource script actually needs: stripping comments while
 //! respecting double-quoted string literals. Everything else in
-//! `power-mode.rc` is literal text with numeric constants by design — no
+//! `minibook-toolkit.rc` is literal text with numeric constants by design — no
 //! `#include`, no macros, no `#ifdef` (see the header comment of the rc
 //! file) — so comment stripping IS the correct complete preprocessing
 //! result for this input.

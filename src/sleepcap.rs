@@ -51,7 +51,7 @@ impl CapabilityState {
     }
 }
 
-/// Sleep states whose availability matters to power-mode. S1/S2 are tracked
+/// Sleep states whose availability matters to minibook-toolkit. S1/S2 are tracked
 /// for completeness because `powercfg /a` reports them, but product logic
 /// cares about S3 vs S0 Low Power Idle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -224,7 +224,7 @@ impl SleepCapabilities {
     }
 
     /// Intrinsic requirements for automatic hibernation escalation. This
-    /// method deliberately excludes RTCWAKE because power-mode manages that
+    /// method deliberately excludes RTCWAKE because minibook-toolkit manages that
     /// power-setting state through its backup/restore convergence path.
     pub fn auto_hibernate_blockers(&self) -> Vec<AutoHibernateBlocker> {
         let mut blockers = Vec::new();
@@ -254,7 +254,7 @@ impl SleepCapabilities {
     /// addition to intrinsic capabilities, a nonzero AC/DC threshold requires
     /// the **current** scheme's matching RTCWAKE branch to be exactly 1:
     /// Windows treats 0 as disabled and 2 as important-timers-only, while the
-    /// guardian uses an ordinary process timer. power-mode normally converges
+    /// guardian uses an ordinary process timer. minibook-toolkit normally converges
     /// that value automatically; surfacing a wrong/unknown value here is the
     /// honest failure signal when convergence or a foreign-scheme change
     /// prevents it.

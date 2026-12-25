@@ -670,7 +670,7 @@ mod imp {
         let hwnd_shared = Arc::new(AtomicUsize::new(0));
         let hwnd_thread = Arc::clone(&hwnd_shared);
         let result = thread::Builder::new()
-            .name("power-mode-hotkeys".to_owned())
+            .name("minibook-toolkit-hotkeys".to_owned())
             .spawn(move || {
                 unsafe {
                     let params = Box::leak(Box::new(ThreadParams {
@@ -686,7 +686,7 @@ mod imp {
                     // would silently kill every thread after the first.
                     static CLASS_COUNTER: AtomicUsize = AtomicUsize::new(0);
                     let instance = CLASS_COUNTER.fetch_add(1, Ordering::Relaxed);
-                    let class_text = format!("power-mode-hotkeys-{instance}\0");
+                    let class_text = format!("minibook-toolkit-hotkeys-{instance}\0");
                     let class_name: Vec<u16> = class_text.encode_utf16().collect();
                     let class = WndClassExW {
                         cb_size: core::mem::size_of::<WndClassExW>() as u32,
@@ -708,7 +708,7 @@ mod imp {
                     }
                     // HWND_MESSAGE = (HWND)-3: message-only window, the
                     // documented recipient model for non-visual messages.
-                    let window_name: Vec<u16> = "power-mode hotkeys\0".encode_utf16().collect();
+                    let window_name: Vec<u16> = "minibook-toolkit hotkeys\0".encode_utf16().collect();
                     let hwnd = CreateWindowExW(
                         0,
                         class_name.as_ptr(),

@@ -1,4 +1,4 @@
-# power-mode round-9 phase-1 qualification harness (elevated).
+# minibook-toolkit round-9 phase-1 qualification harness (elevated).
 #
 # This script is launched once with UAC elevation. It is strictly read-only
 # against hardware: the negative probe only loads blobs into the PawnIO VM
@@ -13,7 +13,7 @@ $root = 'C:\Users\MiniBook\Desktop\Agents_Workspace\powermode-r9'
 $out = Join-Path $root 'target\hwqual-results'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
-$env:POWER_MODE_HW_MODULE_DIR = Join-Path $root 'target\hw-modules'
+$env:MINIBOOK_TOOLKIT_HW_MODULE_DIR = Join-Path $root 'target\hw-modules'
 
 # Marker protocol for the unprivileged orchestrator.
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $out 'broker-ready.txt')
@@ -36,7 +36,7 @@ cmd /c "`"$diagExe`" > `"$diagOut`" 2>&1"
 
 # 2. Start the console broker in this elevated session.
 $broker = Start-Process -PassThru -NoNewWindow `
-    -FilePath (Join-Path $root 'target\debug\power-mode-hw.exe') `
+    -FilePath (Join-Path $root 'target\debug\minibook-toolkit-hw.exe') `
     -ArgumentList '--console' `
     -RedirectStandardOutput (Join-Path $out 'broker-stdout.txt') `
     -RedirectStandardError (Join-Path $out 'broker-stderr.txt')
@@ -45,7 +45,7 @@ $broker = Start-Process -PassThru -NoNewWindow `
 # 3. Wait for the pipe, then open the unprivileged-probe window.
 $pipeReady = $false
 foreach ($i in 1..40) {
-    if (Test-Path '\\.\pipe\power-mode-hw') { $pipeReady = $true; break }
+    if (Test-Path '\\.\pipe\minibook-toolkit-hw') { $pipeReady = $true; break }
     Start-Sleep -Milliseconds 250
 }
 "pipe_ready=$pipeReady" | Out-File -Append -Encoding utf8 (Join-Path $out 'harness-log.txt')
@@ -82,7 +82,7 @@ if (-not $broker.HasExited) {
 }
 
 # Copy the privileged service log if present.
-$svcLog = Join-Path $env:PROGRAMDATA 'power-mode\hw-service.log'
+$svcLog = Join-Path $env:PROGRAMDATA 'minibook-toolkit\hw-service.log'
 if (Test-Path $svcLog) {
     Copy-Item $svcLog (Join-Path $out 'hw-service.log') -Force
 }

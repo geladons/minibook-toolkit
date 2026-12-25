@@ -44,7 +44,7 @@ pub type BackendResult<T> = Result<T, BackendError>;
 pub trait HardwareBackend: Send {
     fn identity(&mut self) -> ServiceIdentity {
         ServiceIdentity {
-            service_name: "power-mode-hw".to_owned(),
+            service_name: "minibook-toolkit-hw".to_owned(),
             service_version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol_version: PROTOCOL_VERSION,
             hardware_profile: "unprobed".to_owned(),

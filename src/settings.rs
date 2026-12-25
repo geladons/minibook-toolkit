@@ -9,7 +9,7 @@
 //! Sections: General, Modes, Power button, Agent mode & display, Widget,
 //! ThrottleStop companion, Hooks, About.
 
-use crate::app::{PowerModeApp, SleepRemediationStatusKind};
+use crate::app::{ToolkitApp, SleepRemediationStatusKind};
 use crate::config::EnergySaverPreference;
 use crate::mode::Mode;
 use crate::power_button::PowerButtonAction;
@@ -106,7 +106,7 @@ impl SettingsState {
     }
 }
 
-impl PowerModeApp {
+impl ToolkitApp {
     pub fn open_settings(&mut self) {
         let mut state = SettingsState::new();
         state.hook_eco = self.store.config.hooks.on_eco.clone();
@@ -825,7 +825,7 @@ impl PowerModeApp {
         }
 
         // Hibernation: one-click enable when disabled, exact rollback when a
-        // power-mode backup exists. Disabling hibernation is never offered as
+        // minibook-toolkit backup exists. Disabling hibernation is never offered as
         // a "fix"; it exists only as rollback of our enable write.
         let hibernate_state = match caps.hibernation {
             crate::sleepcap::HibernationStatus::Enabled => strings.settings_sleep_state_enabled,
@@ -1882,9 +1882,9 @@ impl PowerModeApp {
             (crate::config::FanModeConfig::Balanced, strings.fan_mode_balanced),
             (crate::config::FanModeConfig::Performance, strings.fan_mode_performance),
         ];
-        // Per-mode fan intent: each power-mode carries its own fan mode,
+        // Per-mode fan intent: each minibook-toolkit carries its own fan mode,
         // applied atomically at every mode switch and re-asserted at startup.
-        // Editing the currently active power-mode additionally applies right
+        // Editing the currently active minibook-toolkit additionally applies right
         // now (the app layer decides; the UI just records intent).
         ui.add_enabled_ui(controls_on, |ui| {
             for power_mode in Mode::ALL {
@@ -2089,7 +2089,7 @@ impl PowerModeApp {
         }
 
         // --- explicit stock reset -------------------------------------------
-        // The user's undo for every limit write power-mode has ever made.
+        // The user's undo for every limit write minibook-toolkit has ever made.
         // Distinct from profile editing: this is a hardware operation right
         // now, verified by the service's own readback chain.
         ui.add_space(4.0);
@@ -2224,7 +2224,7 @@ impl PowerModeApp {
         }
         // --- clean-install order guide -----------------------------------------
         // Static curated knowledge: helps users who already downloaded the
-        // official packages themselves. Strictly text — power-mode never
+        // official packages themselves. Strictly text — minibook-toolkit never
         // installs or verifies third-party packages (spec boundary).
         subheading(ui, strings.settings_devices_order_header);
         ui.label(
@@ -2341,7 +2341,7 @@ impl PowerModeApp {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_about);
         ui.label(
-            egui::RichText::new(format!("power-mode {}", env!("CARGO_PKG_VERSION")))
+            egui::RichText::new(format!("MiniBook Toolkit {}", env!("CARGO_PKG_VERSION")))
                 .size(16.0)
                 .color(theme::text_primary()),
         );
@@ -2371,7 +2371,7 @@ impl PowerModeApp {
 /// touches windows, workers or tray state outside the settings viewport.
 #[derive(Debug, Clone)]
 pub enum SettingsAction {
-    /// Per-mode fan intent: which power-mode, which fan mode for it.
+    /// Per-mode fan intent: which minibook-toolkit, which fan mode for it.
     SetFanMode(Mode, crate::config::FanModeConfig),
     SetRaplControlEnabled(bool),
     SetRaplProfile(Mode, crate::config::RaplProfileConfig),

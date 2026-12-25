@@ -1,6 +1,6 @@
 //! ThrottleStop companion configuration.
 //!
-//! ThrottleStop is a third-party product; power-mode never downloads, bundles
+//! ThrottleStop is a third-party product; minibook-toolkit never downloads, bundles
 //! or impersonates it. The companion only configures an installation the user
 //! already has. Two facts shape the implementation:
 //!
@@ -8,7 +8,7 @@
 //!    hexadecimal `Options1..Options4` masks in `ThrottleStop.ini` beside the
 //!    executable. ThrottleStop rewrites that file when it exits, so editing it
 //!    while the program is running is not reliable.
-//! 2. ThrottleStop normally runs elevated. An ordinary power-mode process
+//! 2. ThrottleStop normally runs elevated. An ordinary minibook-toolkit process
 //!    therefore cannot reliably stop it or restart it with the rights it
 //!    expects. Configuration is intentionally delegated to a short-lived copy
 //!    of this same executable launched with ShellExecute `runas` after the
@@ -116,7 +116,7 @@ pub fn detect_install(override_path: Option<&str>) -> Result<Install, String> {
     let packages = local.join("Microsoft").join("WinGet").join("Packages");
     let entries = fs::read_dir(&packages).map_err(|err| {
         format!(
-            "ThrottleStop is not configured in power-mode and the winget package directory {} cannot be read: {err}",
+            "ThrottleStop is not configured in MiniBook Toolkit and the winget package directory {} cannot be read: {err}",
             packages.display()
         )
     })?;
@@ -229,7 +229,7 @@ pub fn patch_ini_text(input: &str, bits: u32) -> Result<(String, IniPatch), Stri
     ))
 }
 
-/// Patch the ini file, retaining a one-time pre-power-mode backup beside it.
+/// Patch the ini file, retaining a one-time pre-minibook-toolkit backup beside it.
 /// ThrottleStop must already be stopped; otherwise it can rewrite this file
 /// on exit and destroy the edit.
 pub fn patch_ini_file(ini_path: &Path, bits: u32) -> Result<IniPatch, String> {
@@ -237,7 +237,7 @@ pub fn patch_ini_file(ini_path: &Path, bits: u32) -> Result<IniPatch, String> {
         .map_err(|err| format!("read {}: {err}", ini_path.display()))?;
     let (output, patch) = patch_ini_text(&input, bits)?;
 
-    let backup = ini_path.with_file_name(format!("{TS_INI_NAME}.power-mode-backup"));
+    let backup = ini_path.with_file_name(format!("{TS_INI_NAME}.minibook-toolkit-backup"));
     if !backup.exists() {
         fs::copy(ini_path, &backup).map_err(|err| {
             format!(
@@ -247,7 +247,7 @@ pub fn patch_ini_file(ini_path: &Path, bits: u32) -> Result<IniPatch, String> {
         })?;
     }
 
-    let tmp = ini_path.with_file_name(format!("{TS_INI_NAME}.power-mode-tmp"));
+    let tmp = ini_path.with_file_name(format!("{TS_INI_NAME}.minibook-toolkit-tmp"));
     fs::write(&tmp, output).map_err(|err| format!("write {}: {err}", tmp.display()))?;
     if ini_path.exists() {
         fs::remove_file(ini_path)
@@ -697,7 +697,7 @@ pub fn run_helper_cli(job_path: &Path) -> i32 {
     let result_path = match read_job_file(job_path) {
         Ok((_, result_path)) => result_path,
         Err(err) => {
-            eprintln!("power-mode ThrottleStop helper: {err}");
+            eprintln!("minibook-toolkit ThrottleStop helper: {err}");
             return 2;
         }
     };
@@ -781,7 +781,7 @@ pub fn launch_elevated_helper(job_path: &Path) -> Result<(), String> {
         ));
     }
     let exe = std::env::current_exe()
-        .map_err(|err| format!("determine current power-mode executable path: {err}"))?;
+        .map_err(|err| format!("determine current minibook-toolkit executable path: {err}"))?;
     let params = format!("{} \"{}\"", HELPER_ARG, job_path.display());
     let operation = wide_null("runas");
     let file = wide_null(&exe.display().to_string());
@@ -814,7 +814,7 @@ pub fn configure_with_elevation(override_path: Option<&str>) -> Result<Configure
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
-    let unique = format!("power-mode-ts-{}-{nonce}", std::process::id());
+    let unique = format!("minibook-toolkit-ts-{}-{nonce}", std::process::id());
     let job_path = std::env::temp_dir().join(format!("{unique}.job"));
     let result_path = std::env::temp_dir().join(format!("{unique}.result"));
 
@@ -914,7 +914,7 @@ mod tests {
     #[test]
     fn terminal_result_roundtrip_reports_configure_details() {
         let path = std::env::temp_dir().join(format!(
-            "power-mode-ts-test-result-{}-{}",
+            "minibook-toolkit-ts-test-result-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -939,7 +939,7 @@ mod tests {
     #[test]
     fn running_result_is_not_terminal() {
         let path = std::env::temp_dir().join(format!(
-            "power-mode-ts-test-running-{}-{}",
+            "minibook-toolkit-ts-test-running-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

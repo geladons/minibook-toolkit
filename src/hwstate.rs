@@ -33,11 +33,19 @@ pub const MAX_RECORD_BYTES: u64 = 64 * 1024;
 /// Constant installation-wide controller identity. A deliberate design
 /// decision rather than a per-install random GUID: release-to-automatic is
 /// unconditionally the safe direction, so adopting recovery of a crashed
-/// predecessor — including a reinstalled or side-by-side power-mode service —
-/// is always correct as long as the record schema validates and the hardware
-/// profile matches. Genuinely foreign or unparseable records still require
-/// the supervised user-confirmed flow and are never silently overwritten.
-pub const FAN_CONTROLLER_ID: &str = "power-mode-hw/1";
+/// predecessor — including a reinstalled or side-by-side MiniBook Toolkit
+/// service — is always correct as long as the record schema validates and
+/// the hardware profile matches. Genuinely foreign or unparseable records
+/// still require the supervised user-confirmed flow and are never silently
+/// overwritten.
+pub const FAN_CONTROLLER_ID: &str = "minibook-toolkit-hw/1";
+
+/// The pre-rebrand spelling of the same installation-wide controller
+/// identity. Records written by power-mode ≤ 0.10.0 carry it; they are
+/// adopted as ours by exactly the design argument above — the rebrand
+/// changed the string, not the ownership semantics. Anything else remains
+/// foreign.
+pub const LEGACY_FAN_CONTROLLER_ID: &str = "power-mode-hw/1";
 
 #[derive(Debug)]
 pub enum HwStateError {
@@ -261,7 +269,9 @@ impl FanOwnerMarker {
     }
 
     pub fn is_ours(&self) -> bool {
-        self.controller_id == FAN_CONTROLLER_ID
+        // Both spellings are the same controller lineage: pre-rebrand
+        // records are adopted seamlessly, everything else is foreign.
+        self.controller_id == FAN_CONTROLLER_ID || self.controller_id == LEGACY_FAN_CONTROLLER_ID
     }
 }
 
@@ -423,6 +433,16 @@ pub fn store_rapl_baseline(dir: &Path, baseline: &RaplBaseline) -> Result<(), Hw
 }
 
 pub fn hwstate_dir() -> PathBuf {
+    let root = std::env::var_os("PROGRAMDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    root.join("minibook-toolkit").join(HWSTATE_DIR_NAME)
+}
+
+/// Pre-rebrand hardware-state root, read exactly once per machine by the
+/// service-side migration (`hwservice::migrate_legacy_program_data`).
+#[cfg(windows)]
+pub fn legacy_hwstate_dir() -> PathBuf {
     let root = std::env::var_os("PROGRAMDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));

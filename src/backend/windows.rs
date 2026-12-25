@@ -91,6 +91,48 @@ impl WindowsPowerBackend {
     pub fn initialize(config: &mut WindowsConfig) -> Result<Self> {
         let mut found = scan_powermode_schemes()?;
 
+        // Round-11 rebrand migration, executed before any creation logic:
+        // a scheme still carrying its pre-rebrand friendly name is renamed
+        // in place. `powercfg /changename` rewrites the display name only —
+        // the GUID is untouched, so the active scheme stays active, every
+        // backup keyed by GUID in the migrated configuration stays valid,
+        // and the user's mode is never disturbed. When the rename itself
+        // fails the scheme is used under its legacy name for this run
+        // (identity is the GUID, never the string) and the migration is
+        // retried on the next startup — honest degradation instead of a
+        // forked duplicate scheme.
+        for mode in Mode::ALL {
+            match plan_scheme_action(&found, mode) {
+                SchemeAction::Ready => {}
+                SchemeAction::RenameLegacy { guid } => {
+                    match run_powercfg(&["/changename", &guid, mode.scheme_name()]) {
+                        Ok(_) => {
+                            crate::logging::log_line(&format!(
+                                "rebrand migration: scheme '{}' renamed to '{}' (GUID preserved)",
+                                mode.legacy_scheme_name(),
+                                mode.scheme_name()
+                            ));
+                            found.remove(mode.legacy_scheme_name());
+                            found.insert(mode.scheme_name().to_owned(), guid);
+                        }
+                        Err(err) => {
+                            crate::logging::log_line(&format!(
+                                "rebrand migration: renaming scheme '{}' failed ({err}); using it under the legacy name this run",
+                                mode.legacy_scheme_name()
+                            ));
+                            // Alias the legacy GUID under the current name so
+                            // the rest of initialization is name-agnostic.
+                            let legacy_guid = found.get(mode.legacy_scheme_name()).cloned();
+                            if let Some(legacy_guid) = legacy_guid {
+                                found.insert(mode.scheme_name().to_owned(), legacy_guid);
+                            }
+                        }
+                    }
+                }
+                SchemeAction::Create => {}
+            }
+        }
+
         for mode in Mode::ALL {
             let name = mode.scheme_name();
             if !found.contains_key(name) {
@@ -239,14 +281,48 @@ fn take_scheme(
         })
 }
 
+/// What initialization must do for one mode's scheme, derived purely from
+/// the scanned friendly names. Kept pure so the upgrade-migration policy is
+/// unit-testable without a machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SchemeAction {
+    /// The scheme exists under its current name — nothing to do.
+    Ready,
+    /// The scheme exists only under its pre-rebrand name: rename in place,
+    /// preserving the GUID.
+    RenameLegacy { guid: String },
+    /// No scheme under either identity: duplicate Balanced and customize.
+    Create,
+}
+
+fn plan_scheme_action(
+    found: &std::collections::HashMap<String, String>,
+    mode: Mode,
+) -> SchemeAction {
+    if found.contains_key(mode.scheme_name()) {
+        return SchemeAction::Ready;
+    }
+    if let Some(guid) = found.get(mode.legacy_scheme_name()) {
+        return SchemeAction::RenameLegacy {
+            guid: guid.clone(),
+        };
+    }
+    SchemeAction::Create
+}
+
 fn scan_powermode_schemes() -> Result<std::collections::HashMap<String, String>> {
     let output = run_powercfg(&["/list"])?;
     let mut result = std::collections::HashMap::new();
     for line in output.lines() {
         for mode in Mode::ALL {
-            if line.contains(mode.scheme_name()) {
-                if let Some(guid) = extract_guid(line) {
-                    result.entry(mode.scheme_name().to_owned()).or_insert(guid);
+            // Both naming families are indexed: the current one for normal
+            // operation and the pre-rebrand one so the migration planner can
+            // see upgradable schemes. They never collide textually.
+            for name in [mode.scheme_name(), mode.legacy_scheme_name()] {
+                if line.contains(name) {
+                    if let Some(guid) = extract_guid(line) {
+                        result.entry(name.to_owned()).or_insert(guid);
+                    }
                 }
             }
         }
@@ -545,6 +621,47 @@ fn extract_guids(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheme_planner_prefers_current_name() {
+        let mut found = std::collections::HashMap::new();
+        found.insert("MiniBook Toolkit Eco".to_owned(), "guid-new".to_owned());
+        found.insert("PowerMode Eco".to_owned(), "guid-legacy".to_owned());
+        // Both present (a foreign re-creation edge): the current identity
+        // wins and no migration is planned — never destroy a scheme.
+        assert_eq!(
+            plan_scheme_action(&found, Mode::Eco),
+            SchemeAction::Ready
+        );
+    }
+
+    #[test]
+    fn scheme_planner_migrates_legacy_only_installations() {
+        let mut found = std::collections::HashMap::new();
+        found.insert("PowerMode Normal".to_owned(), "05923c5a-bfc7-4f71-baf5-387e5a00c534".to_owned());
+        assert_eq!(
+            plan_scheme_action(&found, Mode::Normal),
+            SchemeAction::RenameLegacy {
+                guid: "05923c5a-bfc7-4f71-baf5-387e5a00c534".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn scheme_planner_creates_only_when_neither_identity_exists() {
+        let found = std::collections::HashMap::new();
+        assert_eq!(plan_scheme_action(&found, Mode::Max), SchemeAction::Create);
+    }
+
+    #[test]
+    fn legacy_and_current_scheme_names_never_collide_textually() {
+        // The scanner matches by substring; a false-positive collision
+        // between the two families would silently fork user schemes.
+        for mode in Mode::ALL {
+            assert!(!mode.scheme_name().contains(mode.legacy_scheme_name()));
+            assert!(!mode.legacy_scheme_name().contains(mode.scheme_name()));
+        }
+    }
 
     #[test]
     fn extracts_lowercase_guid() {

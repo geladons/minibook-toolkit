@@ -68,7 +68,7 @@ pub fn spawn(
     config_path: Option<std::path::PathBuf>,
 ) {
     thread::Builder::new()
-        .name("power-mode-watcher".to_owned())
+        .name("minibook-toolkit-watcher".to_owned())
         .spawn(move || watch_loop(tx, egui_ctx, config_path))
         .map(|_| ())
         .unwrap_or_else(|err| {
@@ -88,7 +88,7 @@ pub fn spawn(
     config_path: Option<std::path::PathBuf>,
 ) {
     thread::Builder::new()
-        .name("power-mode-watcher".to_owned())
+        .name("minibook-toolkit-watcher".to_owned())
         .spawn(move || {
             let mut last_config_stamp = config_path.as_deref().and_then(file_stamp);
             loop {

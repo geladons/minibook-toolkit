@@ -196,7 +196,7 @@ fn main() {
         let log_for_thread = log_path.clone();
         std::thread::spawn(move || {
             let class_name = wide("PowerModeWakearmSafety");
-            let window_name = wide("power-mode wakearm safety");
+            let window_name = wide("minibook-toolkit wakearm safety");
             let instance = GetModuleHandleW(std::ptr::null());
             let class = WndClassW {
                 style: 0,

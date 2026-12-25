@@ -1,46 +1,62 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-use power_mode::app::PowerModeApp;
-use power_mode::backend::create_backend;
-use power_mode::config::ConfigStore;
-use power_mode::icon_render::render_mode_icon;
-use power_mode::mode::Mode;
-use power_mode::widget::WIDGET_SIZE;
+use minibook_toolkit::app::ToolkitApp;
+use minibook_toolkit::backend::create_backend;
+use minibook_toolkit::config::ConfigStore;
+use minibook_toolkit::icon_render::render_mode_icon;
+use minibook_toolkit::mode::Mode;
+use minibook_toolkit::widget::WIDGET_SIZE;
 
 fn main() -> eframe::Result<()> {
     // Elevated ThrottleStop companion helper. This branch intentionally runs
     // before config loading, logging setup, backend creation, tray registration
     // and eframe startup: the helper is a short-lived worker process, never a
-    // second power-mode application instance.
+    // second MiniBook Toolkit application instance.
     let args: Vec<String> = std::env::args().collect();
-    if args.len() == 3 && args[1] == power_mode::throttlestop::helper_cli_arg() {
-        std::process::exit(power_mode::throttlestop::run_helper_cli(
+    if args.len() == 3 && args[1] == minibook_toolkit::throttlestop::helper_cli_arg() {
+        std::process::exit(minibook_toolkit::throttlestop::run_helper_cli(
             std::path::Path::new(&args[2]),
         ));
     }
     // Sleep remediation uses the same short-lived elevated-helper pattern:
     // closed operation in a job file, terminal result file, no app startup.
-    if args.len() == 3 && args[1] == power_mode::sleepremediate::helper_cli_arg() {
-        std::process::exit(power_mode::sleepremediate::run_helper_cli(
+    if args.len() == 3 && args[1] == minibook_toolkit::sleepremediate::helper_cli_arg() {
+        std::process::exit(minibook_toolkit::sleepremediate::run_helper_cli(
             std::path::Path::new(&args[2]),
         ));
     }
 
-    power_mode::logging::install_log_bridge();
+    // Round-11 rebrand migration is the very first filesystem touch of the
+    // configuration directory: the wholesale move is only possible while
+    // nothing (logging included) has created the new directory yet. The
+    // outcome is logged once logging exists; ConfigStore::load re-runs the
+    // migration defensively, which is a guaranteed no-op by idempotence.
+    let migration = minibook_toolkit::migrate::migrate_legacy_config_dir();
+    minibook_toolkit::logging::install_log_bridge();
+    if !matches!(
+        migration,
+        minibook_toolkit::migrate::Migration::NotNeeded
+    ) {
+        minibook_toolkit::logging::log_line(&format!("rebrand migration: {migration}"));
+    }
     #[cfg(windows)]
-    power_mode::wintray::start_foreground_tracking();
-    power_mode::logging::log_line("power-mode starting");
+    minibook_toolkit::wintray::start_foreground_tracking();
+    minibook_toolkit::logging::log_line("MiniBook Toolkit starting");
 
     let mut store = ConfigStore::load();
     if store.config.autostart {
-        if let Err(err) = power_mode::autostart::set_enabled(true) {
-            power_mode::logging::log_line(&format!("autostart reconciliation failed: {err}"));
+        if let Err(err) = minibook_toolkit::autostart::set_enabled(true) {
+            minibook_toolkit::logging::log_line(&format!("autostart reconciliation failed: {err}"));
         }
+    } else {
+        // Autostart-off users never rewrite their Run value, so the legacy
+        // pre-rebrand entry would survive forever without this sweep.
+        minibook_toolkit::autostart::sweep_legacy_entry();
     }
 
     let backend_result = create_backend(&mut store.config).map_err(|err| err.to_string());
     if backend_result.is_ok() {
         if let Err(err) = store.save() {
-            power_mode::logging::log_line(&format!(
+            minibook_toolkit::logging::log_line(&format!(
                 "config save after backend setup failed: {err}"
             ));
         }
@@ -53,7 +69,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_title("power-mode")
+        .with_title("MiniBook Toolkit")
         .with_inner_size(WIDGET_SIZE)
         .with_min_inner_size(WIDGET_SIZE)
         .with_max_inner_size(WIDGET_SIZE)
@@ -84,10 +100,10 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "power-mode",
+        "MiniBook Toolkit",
         options,
         Box::new(
-            move |cc| match PowerModeApp::new(cc, store, backend_result) {
+            move |cc| match ToolkitApp::new(cc, store, backend_result) {
                 Ok(app) => Ok(Box::new(app)),
                 Err(err) => Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::Other,

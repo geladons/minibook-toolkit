@@ -456,7 +456,7 @@ fn render_about(
     ui.painter().text(
         Pos2::new(x, y),
         Align2::LEFT_TOP,
-        format!("power-mode {}", env!("CARGO_PKG_VERSION")),
+        format!("MiniBook Toolkit {}", env!("CARGO_PKG_VERSION")),
         FontId::proportional(17.0),
         theme::text_primary(),
     );

@@ -826,7 +826,7 @@ mod imp {
                 path.file_name()
                     .map(|name| name.to_string_lossy().into_owned())
             })
-            .unwrap_or_else(|| "power-mode.exe".to_owned())
+            .unwrap_or_else(|| "minibook-toolkit.exe".to_owned())
     }
 
     fn monitor_thread(
@@ -837,7 +837,7 @@ mod imp {
     ) {
         unsafe {
             let class_name = wide("PowerModeSleepBroadcastMonitor");
-            let window_name = wide("power-mode sleep broadcast monitor");
+            let window_name = wide("minibook-toolkit sleep broadcast monitor");
             let instance = GetModuleHandleW(std::ptr::null());
             let class = WNDCLASSW {
                 style: 0,

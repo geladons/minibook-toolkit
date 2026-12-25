@@ -175,7 +175,7 @@ fn is_shell_tray_surface(hwnd: *mut c_void) -> bool {
 /// lifetime; the thread only wakes when the foreground actually changes.
 pub fn start_foreground_tracking() {
     thread::Builder::new()
-        .name("power-mode-fgtrack".to_owned())
+        .name("minibook-toolkit-fgtrack".to_owned())
         .spawn(move || unsafe {
             let hook = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND_EVENT,
@@ -270,7 +270,7 @@ pub fn guid_from_u128(value: u128) -> Guid {
 /// is captured by the caller at click time.
 pub fn watch_menu_and_restore_focus() {
     thread::Builder::new()
-        .name("power-mode-menufocus".to_owned())
+        .name("minibook-toolkit-menufocus".to_owned())
         .spawn(menu_focus_loop)
         .map(|_| ())
         .unwrap_or_else(|err| {

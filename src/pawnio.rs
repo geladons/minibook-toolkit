@@ -1,6 +1,6 @@
 //! Independent user-mode client for the signed PawnIO device IOCTL interface.
 //!
-//! power-mode deliberately does **not** link or load PawnIOLib. The only
+//! minibook-toolkit deliberately does **not** link or load PawnIOLib. The only
 //! interaction with the GPL-licensed driver is through its documented device
 //! IOCTL boundary, using independently implemented wire-format code here.
 //!
