@@ -89,6 +89,18 @@ pub enum WattsDirection {
 /// * discharging flag set with a nonzero rate — consumption, magnitude in W;
 /// * neither flag set — the battery is inert, so a nonzero rate would be
 ///   firmware garbage: hidden.
+/// Width-stable, honest watts rendering. A firmware magnitude below 50 mW
+/// must never round to a false-looking `0.0 W`; the UI says `<0.1` instead.
+/// At ordinary magnitudes the field stays four characters wide so 1 Hz
+/// telemetry does not jump when one digit appears or disappears.
+pub fn watts_value_text(watts: f32) -> String {
+    if watts >= 0.0 && watts < 0.05 {
+        "<0.1".to_owned()
+    } else {
+        format!("{watts:>4.1}")
+    }
+}
+
 pub fn watts_display(battery: &BatteryStatus) -> Option<(f32, WattsDirection)> {
     if !battery.present {
         return None;
@@ -1033,6 +1045,15 @@ mod tests {
         // firmware garbage and must not be displayed.
         assert_eq!(watts_display(&battery(Some(4200), false, false)), None);
         assert_eq!(watts_display(&battery(Some(-4200), false, false)), None);
+    }
+
+    #[test]
+    fn sub_50mw_never_rounds_to_a_fake_zero_display() {
+        assert_eq!(watts_value_text(0.0), "<0.1");
+        assert_eq!(watts_value_text(0.049), "<0.1");
+        assert_eq!(watts_value_text(0.05), " 0.1");
+        assert_eq!(watts_value_text(7.26), " 7.3");
+        assert_eq!(watts_value_text(12.0), "12.0");
     }
 
     #[test]

@@ -1767,10 +1767,18 @@ impl ToolkitApp {
             }
             match watts {
                 Some((w, crate::sysmon::WattsDirection::Charging)) => {
-                    parts.push(format!("↑ {w:>4.1} W {}", strings.panel_watts_charging));
+                    parts.push(format!(
+                        "↑ {} W {}",
+                        crate::sysmon::watts_value_text(w),
+                        strings.panel_watts_charging
+                    ));
                 }
                 Some((w, crate::sysmon::WattsDirection::Discharging)) => {
-                    parts.push(format!("↓ {w:>4.1} W {}", strings.panel_watts_consumption));
+                    parts.push(format!(
+                        "↓ {} W {}",
+                        crate::sysmon::watts_value_text(w),
+                        strings.panel_watts_consumption
+                    ));
                 }
                 None => {
                     if battery.charging {
