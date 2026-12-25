@@ -287,12 +287,16 @@ fn render_live_line(
             };
             theme::draw_battery(
                 ui.painter(),
-                Pos2::new(cursor + 8.0, y + 6.0),
+                Pos2::new(cursor + 10.0, y + 6.0),
                 fill,
                 battery.charging,
                 color,
             );
-            cursor += 19.0;
+            // The shell is 20 px wide plus a 2 px terminal nub. Leave a
+            // visible gap instead of letting the first percentage glyph sit
+            // on the nub — small-component spacing is part of the round-11
+            // polish contract too.
+            cursor += 24.0;
             let watts = if display.watts {
                 crate::sysmon::watts_display(&battery)
             } else {

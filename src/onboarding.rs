@@ -424,6 +424,8 @@ impl ToolkitApp {
             strings.onboarding_welcome_point_devices,
             Color32::from_rgb(218, 182, 84),
         );
+        ui.add_space(14.0);
+        onboarding_mode_strip(ui, strings);
         ui.add_space(12.0);
         onboarding_note(ui, strings.onboarding_welcome_honesty);
     }
@@ -676,6 +678,65 @@ fn capability_summary(
     strings
         .onboarding_hw_caps_line
         .replace("{caps}", &parts.join(" · "))
+}
+
+/// Static visual mode legend for the welcome page. It is deliberately not
+/// interactive — onboarding explains before it asks the user to operate the
+/// product — but it gives the otherwise text-heavy first page the same mode
+/// identity the panel and widget use.
+fn onboarding_mode_strip(ui: &mut egui::Ui, strings: &crate::i18n::Strings) {
+    let width = ui.available_width();
+    let gap = 8.0;
+    let card_w = ((width - gap * 2.0) / 3.0).max(120.0);
+    ui.horizontal(|ui| {
+        for (index, mode) in crate::mode::Mode::ALL.iter().enumerate() {
+            if index > 0 {
+                ui.add_space(gap);
+            }
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 64.0), egui::Sense::hover());
+            let accent = theme::mode_accent(*mode);
+            ui.painter().rect_filled(
+                rect,
+                8.0,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20),
+            );
+            ui.painter().rect_stroke(
+                rect.shrink(0.5),
+                8.0,
+                egui::Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72),
+                ),
+                egui::StrokeKind::Inside,
+            );
+            theme::draw_mode_glyph(
+                ui.painter(),
+                *mode,
+                Pos2::new(rect.min.x + 19.0, rect.center().y),
+                true,
+                1.15,
+            );
+            let (name, desc) = match *mode {
+                crate::mode::Mode::Eco => (strings.mode_eco, strings.mode_eco_desc),
+                crate::mode::Mode::Normal => (strings.mode_normal, strings.mode_normal_desc),
+                crate::mode::Mode::Max => (strings.mode_max, strings.mode_max_desc),
+            };
+            ui.painter().text(
+                Pos2::new(rect.min.x + 36.0, rect.center().y - 9.0),
+                Align2::LEFT_CENTER,
+                name,
+                FontId::proportional(12.0),
+                theme::text_primary(),
+            );
+            ui.painter().text(
+                Pos2::new(rect.min.x + 36.0, rect.center().y + 9.0),
+                Align2::LEFT_CENTER,
+                desc,
+                FontId::proportional(9.4),
+                theme::text_secondary(),
+            );
+        }
+    });
 }
 
 fn onboarding_heading(ui: &mut egui::Ui, text: &str, size: f32) {
