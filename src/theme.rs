@@ -47,6 +47,14 @@ pub fn text_faint() -> Color32 {
     Color32::from_gray(120)
 }
 
+/// Product-wide interaction accent for controls that are not mode-specific.
+/// Mode cards keep their semantic green/blue/orange accents; settings rails,
+/// switches, primary buttons and focus/hover lifts all share this one blue so
+/// the interface reads as one product instead of a collection of widgets.
+pub fn ui_accent() -> Color32 {
+    Color32::from_rgb(88, 160, 230)
+}
+
 /// Paint the translucent rounded plate covering `rect` with a 1 px rim.
 pub fn paint_plate(painter: &egui::Painter, rect: egui::Rect, rounding: f32, opacity: f32) {
     painter.rect_filled(rect, rounding, plate_color(opacity));

@@ -271,7 +271,20 @@ impl ToolkitApp {
                 rail_ui.painter().rect_filled(
                     rect,
                     7.0,
-                    Color32::from_rgba_unmultiplied(88, 130, 200, 64),
+                    theme::ui_accent().gamma_multiply(0.24),
+                );
+                // Shape redundancy for selection: the accent spine remains
+                // visible even for users who perceive the subtle fill poorly.
+                rail_ui.painter().rect_filled(
+                    egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
+                    2.0,
+                    theme::ui_accent().gamma_multiply(1.2),
+                );
+            } else if response.is_pointer_button_down_on() {
+                rail_ui.painter().rect_filled(
+                    rect,
+                    7.0,
+                    theme::ui_accent().gamma_multiply(0.15),
                 );
             } else if response.hovered() {
                 rail_ui.painter().rect_filled(rect, 7.0, theme::card_fill_hover());
@@ -1805,9 +1818,29 @@ impl ToolkitApp {
             );
         }
 
-        // Action row: exactly what hwsetup's pure policy offers, never more.
+        // Rebrand migration truth. A legacy registration is never silently
+        // ignored: it cannot serve this version, and deployment is the only
+        // elevated moment that can remove it safely. When present, migration
+        // is the primary action even if the new service is already running —
+        // deploy is deliberately also the repair/update path.
+        if self.hw_legacy_service_present {
+            ui.label(
+                egui::RichText::new(strings.settings_hw_legacy_warning)
+                    .size(10.0)
+                    .color(Color32::from_rgb(235, 175, 90)),
+            );
+        }
+
+        // Action row: exactly what hwsetup's pure policy offers, never more —
+        // except that a legacy registration makes deploy/migrate meaningful
+        // in every SCM state because it is the rebrand repair path.
         if self.hw_setup_op_in_progress {
             caption(ui, strings.settings_hw_working);
+        } else if self.hw_legacy_service_present {
+            if ui.button(strings.settings_hw_migrate_button).clicked() {
+                self.settings_actions.push(SettingsAction::DeployHwService);
+            }
+            caption(ui, strings.settings_hw_deploy_consent);
         } else {
             match setup_state.as_ref().map(crate::hwsetup::offered_action) {
                 Some(crate::hwsetup::SetupAction::Deploy) => {
@@ -1936,7 +1969,7 @@ impl ToolkitApp {
             let fan = &snapshot.fan;
             let mut parts: Vec<String> = Vec::new();
             if let Some(duty) = fan.duty_raw {
-                parts.push(format!("duty {duty}"));
+                parts.push(format!("{} {duty}/255", strings.panel_hw_fan_duty_label));
             }
             if let Some(rpm) = fan.rpm {
                 parts.push(format!("{rpm} {}", strings.unit_rpm));
@@ -2358,11 +2391,18 @@ impl ToolkitApp {
         );
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new(
-                "User-level Eco / Normal / Max power switching. Windows: powercfg schemes. Linux: power-profiles-daemon.",
-            )
-            .size(10.5)
-            .color(theme::text_faint()),
+            egui::RichText::new(strings.settings_about_tagline)
+                .size(10.5)
+                .color(theme::text_faint()),
+        );
+        ui.add_space(14.0);
+        if ui.button(strings.onboarding_rerun_button).clicked() {
+            self.settings_actions.push(SettingsAction::RunOnboardingWizard);
+        }
+        ui.label(
+            egui::RichText::new(strings.onboarding_rerun_note)
+                .size(10.0)
+                .color(theme::text_faint()),
         );
     }
 }
@@ -2408,6 +2448,10 @@ pub enum SettingsAction {
     RequestDeviceScan,
     /// Export the driver-hub report for forum help posts.
     ExportDeviceReport,
+    /// Re-open the first-run wizard from About. This is an explicit manual
+    /// re-entry: the automatic one-shot lifecycle remains terminal, while the
+    /// wizard itself again resumes as in-progress until completed/skipped.
+    RunOnboardingWizard,
     /// Master enable of the global hotkey feature.
     SetHotkeysEnabled(bool),
     /// Write one action's binding string (empty clears). Rebinding happens
@@ -2627,7 +2671,7 @@ fn render_problem_device(ui: &mut egui::Ui, device: &crate::devhealth::DeviceNod
 
 /// One curated-role checklist row: status icon, localized role name, the
 /// device that resolved it, advice plus official source for non-OK states.
-fn render_role_row(ui: &mut egui::Ui, verdict: &crate::driverdb::RoleVerdict, lang: crate::i18n::Lang) {
+pub(crate) fn render_role_row(ui: &mut egui::Ui, verdict: &crate::driverdb::RoleVerdict, lang: crate::i18n::Lang) {
     let strings = crate::i18n::strings(lang);
     // The problem text is owned outside the match so borrowing it into the
     // row never hits conditional-initialization rules.

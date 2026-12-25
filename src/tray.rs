@@ -55,7 +55,7 @@ pub enum TrayCommand {
     /// open. Triggers the focus-restoration watcher.
     TrayRightClick,
     /// Physical pixel rect of the tray icon as delivered with the click
-    /// event â€” fallback anchor for the panel.
+    /// event — fallback anchor for the panel.
     TrayLeftClickRect { x: f64, y: f64, w: f64, h: f64 },
     About,
     Exit,
@@ -277,8 +277,8 @@ impl PreparedTray {
     fn register(self, mode: Option<Mode>, lang: Lang) -> Result<TrayParts, String> {
         let strings = strings(lang);
         let tooltip = match mode {
-            Some(mode) => format!("minibook-toolkit â€” {mode}"),
-            None => format!("minibook-toolkit â€” {}", strings.mode_custom),
+            Some(mode) => format!("MiniBook Toolkit — {mode}"),
+            None => format!("MiniBook Toolkit — {}", strings.mode_custom),
         };
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(self.menu))
@@ -286,7 +286,7 @@ impl PreparedTray {
             .with_icon(self.icon)
             // Round-6 interaction model: LEFT click owns the flyout panel, so
             // the native menu must NOT open on left clicks. tray-icon defaults
-            // `menu_on_left_click` to true â€” with it, every left click entered
+            // `menu_on_left_click` to true — with it, every left click entered
             // the modal TrackPopupMenu nested loop and the panel never stood
             // a chance (measured in round-6 validation: popup window #32768
             // appeared instead of the panel, focus stranding on the invisible
@@ -381,7 +381,7 @@ impl TrayController {
     /// even for mode refreshes (see `update_mode`); on every platform it is
     /// the only correct way to rebuild menu item strings after a language
     /// change, because the shell/tray protocol has no string-update path.
-    /// Uses only platform-neutral machinery, so it is compiled everywhere â€”
+    /// Uses only platform-neutral machinery, so it is compiled everywhere —
     /// the round-6 linux check caught the stale `#[cfg(windows)]` gate when
     /// `rebuild_language` started calling it unconditionally.
     fn recreate(&mut self, mode: Option<Mode>) -> Result<(), String> {
@@ -420,8 +420,8 @@ impl TrayController {
             .map_err(|err| format!("update tray icon: {err}"))?;
         let strings = strings(self.lang);
         let tooltip = match mode {
-            Some(mode) => format!("minibook-toolkit â€” {mode}"),
-            None => format!("minibook-toolkit â€” {}", strings.mode_custom),
+            Some(mode) => format!("MiniBook Toolkit — {mode}"),
+            None => format!("MiniBook Toolkit — {}", strings.mode_custom),
         };
         parts
             .tray
@@ -574,7 +574,7 @@ fn install_event_handlers(
                     let _ = position;
                 }
                 // tray-icon raises `Click` for BOTH WM_LBUTTONDOWN and
-                // WM_LBUTTONUP â€” acting on both toggles the panel open and
+                // WM_LBUTTONUP — acting on both toggles the panel open and
                 // instantly closed within a single physical click. Measured
                 // in round-6 validation: the anchor was resolved and then the
                 // panel was gone before its first frame. Windows tray

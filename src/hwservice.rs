@@ -70,6 +70,20 @@ pub fn legacy_program_data_dir() -> PathBuf {
     root.join("power-mode")
 }
 
+/// Directory containing the privileged runtime copy of the service binary.
+/// The SCM must never execute the copy beside the unprivileged UI: that
+/// directory is user-writable, which would make the service a privilege-
+/// escalation primitive, and a running service would also lock the file
+/// against every application update. `%ProgramData%` is therefore part of
+/// the security boundary, not merely a state location.
+pub fn service_runtime_dir() -> PathBuf {
+    program_data_dir().join("bin")
+}
+
+pub fn service_runtime_binary_path() -> PathBuf {
+    service_runtime_dir().join("minibook-toolkit-hw.exe")
+}
+
 /// Round-11 service-side migration: the machine-wide state (hardware-state
 /// records — the RAPL stock baseline and fan ownership evidence — plus the
 /// pinned signed driver modules) moves to the rebranded root. The same
@@ -463,8 +477,11 @@ fn service_status(state: ServiceState, controls: ServiceControlAccept, exit_code
 }
 
 pub fn run_console() -> Result<(), String> {
-    service_log_line("console: starting hardware broker pipe");
+    // Migration deliberately precedes the first service log write: otherwise
+    // creating `hw-service.log` in the new root would force the merge path
+    // and permanently strand the legacy log as a collision survivor.
     migrate_legacy_program_data();
+    service_log_line("console: starting hardware broker pipe");
     let backend = shared_backend();
     let _server = PipeServer::start(Arc::clone(&backend))?;
     service_log_line("console: broker ready");
@@ -495,11 +512,11 @@ fn service_main(_arguments: Vec<OsString>) {
 }
 
 fn service_main_inner() -> windows_service::Result<()> {
-    service_log_line("service: starting");
     // Round-11 rebrand migration of the machine-wide state runs before the
-    // backend touches any of it. Idempotent; a converged machine pays one
-    // directory-existence check per boot.
+    // first write into the new root and before the backend touches any of it.
+    // Idempotent; a converged machine pays one directory-existence check per boot.
     migrate_legacy_program_data();
+    service_log_line("service: starting");
     let backend = shared_backend();
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
     let event_backend = Arc::clone(&backend);
@@ -612,14 +629,8 @@ fn open_service_for_change(service_manager: &ServiceManager) -> windows_service:
     )
 }
 
-pub fn install_service() -> windows_service::Result<()> {
-    let manager = ServiceManager::local_computer(
-        None::<&str>,
-        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-    )?;
-    let executable_path = std::env::current_exe()
-        .map_err(windows_service::Error::Winapi)?;
-    let service_info = ServiceInfo {
+fn service_info(executable_path: PathBuf) -> ServiceInfo {
+    ServiceInfo {
         name: OsString::from(SERVICE_NAME),
         display_name: OsString::from(SERVICE_DISPLAY_NAME),
         service_type: ServiceType::OWN_PROCESS,
@@ -633,16 +644,37 @@ pub fn install_service() -> windows_service::Result<()> {
         dependencies: vec![ServiceDependency::Service(OsString::from("PawnIO"))],
         account_name: None,
         account_password: None,
-    };
-    let access = ServiceAccess::QUERY_CONFIG
+    }
+}
+
+fn service_access_full() -> ServiceAccess {
+    ServiceAccess::QUERY_CONFIG
         | ServiceAccess::CHANGE_CONFIG
         | ServiceAccess::QUERY_STATUS
         | ServiceAccess::START
         | ServiceAccess::STOP
-        | ServiceAccess::DELETE;
-    let service = manager
-        .create_service(&service_info, access)
-        .or_else(|_| open_service_for_change(&manager))?;
+        | ServiceAccess::DELETE
+}
+
+/// Install or repair the SCM registration so it points at the hardened
+/// runtime binary. Re-running this against an existing service is not a
+/// passive no-op: ChangeServiceConfig2-style metadata is refreshed AND the
+/// executable path is corrected, because upgrades move the supported binary
+/// location away from the user-writable application directory.
+fn install_service_at(
+    manager: &ServiceManager,
+    executable_path: PathBuf,
+) -> windows_service::Result<()> {
+    let info = service_info(executable_path);
+    let access = service_access_full();
+    let service = match manager.create_service(&info, access) {
+        Ok(service) => service,
+        Err(_) => {
+            let service = open_service_for_change(manager)?;
+            service.change_config(&info)?;
+            service
+        }
+    };
     service.set_description(SERVICE_DESCRIPTION)?;
     service.set_preshutdown_timeout(Duration::from_secs(8))?;
     service.update_failure_actions(ServiceFailureActions {
@@ -667,6 +699,97 @@ pub fn install_service() -> windows_service::Result<()> {
     service.set_failure_actions_on_non_crash_failures(true)?;
     println!("installed service {SERVICE_NAME}");
     Ok(())
+}
+
+fn same_windows_path(left: &PathBuf, right: &PathBuf) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy()),
+    }
+}
+
+/// Copy the just-launched service binary into the hardened runtime directory.
+/// The copy is crash-atomic at the final name: write a complete `.new` file,
+/// flush it, then rename over the old service binary only after the caller
+/// has verifiably stopped the service. A power failure therefore leaves the
+/// old complete binary or the new complete binary, never a truncated image.
+fn stage_service_binary() -> Result<PathBuf, String> {
+    // Harden both the product root and the bin child. Hardening only the
+    // child would still be insufficient if a standard user had pre-created
+    // the parent: directory rename/delete rights are controlled by the parent.
+    crate::hwstate::harden_state_dir(&program_data_dir())?;
+    let runtime_dir = service_runtime_dir();
+    crate::hwstate::harden_state_dir(&runtime_dir)?;
+    let target = service_runtime_binary_path();
+    let source = std::env::current_exe()
+        .map_err(|error| format!("determine current service binary path: {error}"))?;
+    if same_windows_path(&source, &target) {
+        return Ok(target);
+    }
+    let tmp = target.with_extension("exe.new");
+    std::fs::copy(&source, &tmp).map_err(|error| {
+        format!(
+            "copy service binary {} -> {}: {error}",
+            source.display(),
+            tmp.display()
+        )
+    })?;
+    if let Ok(file) = std::fs::File::open(&tmp) {
+        let _ = file.sync_data();
+    }
+    std::fs::rename(&tmp, &target).map_err(|error| {
+        format!(
+            "move service binary {} -> {}: {error}",
+            tmp.display(),
+            target.display()
+        )
+    })?;
+    Ok(target)
+}
+
+fn service_error_text(error: String) -> windows_service::Error {
+    windows_service::Error::Winapi(io::Error::new(io::ErrorKind::Other, error))
+}
+
+/// Stop the current-identity service when present. Returns whether a service
+/// registration existed. Absence is success; every real control failure is
+/// surfaced because replacing the binary underneath a running service would
+/// violate the update contract.
+fn stop_current_service_if_present(manager: &ServiceManager) -> windows_service::Result<bool> {
+    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+    let service = match open_service_for_change(manager) {
+        Ok(service) => service,
+        Err(windows_service::Error::Winapi(error))
+            if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
+        {
+            return Ok(false)
+        }
+        Err(error) => return Err(error),
+    };
+    if let Ok(status) = service.query_status() {
+        if status.current_state != ServiceState::Stopped {
+            if status.current_state != ServiceState::StopPending {
+                let _ = service.stop();
+            }
+            wait_for_stopped(&service, Duration::from_secs(12))?;
+        }
+    }
+    Ok(true)
+}
+
+/// Low-level elevated install command. Production uses `--deploy`; this entry
+/// point nevertheless follows the same safe runtime-copy contract so a manual
+/// repair cannot accidentally register the user-writable development copy.
+pub fn install_service() -> windows_service::Result<()> {
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )?;
+    let _ = stop_current_service_if_present(&manager)?;
+    let runtime_binary = stage_service_binary().map_err(service_error_text)?;
+    install_service_at(&manager, runtime_binary)
 }
 
 fn wait_for_stopped(service: &windows_service::service::Service, timeout: Duration) -> windows_service::Result<()> {
@@ -696,7 +819,10 @@ pub fn uninstall_service() -> windows_service::Result<()> {
         }
     }
     service.delete()?;
-    println!("uninstalled service {SERVICE_NAME}; ownership evidence under %ProgramData%\\minibook-toolkit was preserved");
+    if let Some(note) = remove_runtime_binary() {
+        println!("{note}");
+    }
+    println!("uninstalled service {SERVICE_NAME}; hardware ownership evidence under %ProgramData%\\minibook-toolkit was preserved");
     Ok(())
 }
 
@@ -739,35 +865,46 @@ fn wait_for_running(service: &windows_service::service::Service, timeout: Durati
 }
 
 
-/// Best-effort removal of the pre-rebrand service identity, shared by both
-/// composite lifecycle operations. After a rebrand upgrade the legacy SCM
-/// entry points at a deleted binary path — it can never start again, and
-/// leaving it behind would be permanent broken residue in the machine's
-/// service list. Removal is exactly what the user means by both "deploy"
-/// (migrate forward) and "remove" (clean the machine). Failures are
-/// reported, never fatal: the current-identity operation is what matters.
-fn remove_legacy_service(manager: &ServiceManager) -> Option<String> {
+/// Removal of the pre-rebrand service identity. This is not best-effort in
+/// the deployment path: two brokers may never race the same hardware, so an
+/// undeletable legacy registration is a hard blocker there. Absence is
+/// `Ok(None)`; successful migration carries the user-visible note.
+fn remove_legacy_service(manager: &ServiceManager) -> Result<Option<String>, String> {
+    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
     let access = ServiceAccess::QUERY_STATUS
         | ServiceAccess::STOP
         | ServiceAccess::DELETE;
     let service = match manager.open_service(LEGACY_SERVICE_NAME, access) {
         Ok(service) => service,
-        Err(_) => return None,
-    };
-    if let Ok(status) = service.query_status() {
-        if status.current_state != ServiceState::Stopped {
-            let _ = service.stop();
-            let _ = wait_for_stopped(&service, Duration::from_secs(12));
+        Err(windows_service::Error::Winapi(error))
+            if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
+        {
+            return Ok(None)
         }
+        Err(error) => {
+            return Err(format!(
+                "open legacy {LEGACY_SERVICE_NAME} service: {error}"
+            ))
+        }
+    };
+    let status = service
+        .query_status()
+        .map_err(|error| format!("query legacy {LEGACY_SERVICE_NAME} service: {error}"))?;
+    if status.current_state != ServiceState::Stopped {
+        if status.current_state != ServiceState::StopPending {
+            service
+                .stop()
+                .map_err(|error| format!("stop legacy {LEGACY_SERVICE_NAME} service: {error}"))?;
+        }
+        wait_for_stopped(&service, Duration::from_secs(12))
+            .map_err(|error| format!("wait for legacy {LEGACY_SERVICE_NAME} service stop: {error}"))?;
     }
-    match service.delete() {
-        Ok(()) => Some(format!(
-            "legacy {LEGACY_SERVICE_NAME} service removed (rebrand migration)"
-        )),
-        Err(error) => Some(format!(
-            "legacy {LEGACY_SERVICE_NAME} service removal failed: {error}"
-        )),
-    }
+    service
+        .delete()
+        .map_err(|error| format!("delete legacy {LEGACY_SERVICE_NAME} service: {error}"))?;
+    Ok(Some(format!(
+        "legacy {LEGACY_SERVICE_NAME} service removed (rebrand migration)"
+    )))
 }
 
 /// Composite product operation behind one elevation: install (idempotently)
@@ -780,33 +917,55 @@ pub fn deploy_service() -> Result<String, String> {
     // service must never run side-by-side with the new one (both would
     // claim the same hardware), and deployment is the one elevated moment
     // where cleaning it up is possible at all.
-    let legacy_manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT);
-    let mut legacy_note = legacy_manager
-        .ok()
-        .and_then(|manager| remove_legacy_service(&manager));
-    install_service().map_err(|error| format!("install service: {error}"))?;
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .map_err(|error| format!("open service manager: {error}"))?;
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )
+    .map_err(|error| format!("open service manager: {error}"))?;
+    let legacy_note = remove_legacy_service(&manager)
+        .map_err(|error| format!("legacy service cleanup failed: {error}"))?;
+
+    // Deployment is also the update/repair path. Stop first, replace the
+    // hardened runtime copy, correct the SCM executable path, then start.
+    // This ordering is what makes application updates possible while the
+    // service exists: the running image is no longer the user-installer file.
+    let existed = stop_current_service_if_present(&manager)
+        .map_err(|error| format!("stop existing service before runtime update: {error}"))?;
+    let runtime_binary = stage_service_binary()?;
+    install_service_at(&manager, runtime_binary)
+        .map_err(|error| format!("install service: {error}"))?;
+
     let service = open_service_for_change(&manager)
         .map_err(|error| format!("open installed service: {error}"))?;
-    let status = service
-        .query_status()
-        .map_err(|error| format!("query service state: {error}"))?;
-    if status.current_state == ServiceState::Running {
-        return Ok(match legacy_note.take() {
-            Some(note) => format!("{SERVICE_NAME} was already installed and running; {note}"),
-            None => format!("{SERVICE_NAME} was already installed and running; nothing changed"),
-        });
-    }
     service
         .start::<&str>(&[])
         .map_err(|error| format!("start service: {error}"))?;
     wait_for_running(&service, Duration::from_secs(15))
         .map_err(|error| format!("service start did not complete: {error}"))?;
-    Ok(match legacy_note.take() {
-        Some(note) => format!("{SERVICE_NAME} installed and running; {note}"),
-        None => format!("{SERVICE_NAME} installed and running"),
+    let action = if existed { "updated and running" } else { "installed and running" };
+    Ok(match legacy_note {
+        Some(note) => format!("{SERVICE_NAME} {action}; {note}"),
+        None => format!("{SERVICE_NAME} {action}"),
     })
+}
+
+/// Remove the privileged runtime image without touching ownership evidence.
+/// The binary is executable attack surface and therefore not part of the
+/// preserved state contract; `hwstate` records and pinned modules are.
+fn remove_runtime_binary() -> Option<String> {
+    let binary = service_runtime_binary_path();
+    if !binary.exists() {
+        return None;
+    }
+    match std::fs::remove_file(&binary) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir(service_runtime_dir());
+            Some("privileged runtime binary removed".to_owned())
+        }
+        Err(error) => Some(format!(
+            "privileged runtime binary removal failed: {error}"
+        )),
+    }
 }
 
 /// Composite removal behind one elevation: stop if needed, then delete.
@@ -828,14 +987,28 @@ pub fn remove_service() -> Result<String, String> {
                 .delete()
                 .map_err(|error| format!("delete service: {error}"))?;
             Ok(format!(
-                "{SERVICE_NAME} stopped and uninstalled; ownership evidence under %ProgramData%\\minibook-toolkit was preserved"
+                "{SERVICE_NAME} stopped and uninstalled; hardware ownership evidence under %ProgramData%\\minibook-toolkit was preserved"
             ))
         }
         Err(_) => Ok(format!("{SERVICE_NAME} is not installed; nothing to remove")),
     };
+    if let Ok(text) = &mut result {
+        // The runtime image is removed even when SCM registration was already
+        // absent: orphaned privileged executables must not accumulate.
+        if let Some(note) = remove_runtime_binary() {
+            text.push_str(&format!("; {note}"));
+        }
+    }
     // Removal is the machine-cleaning operation: the pre-rebrand identity
-    // goes with it whenever it exists.
-    if let Some(note) = remove_legacy_service(&manager) {
+    // goes with it whenever it exists. A cleanup failure must not retroactively
+    // undo the successful current-service removal, but it is never hidden.
+    let legacy_note = match remove_legacy_service(&manager) {
+        Ok(note) => note,
+        Err(error) => Some(format!(
+            "legacy {LEGACY_SERVICE_NAME} service cleanup failed: {error}"
+        )),
+    };
+    if let Some(note) = legacy_note {
         if let Ok(text) = &mut result {
             text.push_str(&format!("; {note}"));
         }

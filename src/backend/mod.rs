@@ -47,9 +47,46 @@ pub trait PowerBackend: Send + Sync {
     fn set_mode(&self, mode: Mode) -> Result<()>;
 }
 
+/// Debug-only in-memory backend used with `validation_safe_mode`. It keeps
+/// UI state machine behavior real (mode switches update observable state)
+/// while guaranteeing that screenshot/validation runs never write machine
+/// power schemes, overlays or energy-saver state. Release builds cannot
+/// construct it.
+#[cfg(debug_assertions)]
+struct ValidationBackend {
+    mode: std::sync::Mutex<Mode>,
+}
+
+#[cfg(debug_assertions)]
+impl PowerBackend for ValidationBackend {
+    fn get_mode(&self) -> Option<Mode> {
+        self.mode.lock().ok().map(|mode| *mode)
+    }
+
+    fn set_mode(&self, mode: Mode) -> Result<()> {
+        match self.mode.lock() {
+            Ok(mut current) => {
+                *current = mode;
+                Ok(())
+            }
+            Err(_) => Err(BackendError::from("validation backend lock poisoned")),
+        }
+    }
+}
+
 pub fn create_backend(
     config: &mut crate::config::Config,
 ) -> Result<std::sync::Arc<dyn PowerBackend>> {
+    #[cfg(debug_assertions)]
+    if crate::config::validation_safe_mode() {
+        crate::logging::log_line(
+            "validation safe mode: using in-memory backend; machine power state is not written",
+        );
+        return Ok(std::sync::Arc::new(ValidationBackend {
+            mode: std::sync::Mutex::new(Mode::Eco),
+        }) as std::sync::Arc<dyn PowerBackend>);
+    }
+
     #[cfg(windows)]
     {
         return windows::WindowsPowerBackend::initialize(&mut config.windows)

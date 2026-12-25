@@ -836,7 +836,7 @@ mod imp {
         egui_ctx: eframe::egui::Context,
     ) {
         unsafe {
-            let class_name = wide("PowerModeSleepBroadcastMonitor");
+            let class_name = wide("MiniBookToolkitSleepBroadcastMonitor");
             let window_name = wide("minibook-toolkit sleep broadcast monitor");
             let instance = GetModuleHandleW(std::ptr::null());
             let class = WNDCLASSW {

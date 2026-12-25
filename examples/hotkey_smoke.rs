@@ -21,7 +21,6 @@ fn main() {
         spawn_hotkeys, Binding, HotkeyAction, HotkeyEvent, HotkeySpec, KeyCode,
     };
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
 
     println!("=== minibook-toolkit hotkey smoke probe (round 10) ===");
     let spec = HotkeySpec {

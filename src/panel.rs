@@ -171,8 +171,10 @@ mod tests {
             frequency_mhz: None,
         };
         let gpu_line = gpu_text(gpu, strings);
-        assert!(gpu_line.contains("GPU: 42%"), "{gpu_line}");
-        assert!(gpu_line.contains("shared 2.0 GB"), "{gpu_line}");
+        // Width padding is deliberate round-11 polish: 1 Hz telemetry must
+        // not jump horizontally when a value gains or loses one digit.
+        assert!(gpu_line.contains("GPU:  42%"), "{gpu_line}");
+        assert!(gpu_line.contains("shared 2.0 GiB"), "{gpu_line}");
         assert!(!gpu_line.contains("GHz"), "{gpu_line}");
 
         let memory = MemoryStatus {
@@ -180,7 +182,7 @@ mod tests {
             available_bytes: 8_u64 << 30,
         };
         let memory_line = memory_text(Some(memory), strings);
-        assert!(memory_line.contains("8.0/16.0 GB"), "{memory_line}");
+        assert!(memory_line.contains("8.0/16.0 GiB"), "{memory_line}");
         assert!(memory_line.contains("50%"), "{memory_line}");
 
         let details = BatteryWmiDetails {
@@ -1742,15 +1744,18 @@ impl ToolkitApp {
             let mut parts: Vec<String> = Vec::new();
             if items.battery_percent {
                 if let Some(percent) = battery.percent {
-                    parts.push(format!("{percent}%"));
+                    // Numeric fields are width-padded so a 1 Hz telemetry
+                    // refresh does not make the row rhythmically jump when
+                    // 100% ↔ 99% or 9.9 W ↔ 10.0 W changes one digit.
+                    parts.push(format!("{percent:>3}%"));
                 }
             }
             match watts {
                 Some((w, crate::sysmon::WattsDirection::Charging)) => {
-                    parts.push(format!("↑ {w:.1} W {}", strings.panel_watts_charging));
+                    parts.push(format!("↑ {w:>4.1} W {}", strings.panel_watts_charging));
                 }
                 Some((w, crate::sysmon::WattsDirection::Discharging)) => {
-                    parts.push(format!("↓ {w:.1} W {}", strings.panel_watts_consumption));
+                    parts.push(format!("↓ {w:>4.1} W {}", strings.panel_watts_consumption));
                 }
                 None => {
                     if battery.charging {
@@ -1802,13 +1807,13 @@ impl ToolkitApp {
             let mut parts: Vec<String> = Vec::new();
             if items.cpu_load {
                 match cpu_percent {
-                    Some(fraction) => parts.push(format!("{:.0}%", fraction * 100.0)),
+                    Some(fraction) => parts.push(format!("{:>3.0}%", fraction * 100.0)),
                     None => parts.push(strings.panel_unavailable.to_owned()),
                 }
             }
             if items.cpu_freq {
                 if let Some(mhz) = cpu_mhz {
-                    parts.push(format!("{:.1} GHz", mhz as f32 / 1000.0));
+                    parts.push(format!("{:>4.1} GHz", mhz as f32 / 1000.0));
                 }
             }
             cpu_text.push_str(&parts.join("  ·  "));
@@ -1903,14 +1908,17 @@ fn hw_text(hw: HwPanelSample, strings: &crate::i18n::Strings) -> String {
     }
     match (hw.fan_rpm, hw.fan_duty_raw) {
         (Some(rpm), Some(duty)) => parts.push(format!(
-            "{} {rpm} {} · {duty}",
-            strings.panel_hw_fan_label, strings.unit_rpm
+            "{} {rpm} {} · {} {duty}/255",
+            strings.panel_hw_fan_label, strings.unit_rpm, strings.panel_hw_fan_duty_label
         )),
         (Some(rpm), None) => parts.push(format!(
             "{} {rpm} {}",
             strings.panel_hw_fan_label, strings.unit_rpm
         )),
-        (None, Some(duty)) => parts.push(format!("{} {duty}", strings.panel_hw_fan_label)),
+        (None, Some(duty)) => parts.push(format!(
+            "{} {} {duty}/255",
+            strings.panel_hw_fan_label, strings.panel_hw_fan_duty_label
+        )),
         (None, None) => {}
     }
     parts.join(" · ")
@@ -1978,7 +1986,7 @@ fn battery_details_text(
 fn gpu_text(gpu: GpuStatus, strings: &crate::i18n::Strings) -> String {
     let mut parts = Vec::new();
     if let Some(utilization) = gpu.utilization_percent {
-        parts.push(format!("{utilization:.0}%"));
+        parts.push(format!("{utilization:>3.0}%"));
     }
     if let Some(shared) = gpu.shared_memory_bytes {
         parts.push(format!(
@@ -1992,7 +2000,7 @@ fn gpu_text(gpu: GpuStatus, strings: &crate::i18n::Strings) -> String {
     // rendered only if a future supported clock source exists; we never use
     // a driver-specific or guessed clock as if it were generic telemetry.
     if let Some(mhz) = gpu.frequency_mhz {
-        parts.push(format!("{:.1} GHz", mhz as f32 / 1000.0));
+        parts.push(format!("{:>4.1} GHz", mhz as f32 / 1000.0));
     }
     if parts.is_empty() {
         format!("{}: {}", strings.panel_gpu, strings.panel_unavailable)
@@ -2008,7 +2016,7 @@ fn memory_text(memory: Option<MemoryStatus>, strings: &crate::i18n::Strings) -> 
     let used = memory.total_bytes.saturating_sub(memory.available_bytes);
     let percent = memory
         .used_percent()
-        .map(|value| format!(" · {value:.0}%"))
+        .map(|value| format!(" · {value:>3.0}%"))
         .unwrap_or_default();
     format!(
         "{}: {:.1}/{:.1} {}{}",

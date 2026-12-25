@@ -477,7 +477,7 @@ pub fn ensure_secure_hwstate_dir() -> Result<PathBuf, String> {
 /// only ever surfaces on a real object, which is exactly why it survived
 /// every pre-live-round test.
 #[cfg(windows)]
-fn harden_state_dir(dir: &std::path::Path) -> Result<(), String> {
+pub(crate) fn harden_state_dir(dir: &std::path::Path) -> Result<(), String> {
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         SetNamedSecurityInfoW, SE_FILE_OBJECT,

@@ -30,6 +30,7 @@ pub mod lid;
 pub mod logging;
 pub mod migrate;
 pub mod mode;
+pub mod onboarding;
 pub mod panel;
 pub mod pawnio;
 pub mod power_button;

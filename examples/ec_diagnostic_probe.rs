@@ -19,10 +19,7 @@ mod imp {
     use minibook_toolkit::pawnio::{LPC_ACPI_EC_MODULE, PawnIoDevice, read_validated_module};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{
-        CreateMutexW, ReleaseMutex, WaitForSingleObject, MUTEX_MODIFY_STATE,
-        SYNCHRONIZATION_SYNCHRONIZE,
-    };
+    use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
     use windows::core::PCWSTR;
 
     const REGISTERS: [(u8, &str); 9] = [

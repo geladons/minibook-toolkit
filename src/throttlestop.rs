@@ -229,16 +229,23 @@ pub fn patch_ini_text(input: &str, bits: u32) -> Result<(String, IniPatch), Stri
     ))
 }
 
-/// Patch the ini file, retaining a one-time pre-minibook-toolkit backup beside it.
+/// Patch the ini file, retaining a one-time pre-patch backup beside it.
 /// ThrottleStop must already be stopped; otherwise it can rewrite this file
 /// on exit and destroy the edit.
+///
+/// Backup compatibility is deliberately asymmetric across the rebrand: new
+/// installations create `*.minibook-toolkit-backup`, while a pre-rebrand
+/// `*.power-mode-backup` remains valid evidence of the original pre-patch
+/// bytes. The legacy file is not copied, renamed or superseded — duplication
+/// would only make the true original ambiguous.
 pub fn patch_ini_file(ini_path: &Path, bits: u32) -> Result<IniPatch, String> {
     let input = fs::read_to_string(ini_path)
         .map_err(|err| format!("read {}: {err}", ini_path.display()))?;
     let (output, patch) = patch_ini_text(&input, bits)?;
 
     let backup = ini_path.with_file_name(format!("{TS_INI_NAME}.minibook-toolkit-backup"));
-    if !backup.exists() {
+    let legacy_backup = ini_path.with_file_name(format!("{TS_INI_NAME}.power-mode-backup"));
+    if !backup.exists() && !legacy_backup.exists() {
         fs::copy(ini_path, &backup).map_err(|err| {
             format!(
                 "create one-time backup {} before patching: {err}",
@@ -956,5 +963,52 @@ mod tests {
         .unwrap();
         assert!(parse_terminal_result(&path).unwrap().is_none());
         let _ = fs::remove_file(path);
+    }
+
+    fn temp_ini_tree(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "minibook-toolkit-ts-ini-test-{}-{}-{}",
+            test,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const INI_INPUT: &str = "Options1=0\nOptions2=0\nOptions3=0\nOptions4=0\n";
+
+    #[test]
+    fn patch_creates_one_time_backup_before_first_write() {
+        let dir = temp_ini_tree("new-backup");
+        let ini = dir.join(TS_INI_NAME);
+        fs::write(&ini, INI_INPUT).unwrap();
+        patch_ini_file(&ini, INVISIBLE_START_BITS).unwrap();
+        let backup = dir.join(format!("{TS_INI_NAME}.minibook-toolkit-backup"));
+        assert_eq!(fs::read_to_string(backup).unwrap(), INI_INPUT);
+        assert!(fs::read_to_string(&ini).unwrap().contains("Options1=0x00000880"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pre_rebrand_backup_is_recognized_and_never_duplicated() {
+        let dir = temp_ini_tree("legacy-backup");
+        let ini = dir.join(TS_INI_NAME);
+        fs::write(&ini, INI_INPUT).unwrap();
+        let legacy_backup = dir.join(format!("{TS_INI_NAME}.power-mode-backup"));
+        fs::write(&legacy_backup, "original pre-patch bytes\n").unwrap();
+        patch_ini_file(&ini, INVISIBLE_START_BITS).unwrap();
+        assert_eq!(
+            fs::read_to_string(&legacy_backup).unwrap(),
+            "original pre-patch bytes\n"
+        );
+        assert!(
+            !dir.join(format!("{TS_INI_NAME}.minibook-toolkit-backup")).exists(),
+            "the true pre-rebrand original must not be shadowed by a second backup"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

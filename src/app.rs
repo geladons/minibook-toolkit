@@ -197,6 +197,10 @@ enum BackendEvent {
         /// is the operational truth and the service state is the deployment
         /// truth; rendering both is what makes degradation honest.
         setup: crate::hwsetup::ServiceSetupState,
+        /// Whether the pre-rebrand SCM registration still exists. Queried in
+        /// the same bounded worker so the settings surface never performs a
+        /// hidden per-frame SCM poll.
+        legacy_service_present: bool,
     },
     /// Fan mode apply completed: carries the verified service detail or the
     /// honest refusal/failure text.
@@ -338,6 +342,10 @@ pub struct ToolkitApp {
     /// is installed, and whether it runs. Refreshed together with every
     /// snapshot query — cheap, unprivileged, and never a poll of its own.
     pub(crate) hw_setup_state: Option<crate::hwsetup::ServiceSetupState>,
+    /// Pre-rebrand service registration presence from the latest explicit
+    /// snapshot worker. `false` means either absent or not yet refreshed —
+    /// never proof of absence before the first worker completes.
+    pub(crate) hw_legacy_service_present: bool,
     pub(crate) hw_setup_op_in_progress: bool,
     pub(crate) hw_setup_op_result: Option<Result<String, String>>,
     pub(crate) hw_rapl_reset_in_progress: bool,
@@ -430,6 +438,10 @@ pub struct ToolkitApp {
     pub(crate) panel: Option<PanelState>,
     pub(crate) panel_anchor: Option<egui::Pos2>,
     pub(crate) settings: Option<SettingsState>,
+    /// First-run wizard runtime state. The durable one-shot lifecycle lives
+    /// in `config.onboarding`; this is only the currently open viewport and
+    /// its pure navigation state.
+    pub(crate) onboarding: Option<crate::onboarding::OnboardingState>,
 
     // -- widget live data (sampled at 1 Hz strictly while visible) -----------------
     pub(crate) widget_live: crate::widget::WidgetLive,
@@ -663,6 +675,7 @@ impl ToolkitApp {
             hw_snapshot_error: None,
             hw_snapshot_loading: false,
             hw_setup_state: None,
+            hw_legacy_service_present: false,
             hw_setup_op_in_progress: false,
             hw_setup_op_result: None,
             hw_rapl_reset_in_progress: false,
@@ -700,6 +713,7 @@ impl ToolkitApp {
             panel: None,
             panel_anchor: None,
             settings: None,
+            onboarding: None,
             widget_live: crate::widget::WidgetLive::default(),
             widget_cpu: crate::sysmon::CpuSampler::default(),
             widget_last_sample: Instant::now() - Duration::from_secs(2),
@@ -718,6 +732,16 @@ impl ToolkitApp {
             status_message,
             exit_requested: false,
         };
+        // Genuine first-run onboarding. The decision uses the load-time
+        // installation evidence captured before the initial config file was
+        // created, plus the durable lifecycle state; a migrated power-mode
+        // config therefore never triggers it.
+        if crate::onboarding::should_auto_open(
+            app.store.is_fresh_install(),
+            app.store.config.onboarding.status,
+        ) {
+            app.open_onboarding();
+        }
         app.reassert_power_toggles_at_startup();
         app.reconfigure_automation_monitor();
         Ok(app)
@@ -1116,7 +1140,12 @@ impl ToolkitApp {
                     Ok(HwUiSnapshot { capabilities, fan })
                 })();
                 let setup = crate::hwsetup::detect_setup_state();
-                let _ = tx.send(BackendEvent::HwSnapshotFinished { result, setup });
+                let legacy_service_present = crate::hwsetup::legacy_service_present();
+                let _ = tx.send(BackendEvent::HwSnapshotFinished {
+                    result,
+                    setup,
+                    legacy_service_present,
+                });
                 egui_ctx.request_repaint();
             });
         if let Err(err) = spawn_result {
@@ -2329,9 +2358,14 @@ impl ToolkitApp {
                     }
                 }
             }
-            BackendEvent::HwSnapshotFinished { result, setup } => {
+            BackendEvent::HwSnapshotFinished {
+                result,
+                setup,
+                legacy_service_present,
+            } => {
                 self.hw_snapshot_loading = false;
                 self.hw_setup_state = Some(setup);
+                self.hw_legacy_service_present = legacy_service_present;
                 match result {
                     Ok(snapshot) => {
                         self.hw_snapshot = Some(snapshot);
@@ -3934,6 +3968,9 @@ impl ToolkitApp {
             SettingsAction::ExportDeviceReport => {
                 self.export_device_report();
             }
+            SettingsAction::RunOnboardingWizard => {
+                self.open_onboarding();
+            }
             SettingsAction::SetHotkeysEnabled(enabled) => {
                 self.store.config.hotkeys.enabled = enabled;
                 self.save_config();
@@ -4382,7 +4419,8 @@ impl eframe::App for ToolkitApp {
         // re-shown every pass from here regardless of root visibility.
         self.show_panel_viewport(ctx);
         self.show_settings_viewport(ctx);
-        if self.panel.is_some() || self.settings.is_some() {
+        self.show_onboarding_viewport(ctx);
+        if self.panel.is_some() || self.settings.is_some() || self.onboarding.is_some() {
             // Root-level cadence guarantee: the child viewports issue their
             // own repaint requests, but those are forwarded through the
             // parent pass anyway — requesting here keeps the tick alive even
@@ -4528,8 +4566,45 @@ fn config_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
 /// softened contrast. Child viewports inherit the context-wide style.
 fn dark_visuals() -> egui::Visuals {
     let mut visuals = egui::Visuals::dark();
+    let accent = crate::theme::ui_accent();
     visuals.panel_fill = egui::Color32::from_rgb(26, 29, 37);
     visuals.window_fill = egui::Color32::from_rgb(28, 31, 40);
+    visuals.window_corner_radius = egui::CornerRadius::same(8);
+    visuals.menu_corner_radius = egui::CornerRadius::same(8);
+    visuals.window_stroke = egui::Stroke::new(
+        1.0,
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+    );
+
+    // Unified product interaction language. egui already distinguishes
+    // inactive/hovered/active; the polish pass makes those states visually
+    // consequential and consistent instead of three near-identical grays.
+    // Semantic mode colors stay reserved for Eco/Normal/Max themselves.
+    for widgets in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widgets.corner_radius = egui::CornerRadius::same(7);
+    }
     visuals.widgets.noninteractive.bg_stroke.color = egui::Color32::from_gray(90);
+    visuals.widgets.inactive.weak_bg_fill =
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18);
+    visuals.widgets.inactive.bg_fill =
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22);
+    visuals.widgets.inactive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 30));
+    visuals.widgets.hovered.weak_bg_fill = accent.gamma_multiply(0.30);
+    visuals.widgets.hovered.bg_fill = accent.gamma_multiply(0.38);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, accent.gamma_multiply(1.15));
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.widgets.active.weak_bg_fill = accent.gamma_multiply(0.48);
+    visuals.widgets.active.bg_fill = accent.gamma_multiply(0.55);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, accent.gamma_multiply(1.35));
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.2, egui::Color32::WHITE);
+    visuals.selection.bg_fill = accent.gamma_multiply(0.45);
+    visuals.selection.stroke = egui::Stroke::new(1.0, accent.gamma_multiply(1.3));
+    visuals.hyperlink_color = accent.gamma_multiply(1.2);
     visuals
 }

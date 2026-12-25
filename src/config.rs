@@ -391,6 +391,31 @@ impl DisplayItems {
     }
 }
 
+/// Durable onboarding lifecycle. Only terminal outcomes matter across
+/// restarts: `InProgress` means the user closed the process mid-wizard and
+/// the wizard may resume once; `Completed`/`Skipped` are both one-shot
+/// terminal states and never auto-open again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingStatus {
+    NotStarted,
+    InProgress,
+    Completed,
+    Skipped,
+}
+
+impl Default for OnboardingStatus {
+    fn default() -> Self {
+        Self::NotStarted
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OnboardingConfig {
+    pub status: OnboardingStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -474,6 +499,11 @@ pub struct Config {
     /// changing power modes without an explicit opt-in would violate the
     /// whitelist principle the feature is built on.
     pub automation: AutomationConfig,
+    /// First-run wizard lifecycle (round 11). Additive schema-8 section.
+    /// Missing data means NotStarted, but the one-shot launch decision also
+    /// requires `fresh_install`, so upgraded installations without this field
+    /// never see the wizard merely because their old config predates it.
+    pub onboarding: OnboardingConfig,
 }
 
 /// Current config schema version. Version 2 introduced per-branch power
@@ -491,8 +521,10 @@ pub struct Config {
 /// no data migration beyond the marker. Version 7 adds the round-10
 /// per-app automation section; it is additive with a disabled-empty
 /// default, so loading a schema-6 file needs no data migration beyond
-/// the marker.
-pub const SCHEMA_VERSION: u32 = 7;
+/// the marker. Version 8 adds the round-11 onboarding lifecycle; it is
+/// additive with `not_started` as the missing-data default and requires no
+/// migration beyond the marker.
+pub const SCHEMA_VERSION: u32 = 8;
 
 impl Default for Config {
     fn default() -> Self {
@@ -524,6 +556,7 @@ impl Default for Config {
             hibernate_after_sleep_minutes_dc: 120,
             hotkeys: HotkeysConfig::default(),
             automation: AutomationConfig::default(),
+            onboarding: OnboardingConfig::default(),
         }
     }
 }
@@ -873,9 +906,55 @@ impl ConfigStore {
         // the config directory, so it cannot run earlier).
         let migration = crate::migrate::migrate_legacy_config_dir();
         let path = default_config_path();
-        let file_existed = path.is_file();
+        // The legacy fallback is part of the migration contract, not a second
+        // configuration source in normal operation: it is consulted only when
+        // the move could not deliver config.toml (typically an IO failure).
+        // A debug-override development instance must never read production's
+        // legacy directory, so it receives no fallback candidate at all.
+        #[cfg(debug_assertions)]
+        let legacy_path = if config_dir_override().is_some() {
+            None
+        } else {
+            Some(legacy_config_dir().join(CONFIG_FILE))
+        };
+        #[cfg(not(debug_assertions))]
+        let legacy_path = Some(legacy_config_dir().join(CONFIG_FILE));
+        Self::load_impl(path, legacy_path, migration)
+    }
+
+    /// Load the configuration after the rebrand migration has had its chance.
+    /// `legacy_path` is the exact pre-rebrand config candidate when fallback
+    /// reading is permitted for this instance. Splitting the filesystem
+    /// dependency at this boundary is what lets the migration-correctness
+    /// tests prove the first-run and fallback contracts on temporary trees
+    /// without touching the machine's real `%APPDATA%`.
+    fn load_impl(
+        path: PathBuf,
+        legacy_path: Option<PathBuf>,
+        migration: crate::migrate::Migration,
+    ) -> Self {
+        let target_existed = path.is_file();
+        let legacy_exists = legacy_path.as_ref().is_some_and(|legacy| legacy.is_file());
+        let read_path = if target_existed {
+            path.clone()
+        } else if let Some(legacy) = legacy_path.as_ref().filter(|_| legacy_exists) {
+            legacy.clone()
+        } else {
+            path.clone()
+        };
+        // First-run detection is about the machine's installation state, not
+        // merely the existence of the new file: a pre-rebrand config — even a
+        // corrupt or unreadable one — proves that this is an upgrade and the
+        // onboarding wizard must stay silent.
+        let fresh_install = !(target_existed || legacy_exists);
         let mut warning = None;
-        let config = match fs::read_to_string(&path) {
+        if !target_existed && legacy_exists {
+            crate::logging::log_line(&format!(
+                "rebrand migration: reading legacy config fallback {}",
+                read_path.display()
+            ));
+        }
+        let config = match fs::read_to_string(&read_path) {
             Ok(text) => match toml::from_str::<Config>(&text) {
                 Ok(mut config) => {
                     let file_version = config.schema_version;
@@ -884,11 +963,11 @@ impl ConfigStore {
                     config
                 }
                 Err(err) => {
-                    let backup = path.with_extension("toml.bad");
-                    let _ = fs::rename(&path, &backup);
+                    let backup = read_path.with_extension("toml.bad");
+                    let _ = fs::rename(&read_path, &backup);
                     warning = Some(format!(
                         "invalid TOML in {} ({err}); backed up to {} and started with defaults",
-                        path.display(),
+                        read_path.display(),
                         backup.display()
                     ));
                     Config::default()
@@ -898,7 +977,7 @@ impl ConfigStore {
             Err(err) => {
                 warning = Some(format!(
                     "could not read {} ({err}); using in-memory defaults",
-                    path.display()
+                    read_path.display()
                 ));
                 Config::default()
             }
@@ -911,10 +990,13 @@ impl ConfigStore {
             config,
             path,
             load_warning: warning,
-            fresh_install: !file_existed,
+            fresh_install,
         };
         // Create a complete, commented-by-example file on first run. This makes
         // the zero-configuration promise concrete without forcing users to learn TOML.
+        // When the legacy fallback was read, this same write completes the
+        // config-file migration at the target path without overwriting anything:
+        // the write only happens because no target config exists by definition.
         if !store.path.exists() {
             if let Err(err) = store.save() {
                 crate::logging::log_line(&format!("initial config save failed: {err}"));
@@ -971,6 +1053,16 @@ impl ConfigStore {
 /// the legacy-config migration is disabled entirely. The pre-rebrand
 /// `POWER_MODE_CONFIG_DIR` spelling stays accepted so round ≤10 validation
 /// harnesses keep working against debug builds.
+/// Debug-only validation safe mode. When enabled, startup must not perform
+/// machine-global power/autostart writes; the backend selection honors the
+/// same flag. This exists so documentation screenshots and UI validation can
+/// run beside a production installation without touching it. It compiles out
+/// of release binaries entirely and is never a user configuration surface.
+#[cfg(debug_assertions)]
+pub fn validation_safe_mode() -> bool {
+    std::env::var_os("MINIBOOK_TOOLKIT_VALIDATION_SAFE_MODE").is_some_and(|value| value == "1")
+}
+
 #[cfg(debug_assertions)]
 pub(crate) fn config_dir_override() -> Option<PathBuf> {
     for var in ["MINIBOOK_TOOLKIT_CONFIG_DIR", "POWER_MODE_CONFIG_DIR"] {
@@ -1108,6 +1200,7 @@ mod tests {
             config: Config::default(),
             path: path.clone(),
             load_warning: None,
+            fresh_install: false,
         };
         store.save().unwrap();
         assert!(path.is_file());
@@ -1127,6 +1220,113 @@ mod tests {
         assert!(cfg.autostart);
         assert!(!cfg.widget_always_on_top);
         assert!(cfg.windows.eco_scheme.is_none());
+    }
+
+    fn migration_test_tree(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "minibook-toolkit-config-migration-test-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_file(path: &Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, text).unwrap();
+    }
+
+    const UPGRADE_CONFIG: &str = r#"schema_version = 7
+hibernate_after_sleep_minutes_dc = 45
+
+[windows.lid_backup]
+"guid-eco" = [1, 0]
+"#;
+
+    #[test]
+    fn migrated_tree_config_is_upgrade_not_first_run_and_preserves_backups() {
+        let root = migration_test_tree("migrated");
+        let legacy = root.join("power-mode");
+        let target = root.join("minibook-toolkit");
+        write_file(&legacy.join("config.toml"), UPGRADE_CONFIG);
+        write_file(&legacy.join("sleep-journal.jsonl"), "{\"type\":\"sleep\"}\n");
+        write_file(&legacy.join("power-mode.log"), "legacy log\n");
+
+        let outcome = crate::migrate::migrate_tree(&legacy, &target, &[("power-mode.log", "minibook-toolkit.log")]);
+        assert_eq!(outcome, crate::migrate::Migration::MovedWhole);
+        let store = ConfigStore::load_impl(
+            target.join("config.toml"),
+            Some(legacy.join("config.toml")),
+            outcome,
+        );
+        assert!(
+            !store.is_fresh_install(),
+            "a migrated power-mode installation must never see first-run onboarding"
+        );
+        assert_eq!(store.config.hibernate_after_sleep_minutes_dc, 45);
+        assert_eq!(
+            store.config.windows.lid_backup.get("guid-eco"),
+            Some(&[1, 0]),
+            "crash-recovery backups embedded in the config survive the move byte-semantically"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("sleep-journal.jsonl")).unwrap(),
+            "{\"type\":\"sleep\"}\n"
+        );
+        assert!(target.join("minibook-toolkit.log").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_fallback_reads_config_when_move_failed_and_completes_target_file() {
+        let root = migration_test_tree("fallback");
+        let legacy = root.join("power-mode");
+        let target = root.join("minibook-toolkit");
+        write_file(&legacy.join("config.toml"), UPGRADE_CONFIG);
+
+        let store = ConfigStore::load_impl(
+            target.join("config.toml"),
+            Some(legacy.join("config.toml")),
+            crate::migrate::Migration::Failed("simulated IO failure".to_owned()),
+        );
+        assert!(
+            !store.is_fresh_install(),
+            "fallback detection is still an upgrade, never a first run"
+        );
+        assert_eq!(store.config.hibernate_after_sleep_minutes_dc, 45);
+        assert!(
+            target.join("config.toml").is_file(),
+            "the first save lands the fallback-read configuration at the new identity"
+        );
+        assert!(
+            legacy.join("config.toml").is_file(),
+            "fallback never destroys the source it had to read"
+        );
+        let saved = std::fs::read_to_string(target.join("config.toml")).unwrap();
+        let parsed: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(parsed.windows.lid_backup.get("guid-eco"), Some(&[1, 0]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn genuinely_missing_config_is_the_only_first_run() {
+        let root = migration_test_tree("fresh");
+        let target = root.join("minibook-toolkit");
+        let store = ConfigStore::load_impl(
+            target.join("config.toml"),
+            Some(root.join("power-mode").join("config.toml")),
+            crate::migrate::Migration::NotNeeded,
+        );
+        assert!(store.is_fresh_install());
+        assert!(target.join("config.toml").is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

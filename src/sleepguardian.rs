@@ -450,7 +450,7 @@ mod tests {
     fn timer_owner_executable_is_case_insensitive_evidence() {
         let mut value = event(10, 0, 0);
         value.wake_timer_owner = Some(
-            "\\Device\\HarddiskVolume4\\Users\\x\\Power-Mode.EXE".to_owned(),
+            "\\Device\\HarddiskVolume4\\Users\\x\\MiniBook-Toolkit.EXE".to_owned(),
         );
         assert_eq!(wake_evidence(&value, "minibook-toolkit.exe"), WakeEvidence::OurTimer);
     }

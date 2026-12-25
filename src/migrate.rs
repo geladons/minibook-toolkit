@@ -412,6 +412,39 @@ mod tests {
     }
 
     #[test]
+    fn machine_state_records_reports_and_modules_move_verbatim() {
+        let tree = TempTree::new();
+        // The production-shaped state inventory: privileged hardware-state
+        // records, pinned driver modules and generated reports. None of these
+        // names is individually special to the migration core — and that is
+        // the point being pinned: state moves verbatim, recursively, without
+        // a fragile allowlist that would silently strand future files.
+        write(&tree.legacy().join("hwstate/rapl-baseline.json"), "{\"version\":1}\n");
+        write(&tree.legacy().join("hwstate/rapl-active.json"), "{\"version\":1}\n");
+        write(&tree.legacy().join("hwstate/fan-owner.json"), "{\"version\":1}\n");
+        write(&tree.legacy().join("modules/ec-module.bin"), "signed-module");
+        write(&tree.legacy().join("reports/sleepstudy.html"), "<html></html>\n");
+
+        assert_eq!(
+            migrate_tree(&tree.legacy(), &tree.target(), renames()),
+            Migration::MovedWhole
+        );
+        for relative in [
+            "hwstate/rapl-baseline.json",
+            "hwstate/rapl-active.json",
+            "hwstate/fan-owner.json",
+            "modules/ec-module.bin",
+            "reports/sleepstudy.html",
+        ] {
+            assert!(
+                tree.target().join(relative).is_file(),
+                "{relative} did not migrate"
+            );
+        }
+        assert!(!tree.legacy().exists());
+    }
+
+    #[test]
     fn same_source_and_target_is_a_noop() {
         let tree = TempTree::new();
         let dir = tree.legacy();

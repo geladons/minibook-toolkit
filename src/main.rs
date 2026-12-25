@@ -43,14 +43,24 @@ fn main() -> eframe::Result<()> {
     minibook_toolkit::logging::log_line("MiniBook Toolkit starting");
 
     let mut store = ConfigStore::load();
-    if store.config.autostart {
-        if let Err(err) = minibook_toolkit::autostart::set_enabled(true) {
-            minibook_toolkit::logging::log_line(&format!("autostart reconciliation failed: {err}"));
+    #[cfg(debug_assertions)]
+    let validation_safe_mode = minibook_toolkit::config::validation_safe_mode();
+    #[cfg(not(debug_assertions))]
+    let validation_safe_mode = false;
+    if !validation_safe_mode {
+        if store.config.autostart {
+            if let Err(err) = minibook_toolkit::autostart::set_enabled(true) {
+                minibook_toolkit::logging::log_line(&format!("autostart reconciliation failed: {err}"));
+            }
+        } else {
+            // Autostart-off users never rewrite their Run value, so the legacy
+            // pre-rebrand entry would survive forever without this sweep.
+            minibook_toolkit::autostart::sweep_legacy_entry();
         }
     } else {
-        // Autostart-off users never rewrite their Run value, so the legacy
-        // pre-rebrand entry would survive forever without this sweep.
-        minibook_toolkit::autostart::sweep_legacy_entry();
+        minibook_toolkit::logging::log_line(
+            "validation safe mode: autostart reconciliation and legacy sweep skipped",
+        );
     }
 
     let backend_result = create_backend(&mut store.config).map_err(|err| err.to_string());
