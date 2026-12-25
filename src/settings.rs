@@ -349,41 +349,42 @@ impl ToolkitApp {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_general);
 
-        // Autostart
-        let mut autostart = self.store.config.autostart;
-        let response = checkbox(ui, &mut autostart, strings.settings_autostart);
-        if response {
-            self.toggle_autostart();
-        }
-        caption(ui, strings.settings_autostart_desc);
-        ui.add_space(10.0);
+        settings_card(ui, |ui| {
+            let mut autostart = self.store.config.autostart;
+            let response = checkbox(ui, &mut autostart, strings.settings_autostart);
+            if response {
+                self.toggle_autostart();
+            }
+            caption(ui, strings.settings_autostart_desc);
+        });
 
-        // Language
-        ui.label(egui::RichText::new(strings.settings_language).color(theme::text_primary()));
-        let current = self.store.config.language;
-        let auto_label = strings.settings_language_auto;
-        let selected_text = match current {
-            crate::config::Language::Auto => auto_label,
-            crate::config::Language::Ru => "Русский",
-            crate::config::Language::En => "English",
-        };
-        let mut chosen = None;
-        egui::ComboBox::from_id_salt("language-combo")
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                for (value, label) in [
-                    (crate::config::Language::Auto, auto_label),
-                    (crate::config::Language::Ru, "Русский"),
-                    (crate::config::Language::En, "English"),
-                ] {
-                    if ui.selectable_label(current == value, label).clicked() {
-                        chosen = Some(value);
+        settings_card(ui, |ui| {
+            ui.label(egui::RichText::new(strings.settings_language).color(theme::text_primary()));
+            let current = self.store.config.language;
+            let auto_label = strings.settings_language_auto;
+            let selected_text = match current {
+                crate::config::Language::Auto => auto_label,
+                crate::config::Language::Ru => "Русский",
+                crate::config::Language::En => "English",
+            };
+            let mut chosen = None;
+            egui::ComboBox::from_id_salt("language-combo")
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    for (value, label) in [
+                        (crate::config::Language::Auto, auto_label),
+                        (crate::config::Language::Ru, "Русский"),
+                        (crate::config::Language::En, "English"),
+                    ] {
+                        if ui.selectable_label(current == value, label).clicked() {
+                            chosen = Some(value);
+                        }
                     }
-                }
-            });
-        if let Some(language) = chosen {
-            self.settings_actions.push(SettingsAction::SetLanguage(language));
-        }
+                });
+            if let Some(language) = chosen {
+                self.settings_actions.push(SettingsAction::SetLanguage(language));
+            }
+        });
     }
 
     fn render_settings_modes(&mut self, ui: &mut egui::Ui) {
@@ -402,11 +403,18 @@ impl ToolkitApp {
                 Mode::Normal => strings.mode_normal,
                 Mode::Max => strings.mode_max,
             };
-            ui.label(
-                egui::RichText::new(name)
-                    .size(14.0)
-                    .color(theme::mode_accent(mode).gamma_multiply(1.3)),
-            );
+            settings_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, theme::mode_accent(mode).gamma_multiply(1.3));
+                ui.label(
+                    egui::RichText::new(name)
+                        .size(14.5)
+                        .strong()
+                        .color(theme::mode_accent(mode).gamma_multiply(1.3)),
+                );
+            });
+            ui.add_space(2.0);
 
             // es_preference dropdown
             ui.horizontal(|ui| {
@@ -475,7 +483,7 @@ impl ToolkitApp {
                     }
                 }
             });
-            ui.add_space(8.0);
+            });
         }
         caption(ui, strings.settings_es_explained);
         ui.add_space(2.0);
@@ -501,6 +509,7 @@ impl ToolkitApp {
             (PowerButtonAction::Hibernate, strings.pb_hibernate),
             (PowerButtonAction::ShutDown, strings.pb_shut_down),
         ];
+        settings_card(ui, |ui| {
         for ac_branch in [true, false] {
             let mut current = if ac_branch {
                 self.store.config.power_button_action_ac
@@ -538,12 +547,14 @@ impl ToolkitApp {
                     .push(SettingsAction::SetPowerButtonBranch(ac_branch, current));
             }
         }
-        ui.add_space(14.0);
+        });
+        ui.add_space(6.0);
 
         // --- native lid-close actions (round 7, feature 3a) -----------------
         // Same per-branch shape as the power button, minus display-off:
         // powercfg rejects LIDACTION index 4 as malformed (measured).
-        heading(ui, strings.settings_lid_header);
+        settings_card(ui, |ui| {
+        subheading(ui, strings.settings_lid_header);
         caption(ui, strings.settings_lid_intro);
         ui.add_space(4.0);
         if crate::lid::force_nothing(
@@ -597,10 +608,12 @@ impl ToolkitApp {
                     .push(SettingsAction::SetLidBranch(ac_branch, current));
             }
         }
-        ui.add_space(14.0);
+        });
+        ui.add_space(6.0);
 
         // --- custom lid-close behavior (round 7, feature 3b) -----------------
-        heading(ui, strings.settings_lid_custom_header);
+        settings_card(ui, |ui| {
+        subheading(ui, strings.settings_lid_custom_header);
         caption(ui, strings.settings_lid_custom_intro);
         ui.add_space(4.0);
         let custom_labels: [(crate::lid::LidCustomAction, &str); 6] = [
@@ -695,6 +708,7 @@ impl ToolkitApp {
         }
         ui.add_space(4.0);
         caption(ui, strings.settings_lid_precedence_note);
+        });
     }
 
     fn render_settings_sleep(&mut self, ui: &mut egui::Ui) {
@@ -715,7 +729,22 @@ impl ToolkitApp {
         let snapshot = self.sleep_snapshot.clone();
         let remediation_busy = self.sleep_remediation_in_progress.is_some();
 
-        if let Some(snapshot) = snapshot.as_ref() {
+        let Some(snapshot) = snapshot.as_ref() else {
+            if let Some(error) = self.sleep_snapshot_error.as_deref() {
+                ui.label(
+                    egui::RichText::new(format!("{}: {error}", strings.settings_sleep_error))
+                        .size(11.0)
+                        .color(Color32::from_rgb(235, 120, 90)),
+                );
+            } else {
+                caption(ui, strings.settings_sleep_loading);
+            }
+            ui.add_space(10.0);
+            self.render_sleep_report_controls(ui, strings);
+            return;
+        };
+
+        settings_card(ui, |ui| {
             let average = snapshot
                 .stats
                 .weighted_percent_per_hour
@@ -737,10 +766,11 @@ impl ToolkitApp {
             if snapshot.stats.no_measured_drop_sessions > 0 {
                 caption(ui, strings.settings_sleep_quantization_note);
             }
-            ui.add_space(8.0);
-        }
+        });
+        ui.add_space(4.0);
 
         // --- guardian thresholds ------------------------------------------------
+        settings_card(ui, |ui| {
         subheading(ui, strings.settings_sleep_thresholds_header);
         for ac_branch in [true, false] {
             let mut minutes = if ac_branch {
@@ -776,7 +806,7 @@ impl ToolkitApp {
             });
         }
         caption(ui, strings.settings_sleep_never_hint);
-        if let Some(snapshot) = snapshot.as_ref() {
+        {
             let blockers = snapshot
                 .capabilities
                 .operational_auto_hibernate_blockers(crate::sleepguardian::GuardianThresholds {
@@ -799,24 +829,12 @@ impl ToolkitApp {
                 }
             }
         }
-        ui.add_space(12.0);
+        });
+        ui.add_space(4.0);
 
         // --- capabilities and remediation ----------------------------------------
+        settings_card(ui, |ui| {
         subheading(ui, strings.settings_sleep_capabilities_header);
-        let Some(snapshot) = snapshot.as_ref() else {
-            if let Some(error) = self.sleep_snapshot_error.as_deref() {
-                ui.label(
-                    egui::RichText::new(format!("{}: {error}", strings.settings_sleep_error))
-                        .size(11.0)
-                        .color(Color32::from_rgb(235, 120, 90)),
-                );
-            } else {
-                caption(ui, strings.settings_sleep_loading);
-            }
-            ui.add_space(10.0);
-            self.render_sleep_report_controls(ui, strings);
-            return;
-        };
         let caps = &snapshot.capabilities;
         if !caps.probe_errors.is_empty() {
             ui.label(
@@ -1039,12 +1057,14 @@ impl ToolkitApp {
                 }
             }
         }
-        ui.add_space(12.0);
+        });
+        ui.add_space(4.0);
 
         self.render_sleep_report_controls(ui, strings);
-        ui.add_space(12.0);
+        ui.add_space(4.0);
 
         // --- sessions -------------------------------------------------------------
+        settings_card(ui, |ui| {
         subheading(ui, strings.settings_sleep_recent_header);
         if snapshot.recent_sessions.is_empty() {
             caption(ui, strings.panel_sleep_no_sessions);
@@ -1069,9 +1089,11 @@ impl ToolkitApp {
                     .color(theme::text_faint()),
             );
         }
-        ui.add_space(12.0);
+        });
+        ui.add_space(4.0);
 
         // --- raw Windows wake diagnostics ------------------------------------------
+        settings_card(ui, |ui| {
         subheading(ui, strings.settings_sleep_wake_diagnostics_header);
         let mut any_diagnostics = false;
         if let Some(text) = snapshot.wake_diagnostics.lastwake_text.as_deref() {
@@ -1120,9 +1142,11 @@ impl ToolkitApp {
         if !any_diagnostics && snapshot.wake_diagnostics.errors.is_empty() {
             caption(ui, strings.settings_sleep_no_wake_diagnostics);
         }
+        });
     }
 
     fn render_sleep_report_controls(&mut self, ui: &mut egui::Ui, strings: &crate::i18n::Strings) {
+        settings_card(ui, |ui| {
         subheading(ui, strings.settings_sleep_report_button);
         if self.detailed_report_in_progress {
             ui.label(
@@ -1185,6 +1209,7 @@ impl ToolkitApp {
                 }
             }
         }
+        });
     }
 
     /// Global hotkeys section (round 10, phase 2). Rows are the fixed action
@@ -1206,11 +1231,12 @@ impl ToolkitApp {
 
         // Master switch. Off unregisters everything; the bindings themselves
         // stay stored so re-enabling restores exactly what the user had.
-        let mut enabled = self.store.config.hotkeys.enabled;
-        if checkbox(ui, &mut enabled, strings.settings_hotkeys_enabled) {
-            self.settings_actions.push(SettingsAction::SetHotkeysEnabled(enabled));
-        }
-        ui.add_space(8.0);
+        settings_card(ui, |ui| {
+            let mut enabled = self.store.config.hotkeys.enabled;
+            if checkbox(ui, &mut enabled, strings.settings_hotkeys_enabled) {
+                self.settings_actions.push(SettingsAction::SetHotkeysEnabled(enabled));
+            }
+        });
 
         // Capture input processing happens BEFORE row rendering so the key
         // event is consumed in the same frame regardless of row positions.
@@ -1290,6 +1316,7 @@ impl ToolkitApp {
             .collect();
         let duplicate_groups = crate::hotkeys::find_duplicates(&valid_specs);
 
+        settings_card(ui, |ui| {
         for (action, state) in &parsed {
             let action = *action;
             let label = hotkey_action_label(action, strings);
@@ -1467,6 +1494,7 @@ impl ToolkitApp {
             }
             ui.add_space(6.0);
         }
+        });
     }
 
     /// Per-app automation section (round 10, phase 5). The honest contract
@@ -1487,6 +1515,7 @@ impl ToolkitApp {
         caption(ui, strings.settings_automation_intro);
         ui.add_space(6.0);
 
+        settings_card(ui, |ui| {
         let mut enabled = self.store.config.automation.enabled;
         if checkbox(ui, &mut enabled, strings.settings_automation_enabled) {
             self.settings_actions
@@ -1519,8 +1548,9 @@ impl ToolkitApp {
                     .color(theme::text_faint()),
             );
         });
-        ui.add_space(8.0);
+        });
 
+        settings_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(strings.settings_automation_col_process)
@@ -1631,12 +1661,14 @@ impl ToolkitApp {
                 );
             }
         }
+        });
     }
 
     fn render_settings_agent(&mut self, ui: &mut egui::Ui) {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_agent);
 
+        settings_card(ui, |ui| {
         let mut agent = self.store.config.agent_mode;
         if checkbox(ui, &mut agent, strings.settings_agent_mode) {
             let next = !self.store.config.agent_mode;
@@ -1656,12 +1688,14 @@ impl ToolkitApp {
         if ui.button(strings.settings_display_off_now).clicked() {
             self.display_off_now();
         }
+        });
     }
 
     fn render_settings_widget(&mut self, ui: &mut egui::Ui) {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_widget);
 
+        settings_card(ui, |ui| {
         let mut visible = self.widget.visible;
         if checkbox(ui, &mut visible, strings.settings_widget_visible) {
             self.toggle_widget_clicked = true;
@@ -1682,18 +1716,16 @@ impl ToolkitApp {
         {
             self.settings_actions.push(SettingsAction::SetOpacity(opacity));
         }
-        ui.add_space(12.0);
+        });
+        ui.add_space(4.0);
 
         // --- display-item customization (round 7, feature 2) ---------------
         // Every toggle is live-applied: panel and widget rendering read the
         // config on every frame, and the panel window shrinks/grows with the
         // remaining content. Direct config mutation plus save — no window or
         // worker involvement, so no deferred action is needed.
-        ui.label(
-            egui::RichText::new(strings.settings_display_items_header)
-                .size(13.0)
-                .color(theme::text_primary()),
-        );
+        settings_card(ui, |ui| {
+        subheading(ui, strings.settings_display_items_header);
         ui.add_space(4.0);
         let rows: [(bool, &'static str); 10] = [
             (
@@ -1763,6 +1795,7 @@ impl ToolkitApp {
         }
         ui.add_space(4.0);
         caption(ui, strings.settings_display_watts_note);
+        });
     }
 
     fn render_settings_hardware(&mut self, ui: &mut egui::Ui) {
@@ -1785,9 +1818,14 @@ impl ToolkitApp {
         // things: the SCM deployment state (installed? running?) and the
         // operational pipe reachability. Controls degrade on BOTH, per the
         // pure policy in hwsetup.
-        subheading(ui, strings.settings_hw_service_header);
         let pipe_reachable = self.hw_snapshot.is_some();
         let setup_state = self.hw_setup_state.clone();
+        let controls_on = setup_state
+            .as_ref()
+            .is_some_and(|state| crate::hwsetup::controls_enabled(state, pipe_reachable));
+
+        settings_card(ui, |ui| {
+        subheading(ui, strings.settings_hw_service_header);
         let state_text = match &setup_state {
             Some(state) => state.to_string(),
             None => "…".to_owned(),
@@ -1892,9 +1930,6 @@ impl ToolkitApp {
         ui.add_space(6.0);
 
         // Degradation truth for everything below: both halves must hold.
-        let controls_on = setup_state
-            .as_ref()
-            .is_some_and(|state| crate::hwsetup::controls_enabled(state, pipe_reachable));
         if !controls_on {
             ui.label(
                 egui::RichText::new(strings.settings_hw_controls_inactive)
@@ -1904,7 +1939,11 @@ impl ToolkitApp {
             ui.add_space(4.0);
         }
 
+        });
+        ui.add_space(4.0);
+
         // --- fan control ----------------------------------------------------
+        settings_card(ui, |ui| {
         subheading(ui, strings.settings_hw_fan_header);
         // Mandatory dossier warning: visible in the control surface itself,
         // never hidden in a EULA. Rendered whenever manual modes exist —
@@ -1933,7 +1972,8 @@ impl ToolkitApp {
                     Mode::Max => strings.mode_max,
                 };
                 let current = self.store.config.hardware.fan_for(power_mode);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
                         egui::RichText::new(mode_name)
                             .size(11.0)
@@ -2111,7 +2151,11 @@ impl ToolkitApp {
         }
         ui.add_space(10.0);
 
+        });
+        ui.add_space(4.0);
+
         // --- RAPL power limits ------------------------------------------------
+        settings_card(ui, |ui| {
         subheading(ui, strings.settings_hw_rapl_header);
         ui.add_enabled_ui(controls_on, |ui| {
             let mut rapl_enabled = self.store.config.hardware.rapl_control_enabled;
@@ -2238,6 +2282,7 @@ impl ToolkitApp {
                     }),
             );
         }
+        });
     }
 
     /// Round-10 Driver Hub: live device health against the curated MiniBook
@@ -2271,6 +2316,7 @@ impl ToolkitApp {
         }
 
         // Summary + rescan row.
+        settings_card(ui, |ui| {
         ui.horizontal(|ui| {
             if self.device_scan_loading {
                 ui.label(
@@ -2307,13 +2353,14 @@ impl ToolkitApp {
                 self.settings_actions.push(SettingsAction::RequestDeviceScan);
             }
         });
-        ui.add_space(6.0);
+        });
 
         let Some(scan) = &self.device_scan else {
             return;
         };
 
         // --- problem devices -------------------------------------------------
+        settings_card(ui, |ui| {
         subheading(ui, strings.settings_devices_problems_header);
         let problems: Vec<&crate::devhealth::DeviceNode> = scan.problem_devices().collect();
         if problems.is_empty() {
@@ -2334,18 +2381,24 @@ impl ToolkitApp {
                 );
             }
         }
-        ui.add_space(6.0);
+        });
+        ui.add_space(4.0);
 
         // --- expected hardware checklist ---------------------------------------
+        settings_card(ui, |ui| {
         subheading(ui, strings.settings_devices_expected_header);
         let verdicts = crate::driverdb::evaluate(scan);
         for verdict in &verdicts {
             render_role_row(ui, verdict, self.lang);
         }
+        });
+        ui.add_space(4.0);
+
         // --- clean-install order guide -----------------------------------------
         // Static curated knowledge: helps users who already downloaded the
         // official packages themselves. Strictly text — minibook-toolkit never
         // installs or verifies third-party packages (spec boundary).
+        settings_card(ui, |ui| {
         subheading(ui, strings.settings_devices_order_header);
         ui.label(
             egui::RichText::new(strings.settings_devices_order_body)
@@ -2388,6 +2441,7 @@ impl ToolkitApp {
                     }),
             );
         }
+        });
     }
 
     fn render_settings_throttlestop(&mut self, ui: &mut egui::Ui) {
@@ -2395,6 +2449,7 @@ impl ToolkitApp {
         heading(ui, strings.settings_section_throttlestop);
         caption(ui, strings.settings_ts_desc);
         ui.add_space(6.0);
+        settings_card(ui, |ui| {
         let status = if self.throttlestop_op_in_progress {
             "…".to_owned()
         } else {
@@ -2405,6 +2460,7 @@ impl ToolkitApp {
         if ui.button(strings.settings_ts_configure).clicked() {
             self.configure_throttlestop();
         }
+        });
     }
 
     fn render_settings_hooks(&mut self, ui: &mut egui::Ui) {
@@ -2414,6 +2470,7 @@ impl ToolkitApp {
         ui.add_space(8.0);
 
         let Some(state) = self.settings.as_mut() else { return };
+        settings_card(ui, |ui| {
         let rows = [
             (strings.settings_hook_eco, Mode::Eco),
             (strings.settings_hook_normal, Mode::Normal),
@@ -2455,11 +2512,13 @@ impl ToolkitApp {
             }
             ui.add_space(6.0);
         }
+        });
     }
 
     fn render_settings_about(&mut self, ui: &mut egui::Ui) {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_about);
+        settings_card(ui, |ui| {
         ui.label(
             egui::RichText::new(format!("MiniBook Toolkit {}", env!("CARGO_PKG_VERSION")))
                 .size(16.0)
@@ -2482,7 +2541,8 @@ impl ToolkitApp {
                 .size(10.5)
                 .color(theme::text_faint()),
         );
-        ui.add_space(14.0);
+        });
+        settings_card(ui, |ui| {
         if ui.button(strings.onboarding_rerun_button).clicked() {
             self.settings_actions.push(SettingsAction::RunOnboardingWizard);
         }
@@ -2491,6 +2551,7 @@ impl ToolkitApp {
                 .size(10.0)
                 .color(theme::text_faint()),
         );
+        });
     }
 }
 
@@ -2541,7 +2602,7 @@ fn fan_curve_editor(
 
     let (canvas_id, canvas_rect) = ui.allocate_space(Vec2::new(width, height));
     let _ = canvas_id;
-    let response = ui.interact(canvas_rect, ui.id().with(("fan_curve", power_mode)), Sense::drag());
+    let response = ui.interact(canvas_rect, ui.scope_id().with(("fan_curve", power_mode)), Sense::drag());
     let painter = ui.painter_at(canvas_rect);
 
     let plot = egui::Rect::from_min_max(
@@ -2610,7 +2671,7 @@ fn fan_curve_editor(
     // In-progress drag state: which anchor is held, and the work-in-progress
     // curve painted while dragging. Committed config is the source of truth
     // whenever no drag is active.
-    let memory_id = ui.id().with(("fan_curve_drag", power_mode));
+    let memory_id = ui.scope_id().with(("fan_curve_drag", power_mode));
     let mut memory = ui.memory_mut(|memory| {
         memory
             .data
@@ -3124,13 +3185,31 @@ pub(crate) fn render_role_row(ui: &mut egui::Ui, verdict: &crate::driverdb::Role
     }
 }
 
+/// Round-12 visual language for document surfaces: the panel's card idiom
+/// scaled to settings. Logical control groups get the same elevated-fill +
+/// generous-padding treatment the quick panel introduced, replacing the
+/// flat wall of loose controls with scannable units.
+fn settings_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(31, 34, 44))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(14, 11))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width() - 28.0);
+            add_contents(ui);
+        });
+    ui.add_space(8.0);
+}
+
 fn subheading(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.0);
     ui.label(
-        egui::RichText::new(text)
-            .size(13.0)
-            .color(theme::text_primary()),
+        egui::RichText::new(text.to_uppercase())
+            .size(10.5)
+            .strong()
+            .color(theme::ui_accent().gamma_multiply(1.35)),
     );
-    ui.add_space(4.0);
+    ui.add_space(5.0);
 }
 
 /// Bounded one-line text for dynamic service/hardware detail strings: the
@@ -3146,12 +3225,20 @@ fn ellipsize_str(text: &str, max_chars: usize) -> String {
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.label(
-        egui::RichText::new(text)
-            .size(17.0)
-            .color(theme::text_primary()),
-    );
-    ui.add_space(8.0);
+    ui.add_space(2.0);
+    let row = ui.horizontal(|ui| {
+        let (spine_rect, _) = ui.allocate_exact_size(Vec2::new(3.5, 17.0), egui::Sense::hover());
+        ui.painter().rect_filled(spine_rect, 1.5, theme::ui_accent().gamma_multiply(1.15));
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(text)
+                .size(18.5)
+                .strong()
+                .color(theme::text_primary()),
+        );
+    });
+    let _ = row;
+    ui.add_space(10.0);
 }
 
 fn caption(ui: &mut egui::Ui, text: &str) {

@@ -1976,13 +1976,6 @@ fn paint_battery_hero(
             None => {}
         }
     }
-    if items.time_remaining {
-        if let Some(seconds) = battery.seconds_remaining {
-            if !battery.on_ac && seconds > 0 {
-                state_parts.push(format!("{}:{:02}", seconds / 3600, seconds % 3600 / 60));
-            }
-        }
-    }
     if state_parts.is_empty() {
         if battery.charging {
             state_parts.push(strings.panel_battery_charging.to_owned());
@@ -1997,6 +1990,29 @@ fn paint_battery_hero(
         FontId::proportional(12.5),
         state_color,
     );
+
+    if items.time_remaining && !battery.on_ac {
+        if let Some(seconds) = battery.seconds_remaining.filter(|sec| *sec > 0) {
+            let hours = seconds / 3600;
+            let minutes = seconds % 3600 / 60;
+            let value = if hours > 0 {
+                format!("{hours}:{:02}", minutes)
+            } else {
+                format!("{minutes}m")
+            };
+            let value_font = FontId::proportional(17.0);
+            let galley = painter.layout_no_wrap(value.clone(), value_font.clone(), theme::text_primary());
+            let x = card_rect.max.x - 16.0 - galley.size().x;
+            painter.galley(Pos2::new(x, top + 4.0), galley, theme::text_primary());
+            painter.text(
+                Pos2::new(card_rect.max.x - 16.0, top + 24.0),
+                Align2::RIGHT_TOP,
+                strings.panel_battery_time_remaining.to_uppercase(),
+                FontId::proportional(7.5),
+                viz::label_color(),
+            );
+        }
+    }
 
     if with_details {
         painter.text(
