@@ -237,6 +237,12 @@ fn widget_mode_card(
         theme::card_fill()
     };
     ui.painter().rect_filled(rect, 9.0, fill);
+    theme::paint_pressed_overlay(
+        ui.painter(),
+        rect,
+        9.0,
+        response.is_pointer_button_down_on(),
+    );
     let border = if active {
         Stroke::new(1.3, accent.gamma_multiply(1.35))
     } else {
@@ -295,15 +301,15 @@ fn render_live_line(
             let mut parts: Vec<String> = Vec::new();
             if display.battery_percent {
                 if let Some(percent) = battery.percent {
-                    parts.push(format!("{percent}%"));
+                    parts.push(format!("{percent:>3}%"));
                 }
             }
             match watts {
                 Some((w, crate::sysmon::WattsDirection::Charging)) => {
-                    parts.push(format!("↑ {w:.1} W {}", strings.panel_watts_charging));
+                    parts.push(format!("↑ {w:>4.1} W {}", strings.panel_watts_charging));
                 }
                 Some((w, crate::sysmon::WattsDirection::Discharging)) => {
-                    parts.push(format!("↓ {w:.1} W {}", strings.panel_watts_consumption));
+                    parts.push(format!("↓ {w:>4.1} W {}", strings.panel_watts_consumption));
                 }
                 None => {
                     if battery.charging {
@@ -328,13 +334,13 @@ fn render_live_line(
         let mut parts: Vec<String> = Vec::new();
         if display.cpu_load {
             match live.cpu_percent {
-                Some(fraction) => parts.push(format!("{:.0}%", fraction * 100.0)),
+                Some(fraction) => parts.push(format!("{:>3.0}%", fraction * 100.0)),
                 None => parts.push("—".to_owned()),
             }
         }
         if display.cpu_freq {
             if let Some(mhz) = live.cpu_mhz {
-                parts.push(format!("{:.1} GHz", mhz as f32 / 1000.0));
+                parts.push(format!("{:>4.1} GHz", mhz as f32 / 1000.0));
             }
         }
         cpu_text.push_str(&parts.join(" "));
@@ -370,6 +376,12 @@ fn toggle_chip(
         theme::card_fill()
     };
     ui.painter().rect_filled(rect, 8.0, fill);
+    theme::paint_pressed_overlay(
+        ui.painter(),
+        rect,
+        8.0,
+        response.is_pointer_button_down_on(),
+    );
     if active {
         ui.painter().rect_stroke(
             rect.shrink(0.5),
@@ -410,6 +422,12 @@ fn action_chip(ui: &mut egui::Ui, pos: Pos2, size: Vec2, label: &str) -> bool {
         theme::card_fill()
     };
     ui.painter().rect_filled(rect, 8.0, fill);
+    theme::paint_pressed_overlay(
+        ui.painter(),
+        rect,
+        8.0,
+        response.is_pointer_button_down_on(),
+    );
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -425,7 +443,9 @@ fn action_chip(ui: &mut egui::Ui, pos: Pos2, size: Vec2, label: &str) -> bool {
 
 fn close_button(ui: &mut egui::Ui, rect: egui::Rect) -> bool {
     let response = ui.interact(rect, ui.scope_id().with("widget-close"), Sense::click());
-    let fill = if response.hovered() {
+    let fill = if response.is_pointer_button_down_on() {
+        Color32::from_rgba_unmultiplied(145, 38, 38, 225)
+    } else if response.hovered() {
         Color32::from_rgba_unmultiplied(190, 58, 58, 210)
     } else {
         Color32::from_rgba_unmultiplied(255, 255, 255, 22)
@@ -502,6 +522,12 @@ fn render_about(
         theme::card_fill()
     };
     ui.painter().rect_filled(button_rect, 7.0, fill);
+    theme::paint_pressed_overlay(
+        ui.painter(),
+        button_rect,
+        7.0,
+        response.is_pointer_button_down_on(),
+    );
     ui.painter().text(
         button_rect.center(),
         Align2::CENTER_CENTER,

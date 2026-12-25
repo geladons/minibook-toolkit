@@ -35,6 +35,26 @@ pub fn card_fill_hover() -> Color32 {
     Color32::from_rgba_unmultiplied(255, 255, 255, 20)
 }
 
+/// Uniform pressed-state darkening for custom-painted rectangular controls.
+/// egui's built-in buttons already implement hover/pressed feedback; the
+/// product's custom cards/chips/switches must expose the same cause-and-effect
+/// or clicks feel dead. Hover lifts lighter, press darkens — the same ordering
+/// used by Windows 11 controls.
+pub fn paint_pressed_overlay(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    rounding: f32,
+    pressed: bool,
+) {
+    if pressed {
+        painter.rect_filled(
+            rect,
+            rounding,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 34),
+        );
+    }
+}
+
 pub fn text_primary() -> Color32 {
     Color32::from_gray(235)
 }
@@ -90,6 +110,12 @@ pub fn paint_mode_card(
         card_fill()
     };
     ui.painter().rect_filled(rect, 8.0, fill);
+    paint_pressed_overlay(
+        ui.painter(),
+        rect,
+        8.0,
+        response.is_pointer_button_down_on(),
+    );
     let border = if active {
         Stroke::new(1.4, accent.gamma_multiply(1.35))
     } else {
@@ -237,6 +263,12 @@ pub fn paint_switch(
         Color32::from_rgba_unmultiplied(255, 255, 255, 24)
     };
     ui.painter().rect_filled(rect, rect.height() / 2.0, track_fill);
+    paint_pressed_overlay(
+        ui.painter(),
+        rect,
+        rect.height() / 2.0,
+        response.is_pointer_button_down_on(),
+    );
     let knob_r = rect.height() / 2.0 - 2.6;
     let x0 = rect.min.x + rect.height() / 2.0;
     let x1 = rect.max.x - rect.height() / 2.0;
@@ -271,6 +303,12 @@ pub fn ghost_button(
         card_fill()
     };
     ui.painter().rect_filled(rect, 7.0, fill);
+    paint_pressed_overlay(
+        ui.painter(),
+        rect,
+        7.0,
+        response.is_pointer_button_down_on(),
+    );
     ui.painter().rect_stroke(
         rect.shrink(0.5),
         7.0,

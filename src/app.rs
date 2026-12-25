@@ -13,6 +13,31 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Debug-validation escape hatch shared by app-shell write paths. Release
+/// builds compile this to a constant false: it is instrumentation for safe
+/// screenshot/UI validation, never a hidden product configuration surface.
+#[cfg(debug_assertions)]
+fn validation_safe_mode() -> bool {
+    crate::config::validation_safe_mode()
+}
+
+#[cfg(not(debug_assertions))]
+fn validation_safe_mode() -> bool {
+    false
+}
+
+#[cfg(debug_assertions)]
+fn validation_surface() -> Option<String> {
+    std::env::var("MINIBOOK_TOOLKIT_VALIDATION_SURFACE")
+        .ok()
+        .map(|surface| surface.to_ascii_lowercase())
+        .filter(|surface| !surface.is_empty())
+}
+
+#[cfg(not(debug_assertions))]
+fn validation_surface() -> Option<String> {
+    None
+}
 
 /// Apply the configured per-mode RAPL profile through the hardware service.
 /// Blocking IPC — must only run on background workers. Returns None when the
@@ -735,12 +760,53 @@ impl ToolkitApp {
         // Genuine first-run onboarding. The decision uses the load-time
         // installation evidence captured before the initial config file was
         // created, plus the durable lifecycle state; a migrated power-mode
-        // config therefore never triggers it.
-        if crate::onboarding::should_auto_open(
-            app.store.is_fresh_install(),
-            app.store.config.onboarding.status,
-        ) {
+        // config therefore never triggers it. Validation screenshots of
+        // other surfaces suppress it explicitly so one env pair is enough to
+        // capture a clean panel/settings/window state.
+        let validation_surface = validation_surface();
+        let suppress_for_validation = validation_safe_mode()
+            && validation_surface.as_deref().is_some_and(|surface| surface != "onboarding");
+        if !suppress_for_validation
+            && crate::onboarding::should_auto_open(
+                app.store.is_fresh_install(),
+                app.store.config.onboarding.status,
+            )
+        {
             app.open_onboarding();
+        }
+        if validation_safe_mode() {
+            match validation_surface.as_deref() {
+                Some("panel") => app.open_panel(&cc.egui_ctx),
+                Some("settings") => app.open_settings(),
+                Some("settings-powerbutton") => {
+                    app.open_settings();
+                    if let Some(state) = app.settings.as_mut() {
+                        state.section = crate::settings::Section::PowerButton;
+                    }
+                }
+                Some("settings-panelwidget") => {
+                    app.open_settings();
+                    if let Some(state) = app.settings.as_mut() {
+                        state.section = crate::settings::Section::Widget;
+                    }
+                }
+                Some("settings-sleep") => {
+                    app.open_settings();
+                    if let Some(state) = app.settings.as_mut() {
+                        state.section = crate::settings::Section::SleepBattery;
+                    }
+                }
+                Some("widget") => app.set_widget_visible(&cc.egui_ctx, true),
+                Some("onboarding") => app.open_onboarding(),
+                Some("panel-settings") => {
+                    app.open_panel(&cc.egui_ctx);
+                    app.open_settings();
+                }
+                Some(other) => crate::logging::log_line(&format!(
+                    "validation safe mode: unknown surface '{other}', opening none"
+                )),
+                None => {}
+            }
         }
         app.reassert_power_toggles_at_startup();
         app.reconfigure_automation_monitor();
@@ -842,6 +908,12 @@ impl ToolkitApp {
     /// re-captures idempotently, while a leftover backup with agent mode off
     /// means an interrupted restore that is completed now.
     fn reassert_power_toggles_at_startup(&mut self) {
+        if validation_safe_mode() {
+            crate::logging::log_line(
+                "validation safe mode: startup power-setting convergence and execution-state assertions skipped",
+            );
+            return;
+        }
         if self.store.config.agent_mode || self.store.config.keep_screen_on {
             if let Err(err) = crate::execstate::apply(
                 self.store.config.agent_mode,
@@ -956,10 +1028,20 @@ impl ToolkitApp {
         // Captured now, on the UI thread that owns the config: the worker only
         // receives the immutable decision. Applying the preference is part of
         // this one switch — never a continuous enforcement.
-        let es_preference = self.store.config.modes.preference_for(mode);
+        let es_preference = if validation_safe_mode() {
+            crate::config::EnergySaverPreference::None
+        } else {
+            self.store.config.modes.preference_for(mode)
+        };
         // Captured now on the UI thread with the rest of the immutable switch
-        // decision: the worker never reads live config.
-        let hardware = self.store.config.hardware;
+        // decision: the worker never reads live config. Validation safe mode
+        // strips every machine-hardware side effect while keeping the UI
+        // state machine itself real.
+        let hardware = if validation_safe_mode() {
+            crate::config::HardwareConfig::default()
+        } else {
+            self.store.config.hardware
+        };
         let thread_name = format!("minibook-toolkit-switch-{mode}");
         let spawn_result = thread::Builder::new().name(thread_name).spawn(move || {
             let started = Instant::now();
@@ -1436,6 +1518,13 @@ impl ToolkitApp {
     }
 
     fn process_watcher_event(&mut self, event: WatchEvent) {
+        // Validation safe mode owns an in-memory machine model. Real scheme,
+        // overlay and energy-saver notifications would immediately overwrite
+        // that model with the host machine's state and make screenshots lie
+        // about what the validation backend did.
+        if validation_safe_mode() {
+            return;
+        }
         match event {
             WatchEvent::ActiveScheme(guid) => {
                 let previous = self.active_scheme_guid.clone();
@@ -2985,6 +3074,10 @@ impl ToolkitApp {
     /// timers; the fully-disabled state restores any leftover backup. There is
     /// deliberately no write unless the original value is known and persisted.
     fn start_rtcwake_op(&mut self) {
+        if validation_safe_mode() {
+            crate::logging::log_line("validation safe mode: RTCWAKE convergence skipped");
+            return;
+        }
         if self.rtcwake_op_in_progress {
             return;
         }
@@ -3124,11 +3217,20 @@ impl ToolkitApp {
         let journal_path = self.sleep_journal_path();
         let tx = self.backend_tx.clone();
         let egui_ctx = self.egui_ctx.clone();
+        let validation_safe_mode = validation_safe_mode();
         let spawn_result = thread::Builder::new()
             .name("minibook-toolkit-sleep-forensics".to_owned())
             .spawn(move || {
                 let started = Instant::now();
-                let result = crate::sleepforensics::load_snapshot_with_event_import(journal_path);
+                // A screenshot/validation instance must not import the host
+                // machine's real Power-Troubleshooter history into either its
+                // scratch journal or the captured pixels. Read-only though
+                // the import is, sleep timestamps are private machine data.
+                let result = if validation_safe_mode {
+                    crate::sleepforensics::load_snapshot(journal_path)
+                } else {
+                    crate::sleepforensics::load_snapshot_with_event_import(journal_path)
+                };
                 let elapsed = started.elapsed();
                 let _ = tx.send(BackendEvent::SleepForensicsFinished { result, elapsed });
                 egui_ctx.request_repaint();
@@ -3444,6 +3546,10 @@ impl ToolkitApp {
     /// handlers compare the finished operation's target with the latest config
     /// and immediately start the next operation when they differ.
     fn start_power_button_op(&mut self) {
+        if validation_safe_mode() {
+            crate::logging::log_line("validation safe mode: power-button convergence skipped");
+            return;
+        }
         if self.power_button_op_in_progress {
             return;
         }
@@ -3565,6 +3671,10 @@ impl ToolkitApp {
     /// before writing; the fully-unmanaged state restores leftovers. Rapid
     /// config changes converge through the completion handlers re-resolving.
     fn start_lid_resolver_op(&mut self) {
+        if validation_safe_mode() {
+            crate::logging::log_line("validation safe mode: lid-action convergence skipped");
+            return;
+        }
         if self.lid_resolver_op_in_progress {
             return;
         }
@@ -3670,6 +3780,10 @@ impl ToolkitApp {
     /// separate toggle queue: the completion handler re-reads the config,
     /// so rapid toggles converge on the latest intent automatically.
     fn start_lid_op(&mut self) {
+        if validation_safe_mode() {
+            crate::logging::log_line("validation safe mode: agent-mode persistent convergence skipped");
+            return;
+        }
         if self.lid_op_in_progress {
             return;
         }

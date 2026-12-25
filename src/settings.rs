@@ -1352,6 +1352,12 @@ impl ToolkitApp {
                         theme::card_fill()
                     };
                     ui.painter().rect_filled(win_rect, 5.0, fill);
+                    theme::paint_pressed_overlay(
+                        ui.painter(),
+                        win_rect,
+                        5.0,
+                        win_response.is_pointer_button_down_on(),
+                    );
                     ui.painter().text(
                         win_rect.center(),
                         Align2::CENTER_CENTER,

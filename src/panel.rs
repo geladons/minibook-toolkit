@@ -33,6 +33,12 @@ use std::time::{Duration, Instant};
 // full-content maximum is intentionally taller than the round-8 surface.
 pub const PANEL_WIDTH: f32 = 348.0;
 pub const PANEL_MAX_HEIGHT: f32 = 712.0;
+/// Telemetry rows use a real two-column grid: short capability labels in the
+/// first column and width-padded values starting at one invariant x position.
+/// This is what stops the 1 Hz monitoring block from looking like six
+/// unrelated strings sliding around.
+const STATUS_LABEL_X: f32 = 16.0;
+const STATUS_VALUE_X: f32 = 82.0;
 /// Height of the fixed panel content with both optional cards completely
 /// removed. The round-8 sleep card is always present in practice (even its
 /// empty state is useful), but the arithmetic keeps absence representable.
@@ -1529,6 +1535,15 @@ impl ToolkitApp {
                 ui.scope_id().with("volume-mute-toggle"),
                 egui::Sense::click(),
             );
+            if icon_response.is_pointer_button_down_on() {
+                ui.painter().rect_filled(
+                    icon_rect,
+                    7.0,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 42),
+                );
+            } else if icon_response.hovered() {
+                ui.painter().rect_filled(icon_rect, 7.0, theme::card_fill_hover());
+            }
             theme::draw_volume(ui.painter(), icon_center, icon_color, muted);
             icon_response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), strings.panel_quick_muted)
@@ -1803,7 +1818,13 @@ impl ToolkitApp {
         // each independently toggleable.
         if lines.cpu {
             let cpu_y = next_y();
-            let mut cpu_text = format!("{} ", strings.panel_cpu);
+            ui.painter().text(
+                Pos2::new(rect.min.x + STATUS_LABEL_X, cpu_y),
+                Align2::LEFT_CENTER,
+                strings.panel_cpu,
+                FontId::proportional(10.5),
+                theme::text_secondary(),
+            );
             let mut parts: Vec<String> = Vec::new();
             if items.cpu_load {
                 match cpu_percent {
@@ -1816,12 +1837,11 @@ impl ToolkitApp {
                     parts.push(format!("{:>4.1} GHz", mhz as f32 / 1000.0));
                 }
             }
-            cpu_text.push_str(&parts.join("  ·  "));
             ui.painter().text(
-                Pos2::new(rect.min.x + 16.0, cpu_y),
+                Pos2::new(rect.min.x + STATUS_VALUE_X, cpu_y),
                 Align2::LEFT_CENTER,
-                cpu_text,
-                FontId::proportional(11.0),
+                parts.join("  ·  "),
+                FontId::proportional(10.5),
                 theme::text_primary(),
             );
             if items.cpu_load {
@@ -1832,9 +1852,16 @@ impl ToolkitApp {
         if lines.gpu {
             let gpu_y = next_y();
             ui.painter().text(
-                Pos2::new(rect.min.x + 16.0, gpu_y),
+                Pos2::new(rect.min.x + STATUS_LABEL_X, gpu_y),
                 Align2::LEFT_CENTER,
-                ellipsize(&gpu_text(gpu, strings), 54),
+                strings.panel_gpu,
+                FontId::proportional(10.5),
+                theme::text_secondary(),
+            );
+            ui.painter().text(
+                Pos2::new(rect.min.x + STATUS_VALUE_X, gpu_y),
+                Align2::LEFT_CENTER,
+                ellipsize(&gpu_value_text(gpu, strings), 34),
                 FontId::proportional(10.5),
                 theme::text_primary(),
             );
@@ -1850,9 +1877,16 @@ impl ToolkitApp {
         if lines.memory {
             let memory_y = next_y();
             ui.painter().text(
-                Pos2::new(rect.min.x + 16.0, memory_y),
+                Pos2::new(rect.min.x + STATUS_LABEL_X, memory_y),
                 Align2::LEFT_CENTER,
-                ellipsize(&memory_text(memory, strings), 54),
+                strings.panel_memory,
+                FontId::proportional(10.5),
+                theme::text_secondary(),
+            );
+            ui.painter().text(
+                Pos2::new(rect.min.x + STATUS_VALUE_X, memory_y),
+                Align2::LEFT_CENTER,
+                ellipsize(&memory_value_text(memory, strings), 34),
                 FontId::proportional(10.5),
                 theme::text_primary(),
             );
@@ -1983,7 +2017,12 @@ fn battery_details_text(
     }
 }
 
+#[cfg(test)]
 fn gpu_text(gpu: GpuStatus, strings: &crate::i18n::Strings) -> String {
+    format!("{}: {}", strings.panel_gpu, gpu_value_text(gpu, strings))
+}
+
+fn gpu_value_text(gpu: GpuStatus, strings: &crate::i18n::Strings) -> String {
     let mut parts = Vec::new();
     if let Some(utilization) = gpu.utilization_percent {
         parts.push(format!("{utilization:>3.0}%"));
@@ -2003,15 +2042,24 @@ fn gpu_text(gpu: GpuStatus, strings: &crate::i18n::Strings) -> String {
         parts.push(format!("{:>4.1} GHz", mhz as f32 / 1000.0));
     }
     if parts.is_empty() {
-        format!("{}: {}", strings.panel_gpu, strings.panel_unavailable)
+        strings.panel_unavailable.to_owned()
     } else {
-        format!("{}: {}", strings.panel_gpu, parts.join(" · "))
+        parts.join(" · ")
     }
 }
 
+#[cfg(test)]
 fn memory_text(memory: Option<MemoryStatus>, strings: &crate::i18n::Strings) -> String {
+    format!(
+        "{}: {}",
+        strings.panel_memory,
+        memory_value_text(memory, strings)
+    )
+}
+
+fn memory_value_text(memory: Option<MemoryStatus>, strings: &crate::i18n::Strings) -> String {
     let Some(memory) = memory else {
-        return format!("{}: {}", strings.panel_memory, strings.panel_unavailable);
+        return strings.panel_unavailable.to_owned();
     };
     let used = memory.total_bytes.saturating_sub(memory.available_bytes);
     let percent = memory
@@ -2019,8 +2067,7 @@ fn memory_text(memory: Option<MemoryStatus>, strings: &crate::i18n::Strings) -> 
         .map(|value| format!(" · {value:>3.0}%"))
         .unwrap_or_default();
     format!(
-        "{}: {:.1}/{:.1} {}{}",
-        strings.panel_memory,
+        "{:.1}/{:.1} {}{}",
         gib(used),
         gib(memory.total_bytes),
         strings.unit_gb,
