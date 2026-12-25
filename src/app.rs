@@ -443,7 +443,7 @@ pub struct ToolkitApp {
     /// probe while the app is hidden.
     pub(crate) sleep_snapshot: Option<crate::sleepforensics::SleepForensicsSnapshot>,
     pub(crate) sleep_snapshot_error: Option<String>,
-    sleep_snapshot_loading: bool,
+    pub(crate) sleep_snapshot_loading: bool,
     /// A durable sleep/remediation transition arrived while the previous
     /// immutable snapshot was still being assembled. Coalesce those
     /// invalidations into exactly one follow-up load; dropping them would

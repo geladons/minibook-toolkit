@@ -165,6 +165,11 @@ impl ToolkitApp {
         // device data is normally ready by the time the user reaches page 2.
         self.request_device_scan();
         self.request_hw_snapshot();
+        // The sleep recommendation is hardware-dependent too: hibernation
+        // usability and the S3/S0 sleep model are read-only capability facts.
+        // The snapshot worker is single-flight and terminating, exactly like
+        // the device scan, so first-run insight does not become a hidden poll.
+        self.refresh_sleep_snapshot();
     }
 
     /// Persist a terminal wizard outcome. If the durable write fails the
@@ -345,7 +350,11 @@ impl ToolkitApp {
                 // Compact step dots: shape redundancy for progress without a
                 // noisy "1 of 4" label competing with the buttons.
                 ui.add_space(10.0);
-                for dot_step in OnboardingStep::ALL {
+                // The footer itself is right-to-left so the primary action
+                // anchors to the right. Allocate dots in reverse therefore:
+                // the visual order still reads Welcome → Devices →
+                // Recommendations → Done left-to-right.
+                for dot_step in OnboardingStep::ALL.iter().rev().copied() {
                     let active = dot_step == step;
                     let done = dot_step.index() < step.index();
                     let color = if active {
@@ -386,7 +395,23 @@ impl ToolkitApp {
             OnboardingStep::Done => {
                 onboarding_heading(ui, strings.onboarding_done_headline, 22.0);
                 onboarding_body(ui, strings.onboarding_done_body);
-                ui.add_space(8.0);
+                ui.add_space(12.0);
+                onboarding_feature(
+                    ui,
+                    strings.onboarding_done_point_tray,
+                    theme::mode_accent(crate::mode::Mode::Normal),
+                );
+                onboarding_feature(
+                    ui,
+                    strings.onboarding_done_point_panel,
+                    theme::mode_accent(crate::mode::Mode::Eco),
+                );
+                onboarding_feature(
+                    ui,
+                    strings.onboarding_done_point_settings,
+                    theme::mode_accent(crate::mode::Mode::Max),
+                );
+                ui.add_space(12.0);
                 onboarding_note(ui, strings.onboarding_done_settings_note);
             }
         }
@@ -462,6 +487,20 @@ impl ToolkitApp {
                 );
             }
             ui.add_space(8.0);
+            let problem_nodes: Vec<&crate::devhealth::DeviceNode> =
+                scan.problem_devices().take(2).collect();
+            if !problem_nodes.is_empty() {
+                // The numeric summary is machine-wide. If a real problem
+                // exists outside the curated checklist, hiding it while still
+                // counting it would be a quiet contradiction — show the first
+                // concrete evidence and let the full Driver Hub carry the rest.
+                onboarding_heading(ui, strings.settings_devices_problems_header, 13.0);
+                for device in problem_nodes {
+                    crate::settings::render_problem_device(ui, device, self.lang);
+                }
+                ui.add_space(4.0);
+            }
+            onboarding_heading(ui, strings.settings_devices_expected_header, 13.0);
             let verdicts = crate::driverdb::evaluate(scan);
             for verdict in verdicts.iter().filter(|verdict| verdict.role.user_facing) {
                 crate::settings::render_role_row(ui, verdict, self.lang);
@@ -502,6 +541,47 @@ impl ToolkitApp {
                     .size(10.5)
                     .color(theme::text_secondary()),
             );
+            ui.add_space(3.0);
+            if self.sleep_snapshot_loading && self.sleep_snapshot.is_none() {
+                ui.label(
+                    egui::RichText::new(strings.onboarding_sleep_caps_checking)
+                        .size(9.8)
+                        .color(theme::text_faint()),
+                );
+            } else if let Some(snapshot) = &self.sleep_snapshot {
+                let caps = &snapshot.capabilities;
+                let sleep_model = if caps.states.s3.is_available() {
+                    strings.onboarding_sleep_model_s3
+                } else if caps.states.s0_low_power_idle.is_available() {
+                    strings.onboarding_sleep_model_s0
+                } else {
+                    strings.onboarding_sleep_model_unknown
+                };
+                let hibernate = match caps.hibernation {
+                    crate::sleepcap::HibernationStatus::Enabled => {
+                        strings.settings_sleep_state_enabled
+                    }
+                    crate::sleepcap::HibernationStatus::Disabled => {
+                        strings.settings_sleep_state_disabled
+                    }
+                    crate::sleepcap::HibernationStatus::Unsupported => {
+                        strings.settings_sleep_state_unsupported
+                    }
+                    crate::sleepcap::HibernationStatus::Unknown => {
+                        strings.settings_sleep_state_unknown
+                    }
+                };
+                ui.label(
+                    egui::RichText::new(
+                        strings
+                            .onboarding_sleep_caps_line
+                            .replace("{sleep}", sleep_model)
+                            .replace("{hibernate}", hibernate),
+                    )
+                    .size(9.8)
+                    .color(theme::text_faint()),
+                );
+            }
             ui.add_space(4.0);
             let enabled = self.store.config.hibernate_after_sleep_minutes_ac != 0
                 || self.store.config.hibernate_after_sleep_minutes_dc != 0;

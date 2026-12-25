@@ -21,7 +21,7 @@
 # Evidence lands in target\hwqual-results for the unprivileged agent.
 
 $ErrorActionPreference = 'Continue'
-$root = 'C:\Users\MiniBook\Desktop\Agents_Workspace\powermode-r9'
+$root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'target\hwqual-results'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $svcLog = Join-Path $out 'service-validation.txt'

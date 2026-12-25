@@ -236,18 +236,55 @@ begin
     RemoveLegacyInstallArtifacts;
 end;
 
-function HwServiceRegistered: Boolean;
+function HwServiceRegistered(ServiceName: string): Boolean;
 var
   ResultCode: Integer;
 begin
   // sc.exe's exit status is service-presence truth and is not localized.
   // If even the query cannot execute, treat the service as present so the
   // privileged runtime image is never deleted out from under a registration.
-  if Exec('sc.exe', 'query minibook-toolkit-hw', '', SW_HIDE,
+  if Exec('sc.exe', 'query ' + ServiceName, '', SW_HIDE,
           ewWaitUntilTerminated, ResultCode) then
     Result := ResultCode = 0
   else
     Result := True;
+end;
+
+function AnyHardwareServiceStatePresent: Boolean;
+begin
+  Result :=
+    HwServiceRegistered('minibook-toolkit-hw') or
+    HwServiceRegistered('power-mode-hw') or
+    FileExists(ExpandConstant('{commonappdata}\minibook-toolkit\bin\minibook-toolkit-hw.exe'));
+end;
+
+// The service must be offered for removal BEFORE Inno deletes the application
+// files: the elevated helper has to be the copy beside the app, not the
+// hardened SCM runtime image. A process cannot delete its own executable on
+// Windows, while the product helper's --remove path can remove the separate
+// runtime image after deleting the service registration. At usUninstall the
+// user has already confirmed uninstall, but the payload still exists.
+procedure OfferHardwareServiceRemoval;
+var
+  HelperExe: string;
+  ErrorCode: Integer;
+begin
+  if UninstallSilent then
+    exit;
+  if not AnyHardwareServiceStatePresent then
+    exit;
+  HelperExe := ExpandConstant('{app}\minibook-toolkit-hw.exe');
+  if not FileExists(HelperExe) then
+    exit;
+  if MsgBox('Remove the optional MiniBook Toolkit hardware service too?' #13#10#13#10 +
+            'This requires one administrator (UAC) consent. If you cancel or ' +
+            'decline, the service remains installed and can be removed later ' +
+            'by reinstalling MiniBook Toolkit and using Settings → Hardware.',
+            mbConfirmation, MB_YESNO or $100 { MB_DEFBUTTON2 }) = IDYES then
+  begin
+    ShellExec('runas', HelperExe, '--remove', '', SW_HIDE,
+              ewWaitUntilTerminated, ErrorCode);
+  end;
 end;
 
 // Offer — never force — removal of user configuration. Both config trees
@@ -256,9 +293,13 @@ end;
 // performs no destructive config cleanup at all.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  ConfigDir, LegacyConfigDir, ServiceExe: string;
-  ErrorCode: Integer;
+  ConfigDir, LegacyConfigDir: string;
 begin
+  if CurUninstallStep = usUninstall then
+  begin
+    OfferHardwareServiceRemoval;
+  end;
+
   if CurUninstallStep = usPostUninstall then
   begin
     if not UninstallSilent then
@@ -279,34 +320,6 @@ begin
         begin
           DelTree(ConfigDir, True, True, True);
           DelTree(LegacyConfigDir, True, True, True);
-        end;
-      end;
-
-      // The optional privileged service is independent machine state and
-      // cannot be removed silently by a user-scope uninstaller. Offer the
-      // same explicit one-UAC removal path the product UI uses. In silent
-      // uninstalls nothing is launched and nothing is hidden.
-      ServiceExe := ExpandConstant('{commonappdata}\minibook-toolkit\bin\minibook-toolkit-hw.exe');
-      if FileExists(ServiceExe) then
-      begin
-        if MsgBox('Remove the optional MiniBook Toolkit hardware service too?' #13#10#13#10 +
-                  'This requires one administrator (UAC) consent. If you cancel or ' +
-                  'decline, the service remains installed and can be removed later ' +
-                  'by reinstalling MiniBook Toolkit and using Settings → Hardware.',
-                  mbConfirmation, MB_YESNO or $100 { MB_DEFBUTTON2 }) = IDYES then
-        begin
-          ShellExec('runas', ServiceExe, '--remove', '', SW_HIDE,
-                    ewWaitUntilTerminated, ErrorCode);
-          // The helper cannot delete its own running executable image. Once
-          // the SCM registration is gone and the helper process has exited,
-          // the uninstaller itself can remove the privileged runtime copy.
-          // If removal was declined or failed, sc query still finds the
-          // service and the executable is deliberately left in place.
-          if not HwServiceRegistered then
-          begin
-            DeleteFile(ServiceExe);
-            RemoveDir(ExtractFileDir(ServiceExe));
-          end;
         end;
       end;
 

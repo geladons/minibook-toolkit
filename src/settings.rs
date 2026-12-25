@@ -2623,7 +2623,7 @@ fn detailed_sleep_session_line(
 
 /// One problem-device card: name, humanized CM code, missing-driver shape,
 /// instance id and driver metadata when the enrichment stage filled it in.
-fn render_problem_device(ui: &mut egui::Ui, device: &crate::devhealth::DeviceNode, lang: crate::i18n::Lang) {
+pub(crate) fn render_problem_device(ui: &mut egui::Ui, device: &crate::devhealth::DeviceNode, lang: crate::i18n::Lang) {
     ui.vertical(|ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -2675,6 +2675,81 @@ fn render_problem_device(ui: &mut egui::Ui, device: &crate::devhealth::DeviceNod
     ui.add_space(3.0);
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RoleStatusGlyph {
+    Working,
+    Problem,
+    Disabled,
+    NotFound,
+}
+
+/// Small vector status marks for driver-health rows. Unicode dingbats are
+/// not reliable across the exact font/fallback combination egui ends up
+/// using on Windows (the round-11 wizard capture rendered them as tofu), so
+/// these four states are drawn geometry like the rest of the product icons.
+fn paint_role_status_glyph(ui: &mut egui::Ui, glyph: RoleStatusGlyph, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let stroke = egui::Stroke::new(1.7, color);
+    match glyph {
+        RoleStatusGlyph::Working => {
+            painter.line_segment(
+                [
+                    Pos2::new(rect.min.x + 3.0, rect.center().y + 0.8),
+                    Pos2::new(rect.center().x - 0.7, rect.max.y - 3.4),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(rect.center().x - 0.7, rect.max.y - 3.4),
+                    Pos2::new(rect.max.x - 2.2, rect.min.y + 3.0),
+                ],
+                stroke,
+            );
+        }
+        RoleStatusGlyph::Problem => {
+            let a = Pos2::new(rect.center().x, rect.min.y + 1.6);
+            let b = Pos2::new(rect.min.x + 1.7, rect.max.y - 1.9);
+            let c = Pos2::new(rect.max.x - 1.7, rect.max.y - 1.9);
+            painter.line_segment([a, b], stroke);
+            painter.line_segment([b, c], stroke);
+            painter.line_segment([c, a], stroke);
+            painter.line_segment(
+                [
+                    Pos2::new(rect.center().x, rect.min.y + 5.2),
+                    Pos2::new(rect.center().x, rect.center().y + 1.7),
+                ],
+                stroke,
+            );
+            painter.circle_filled(
+                Pos2::new(rect.center().x, rect.max.y - 4.0),
+                0.9,
+                color,
+            );
+        }
+        RoleStatusGlyph::Disabled => {
+            painter.circle_stroke(rect.center(), 5.0, stroke);
+            painter.line_segment(
+                [
+                    Pos2::new(rect.min.x + 3.2, rect.max.y - 3.2),
+                    Pos2::new(rect.max.x - 3.2, rect.min.y + 3.2),
+                ],
+                stroke,
+            );
+        }
+        RoleStatusGlyph::NotFound => {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "?",
+                FontId::proportional(11.0),
+                color,
+            );
+        }
+    }
+}
+
 /// One curated-role checklist row: status icon, localized role name, the
 /// device that resolved it, advice plus official source for non-OK states.
 pub(crate) fn render_role_row(ui: &mut egui::Ui, verdict: &crate::driverdb::RoleVerdict, lang: crate::i18n::Lang) {
@@ -2687,30 +2762,30 @@ pub(crate) fn render_role_row(ui: &mut egui::Ui, verdict: &crate::driverdb::Role
         }
         _ => String::new(),
     };
-    let (icon, status_text, color) = match &verdict.status {
+    let (glyph, status_text, color) = match &verdict.status {
         crate::driverdb::RoleStatus::Working => (
-            "✓",
+            RoleStatusGlyph::Working,
             strings.settings_devices_role_working,
             Color32::from_rgb(126, 200, 132),
         ),
         crate::driverdb::RoleStatus::Problem(_) => (
-            "⚠",
+            RoleStatusGlyph::Problem,
             problem_text.as_str(),
             Color32::from_rgb(235, 160, 90),
         ),
         crate::driverdb::RoleStatus::Disabled => (
-            "⊘",
+            RoleStatusGlyph::Disabled,
             strings.settings_devices_role_disabled,
             Color32::from_rgb(235, 175, 90),
         ),
         crate::driverdb::RoleStatus::NotFound => (
-            "?",
+            RoleStatusGlyph::NotFound,
             strings.settings_devices_role_notfound,
             theme::text_faint(),
         ),
     };
     ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new(icon).size(11.0).color(color));
+        paint_role_status_glyph(ui, glyph, color);
         ui.label(
             egui::RichText::new(crate::i18n::role_name(lang, verdict.role.slug))
                 .size(11.0)
