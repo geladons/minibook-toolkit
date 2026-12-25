@@ -7,6 +7,7 @@ pub mod config;
 pub mod devhealth;
 pub mod driverdb;
 pub mod ecproto;
+pub mod ecrecon;
 pub mod energysaver;
 pub mod execstate;
 pub mod fanctl;
@@ -53,6 +54,7 @@ pub mod sysmon;
 pub mod theme;
 pub mod throttlestop;
 pub mod tray;
+pub mod viz;
 pub mod watcher;
 pub mod widget;
 #[cfg(windows)]

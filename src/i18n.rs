@@ -245,6 +245,7 @@ pub struct Strings {
     pub settings_hw_unit_watt: &'static str,
     pub settings_hw_unit_ms: &'static str,
     pub panel_hw_cpu_package: &'static str,
+    pub panel_hw_power_label: &'static str,
     pub panel_hw_fan_label: &'static str,
     /// Raw fan control feedback is a 0-255 controller value, not a percent;
     /// the UI must say the scale rather than inventing a unit.
@@ -880,6 +881,7 @@ pub const EN: Strings = Strings {
     settings_hw_unit_watt: "W",
     settings_hw_unit_ms: "ms",
     panel_hw_cpu_package: "CPU package",
+    panel_hw_power_label: "package power",
     panel_hw_fan_label: "fan",
     panel_hw_fan_duty_label: "duty",
     unit_rpm: "rpm",
@@ -1322,6 +1324,7 @@ pub const RU: Strings = Strings {
     settings_hw_unit_watt: "Вт",
     settings_hw_unit_ms: "мс",
     panel_hw_cpu_package: "CPU package",
+    panel_hw_power_label: "мощность пакета",
     panel_hw_fan_label: "вентилятор",
     panel_hw_fan_duty_label: "уровень",
     unit_rpm: "об/мин",

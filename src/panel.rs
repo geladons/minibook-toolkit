@@ -18,7 +18,9 @@ use crate::sysmon::{
     BatteryStatus, BatteryWmiDetails, CpuSampler, GpuSampler, GpuStatus, MemoryStatus,
 };
 use crate::theme;
+use crate::viz;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Vec2};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -32,7 +34,7 @@ use std::time::{Duration, Instant};
 // round 9 adds GPU/memory/battery-health rows to the telemetry card, so the
 // full-content maximum is intentionally taller than the round-8 surface.
 pub const PANEL_WIDTH: f32 = 348.0;
-pub const PANEL_MAX_HEIGHT: f32 = 712.0;
+pub const PANEL_MAX_HEIGHT: f32 = 820.0;
 /// Telemetry rows use a real two-column grid: short capability labels in the
 /// first column and width-padded values starting at one invariant x position.
 /// This is what stops the 1 Hz monitoring block from looking like six
@@ -71,7 +73,25 @@ impl StatusLineVisibility {
             + self.memory as u32
             + self.hardware as u32
     }
+
+    /// Text-pitch rows only: the hardware line is not a 20 px text row since
+    /// round 12 — it renders as the thermal visual block with its own fixed
+    /// height, so it must not participate in row-pitch arithmetic.
+    pub fn text_rows(self) -> u32 {
+        self.rows() - self.hardware as u32
+    }
 }
+
+/// Round-12 thermal visual block height: three hero readouts (temperature,
+/// package watts, fan rpm), the temperature sparkline and the fan-duty bar.
+/// Replaces what used to be a single cramped 20 px text line — the most
+/// valuable hardware data the product owns was invisible at that size.
+pub const THERMAL_BLOCK_HEIGHT: f32 = 108.0;
+
+/// Thermal history ring capacity: ninety 1 Hz samples ≈ a minute and a half
+/// of visible trend — long enough for fan-control feedback loops and short
+/// bursts under load to be readable, short enough to stay a sparkline.
+pub const HW_HISTORY_CAP: usize = 90;
 
 /// Height of the live-data status card including its 12 px trailing gap.
 /// Rows use a compact 20 px pitch; zero rows remove the card and its gap
@@ -81,6 +101,20 @@ pub fn status_card_height(rows: u32) -> f32 {
         0.0
     } else {
         rows as f32 * 20.0 + 10.0 + 12.0
+    }
+}
+
+/// Round-12 height arithmetic: text rows at 20 px pitch plus the thermal
+/// visual block at its own height when hardware telemetry is visible.
+/// Pure layout arithmetic, unit-tested.
+pub fn status_card_height_r12(text_rows: u32, thermal_visible: bool) -> f32 {
+    if text_rows == 0 && !thermal_visible {
+        0.0
+    } else {
+        text_rows as f32 * 20.0
+            + if thermal_visible { THERMAL_BLOCK_HEIGHT } else { 0.0 }
+            + 10.0
+            + 12.0
     }
 }
 
@@ -124,18 +158,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_content_reproduces_round10_height() {
+    fn full_content_reproduces_round12_height() {
         assert_eq!(quick_card_height(4), 158.0);
-        assert_eq!(status_card_height(5), 122.0);
+        // Five text rows (battery + details + cpu + gpu + memory) plus the
+        // thermal visual block: 5*20 + 108 + 22 = 230.
+        assert_eq!(status_card_height_r12(5, true), 230.0);
         assert_eq!(sleep_card_height(2), 118.0);
         assert_eq!(
             panel_height_for(
                 quick_card_height(4),
-                status_card_height(5),
+                status_card_height_r12(5, true),
                 sleep_card_height(2)
             ),
             PANEL_MAX_HEIGHT
         );
+    }
+
+    #[test]
+    fn thermal_block_absent_falls_back_to_text_only_arithmetic() {
+        assert_eq!(status_card_height_r12(0, false), 0.0);
+        assert_eq!(status_card_height_r12(5, false), 122.0);
+        assert_eq!(status_card_height_r12(0, true), 130.0);
     }
 
     #[test]
@@ -489,6 +532,12 @@ pub struct PanelState {
     pub memory: Option<MemoryStatus>,
     pub gpu: GpuStatus,
     pub hw: Option<HwPanelSample>,
+    /// Round-12 thermal history ring: newest-last hardware samples at the
+    /// panel's own 1 Hz cadence, capped at roughly ninety seconds. Powers
+    /// the sparkline — telemetry that visibly breathes instead of digits
+    /// that look painted on. Only collected while the panel is open because
+    /// the sampler itself only runs then; no hidden cost when closed.
+    pub hw_history: VecDeque<HwPanelSample>,
     /// Freshest quick-control telemetry (radios/brightness/volume states).
     pub quick: crate::syscontrol::QuickControlSnapshot,
     /// Brightness/volume slider interaction channels — see `SliderChannel`.
@@ -521,6 +570,7 @@ impl PanelState {
             telemetry_rx,
             telemetry_stop,
             hw: None,
+            hw_history: VecDeque::with_capacity(HW_HISTORY_CAP),
             cpu_percent: None,
             cpu_mhz: None,
             battery: None,
@@ -636,7 +686,7 @@ impl ToolkitApp {
             PANEL_WIDTH,
             panel_height_for(
                 quick_card_height(self.quick_panel_row_count()),
-                status_card_height(lines.rows()),
+                status_card_height_r12(lines.text_rows(), lines.hardware),
                 sleep_card_height(self.sleep_panel_row_count()),
             ),
         ]
@@ -941,7 +991,7 @@ impl ToolkitApp {
         // by line; disabling everything removes the card entirely (and the
         // window shrinks accordingly — see `panel_size`).
         let status_lines = self.status_line_visibility();
-        let card_height = status_card_height(status_lines.rows());
+        let card_height = status_card_height_r12(status_lines.text_rows(), status_lines.hardware);
         if card_height > 0.0 {
             let card_body = card_height - 12.0;
             let status_rect = egui::Rect::from_min_size(
@@ -1159,6 +1209,12 @@ impl ToolkitApp {
             panel.memory = sample.memory;
             panel.gpu = sample.gpu;
             panel.hw = sample.hw;
+            if let Some(hw) = sample.hw {
+                if panel.hw_history.len() >= HW_HISTORY_CAP {
+                    panel.hw_history.pop_front();
+                }
+                panel.hw_history.push_back(hw);
+            }
             // Presence accumulation: once a control is verifiably seen it
             // keeps its row for the process lifetime — a later disappearance
             // renders as an honest "unavailable" row, not a vanishing one.
@@ -1900,19 +1956,26 @@ impl ToolkitApp {
             );
         }
 
-        // Hardware-service row: package temperature/power and fan telemetry
-        // from the privileged broker. Absent entirely when the service is
-        // unreachable or reports nothing — an empty row would be noise.
+        // Round-12 thermal visual block: the privileged broker's telemetry
+        // as hero readouts, trend sparkline and duty bar — the Tesla-service
+        // language. Positioned after the text rows by explicit arithmetic
+        // (it is always the last block in the card) rather than the 20 px
+        // row pitch, because it owns THERMAL_BLOCK_HEIGHT of vertical space.
         if lines.hardware {
             if let Some(hw) = panel.and_then(|panel| panel.hw) {
-                let hw_y = next_y();
-                ui.painter().text(
-                    Pos2::new(rect.min.x + 16.0, hw_y),
-                    Align2::LEFT_CENTER,
-                    ellipsize(&hw_text(hw, strings), 62),
-                    FontId::proportional(10.5),
-                    theme::text_primary(),
-                );
+                let history: Vec<f32> = panel
+                    .map(|panel| {
+                        panel
+                            .hw_history
+                            .iter()
+                            .filter_map(|sample| {
+                                sample.cpu_package_centic.map(|centic| centic as f32 / 100.0)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let block_top = rect.min.y + 12.0 + line_index * 20.0 + 4.0;
+                paint_thermal_block(ui, rect, block_top, hw, &history, strings);
             }
         }
 
@@ -1933,37 +1996,95 @@ impl ToolkitApp {
 
 }
 
-/// Compact hardware-service telemetry line. Every field degrades
-/// independently: the broker may know the fan but not yet the energy
-/// counter, and partial truth is still truth. Units are always explicit.
-fn hw_text(hw: HwPanelSample, strings: &crate::i18n::Strings) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(centic) = hw.cpu_package_centic {
-        parts.push(format!(
-            "{} {:.0}°C",
-            strings.panel_hw_cpu_package,
-            centic as f32 / 100.0
-        ));
+/// Round-12 thermal visual block — the Tesla-service surface: hero readouts
+/// for package temperature, package power and fan speed; the temperature
+/// sparkline breathing under them; the fan duty bar at the bottom. Every
+/// field degrades independently exactly like the text line did: absent data
+/// renders a dash readout, never an invented number.
+fn paint_thermal_block(
+    ui: &mut egui::Ui,
+    card_rect: egui::Rect,
+    top: f32,
+    hw: HwPanelSample,
+    temp_history: &[f32],
+    strings: &crate::i18n::Strings,
+) {
+    let painter = ui.painter();
+    let left = card_rect.min.x + 16.0;
+    let width = card_rect.width() - 32.0;
+
+    // --- hero row: three readouts, equal thirds ---------------------------
+    let third = width / 3.0;
+    let centers = [
+        left + third * 0.5,
+        left + third * 1.5,
+        left + third * 2.5,
+    ];
+
+    let celsius = hw.cpu_package_centic.map(|centic| centic as f32 / 100.0);
+    let temp_color = celsius.map(viz::thermal_color).unwrap_or(theme::text_secondary());
+    viz::paint_big_readout(
+        painter,
+        centers[0],
+        top,
+        &celsius.map_or_else(|| "—".to_owned(), |c| format!("{c:.0}")),
+        "°C",
+        strings.panel_hw_cpu_package,
+        temp_color,
+    );
+
+    let watts = hw.package_power_mw.map(|mw| mw as f32 / 1000.0);
+    viz::paint_big_readout(
+        painter,
+        centers[1],
+        top,
+        &watts.map_or_else(|| "—".to_owned(), |w| format!("{w:.1}")),
+        "W",
+        strings.panel_hw_power_label,
+        theme::text_primary(),
+    );
+
+    viz::paint_big_readout(
+        painter,
+        centers[2],
+        top,
+        &hw.fan_rpm.map_or_else(|| "—".to_owned(), |rpm| format!("{rpm}")),
+        strings.unit_rpm,
+        strings.panel_hw_fan_label,
+        Color32::from_rgb(120, 190, 225),
+    );
+
+    // --- temperature sparkline ---------------------------------------------
+    let spark_rect = egui::Rect::from_min_size(
+        Pos2::new(left, top + 46.0),
+        Vec2::new(width, 24.0),
+    );
+    viz::paint_sparkline(painter, spark_rect, temp_history, temp_color);
+
+    // --- fan duty bar --------------------------------------------------------
+    let duty_y = top + 80.0;
+    painter.text(
+        Pos2::new(left, duty_y + 5.0),
+        Align2::LEFT_CENTER,
+        strings.panel_hw_fan_duty_label.to_uppercase(),
+        FontId::proportional(8.0),
+        viz::label_color(),
+    );
+    if let Some(duty) = hw.fan_duty_raw {
+        let fraction = duty as f32 / 255.0;
+        let bar_rect = egui::Rect::from_min_size(
+            Pos2::new(left + 62.0, duty_y + 1.0),
+            Vec2::new(width - 62.0 - 40.0, 8.0),
+        );
+        viz::paint_proportion_bar(painter, bar_rect, fraction, Color32::from_rgb(120, 190, 225));
+        painter.text(
+            Pos2::new(card_rect.max.x - 16.0, duty_y + 5.0),
+            Align2::RIGHT_CENTER,
+            format!("{:.0}%", fraction * 100.0),
+            FontId::proportional(10.5),
+            theme::text_primary(),
+        );
     }
-    if let Some(mw) = hw.package_power_mw {
-        parts.push(format!("{:.1} W", mw as f32 / 1000.0));
-    }
-    match (hw.fan_rpm, hw.fan_duty_raw) {
-        (Some(rpm), Some(duty)) => parts.push(format!(
-            "{} {rpm} {} · {} {duty}/255",
-            strings.panel_hw_fan_label, strings.unit_rpm, strings.panel_hw_fan_duty_label
-        )),
-        (Some(rpm), None) => parts.push(format!(
-            "{} {rpm} {}",
-            strings.panel_hw_fan_label, strings.unit_rpm
-        )),
-        (None, Some(duty)) => parts.push(format!(
-            "{} {} {duty}/255",
-            strings.panel_hw_fan_label, strings.panel_hw_fan_duty_label
-        )),
-        (None, None) => {}
-    }
-    parts.join(" · ")
 }
 
 fn paint_load_bar(
