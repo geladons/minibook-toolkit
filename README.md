@@ -1,4 +1,4 @@
-# power-mode
+# MiniBook Toolkit
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows · Linux](https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-lightgrey.svg)](#status)
@@ -8,11 +8,15 @@ A lightweight, user-level Windows and Linux tray utility for switching between t
 
 ## Status
 
-Clean-room implementation (`0.10.0`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
+Clean-room implementation (`0.11.0`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
 
 ## Screenshots
 
-The flyout panel (left-click the tray icon) and the optional floating widget, both showing the live watts reading:
+The one-shot first-run wizard introduces the product honestly, scans the machine read-only, and offers only explicit next actions:
+
+![first-run wizard](docs/screenshots/onboarding.png)
+
+The flyout panel (left-click the tray icon) and the optional floating widget, with aligned live telemetry and the same mode-card interaction language:
 
 ![flyout panel](docs/screenshots/panel.png)
 ![floating widget](docs/screenshots/widget.png)
@@ -21,6 +25,8 @@ The settings window — power button and lid close actions with independent plug
 
 ![power button and lid settings](docs/screenshots/settings-powerbutton.png)
 ![panel and widget settings](docs/screenshots/settings-panelwidget.png)
+
+The round-11 before-polish captures are preserved beside these files as `*-before.png` for review comparison; the images above are the current UI.
 
 ## What it does
 
@@ -47,6 +53,7 @@ The settings window — power button and lid close actions with independent plug
   - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
   - Linux: XDG autostart `.desktop` file.
 - Works with zero configuration. A TOML file is created for users who want hooks or explicit settings.
+- A one-shot **first-run onboarding wizard** welcomes genuinely fresh installs, scans the machine live, explains hardware support and sleep-model findings without pretending certainty, and points the user at the relevant settings. It is skippable, never reappears after completion or skip, and can be reopened deliberately from Settings → About. Upgraded power-mode installations do not see it as a fake "first run".
 - **Per-app power automation** (opt-in, off by default): user-defined rules map the foreground application's executable name to a power mode — "game.exe in front → Max". The contract is deliberately strict and spelled out in the settings text itself: automation acts only through explicit rules (never guesses), acts on foreground *transitions* only (never re-asserts in between), any manual mode choice wins instantly and holds until the foreground genuinely changes again, and the previous mode is restored when the rule's application leaves the foreground — unless the user changed modes in between, in which case nothing is ever clobbered. The panel and settings show *why* the machine runs the current mode ("rule: game.exe" / "restored" / live automaton state). Detection is a lightweight foreground monitor running only while the feature is enabled; unreadable foregrounds (UAC prompts, secure desktops) are transparent rather than mode-flapping.
 - **Global hotkeys** for mode switching, display-off, fan-override cycling and opening the panel: capture-based recording in settings, per-binding conflict detection against both internal duplicates and combos owned by other applications. Every binding defaults empty — no key is captured until the user binds one.
 - **Quick system controls in the panel**: WiFi/Bluetooth radio toggles, brightness and volume sliders — each row appears only when the capability actually exists on the machine, with write verification and honest error surfaces.
@@ -55,17 +62,34 @@ The settings window — power button and lid close actions with independent plug
 
 ## Download and install (Windows)
 
-Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `power-mode-0.10.0-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
+Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `minibook-toolkit-0.11.0-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
 
-- files into `%LOCALAPPDATA%\Programs\power-mode`,
-- a Start Menu shortcut in `Programs\power-mode`,
+- files into `%LOCALAPPDATA%\Programs\minibook-toolkit`,
+- a Start Menu shortcut in `Programs\MiniBook Toolkit`,
 - standard per-user uninstall registration ("Installed apps" in Windows Settings).
 
-The installer intentionally does **not** create an autostart entry: power-mode manages its own `Run` key from the settings window (default on, self-healing), so the decision stays with the user-visible toggle instead of a hidden installer step.
+The installer intentionally does **not** create an autostart entry: MiniBook Toolkit manages its own `Run` key from the settings window (default on, self-healing), so the decision stays with the user-visible toggle instead of a hidden installer step.
 
 **SmartScreen notice.** The binaries are not code-signed (no certificate — this is a zero-budget clean-room project), so Windows SmartScreen and some browsers show a warning on first download/run ("Windows protected your PC" / "unknown publisher"). This is expected for unsigned software, not a sign of tampering: verify the SHA-256 published with the release if you want assurance, or build from source — the build needs only rustup and MinGW binutils, see below. Signing may be revisited if the project ever obtains a certificate.
 
-Silent automation is supported with the standard Inno Setup switches (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`). If power-mode is running when you install, update or uninstall, the installer force-terminates exactly the processes of its own installation first — a graceful close is impossible because the app redefines window close as back-to-tray, and termination is safe because application file writes are atomic/flushed and interrupted power-setting sequences are recoverable through their persisted backups. A second copy of power-mode elsewhere on the machine is never touched. Uninstalling asks whether to remove the configuration too; the default (No) keeps `%APPDATA%\power-mode\config.toml` including the crash-recovery backups of your original power settings. For a fully restored system before uninstalling, turn the persistent features off inside power-mode first — in particular set both Sleep Guardian thresholds to zero so the RTCWAKE backup is restored; the uninstaller cannot perform those application-level convergence steps after removing the program.
+Silent automation is supported with the standard Inno Setup switches (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`). If MiniBook Toolkit is running when you install, update or uninstall, the installer force-terminates exactly the processes of its own installation first — a graceful close is impossible because the app redefines window close as back-to-tray, and termination is safe because application file writes are atomic/flushed and interrupted power-setting sequences are recoverable through their persisted backups. A second copy of MiniBook Toolkit elsewhere on the machine is never touched. Uninstalling asks whether to remove the configuration too; the default (No) keeps `%APPDATA%\minibook-toolkit\config.toml` including the crash-recovery backups of your original power settings. For a fully restored system before uninstalling, turn the persistent features off inside MiniBook Toolkit first — in particular set both Sleep Guardian thresholds to zero so the RTCWAKE backup is restored; the uninstaller cannot perform those application-level convergence steps after removing the program.
+
+## Upgrading from power-mode 0.10.x
+
+MiniBook Toolkit is the same clean-room product under its round-11 name, and the installer deliberately keeps the existing Windows AppId so Windows treats the rebrand as one upgrade/uninstall chain rather than two applications. The new files install into `%LOCALAPPDATA%\Programs\minibook-toolkit`; after a successful install the installer removes the legacy `%LOCALAPPDATA%\Programs\power-mode` executable, uninstaller files and Start Menu shortcuts while leaving foreign user files untouched.
+
+Data migration is lossless and crash-safe rather than a rename of the user's only copy. On first launch the application tree-merges `%APPDATA%\power-mode` into `%APPDATA%\minibook-toolkit`:
+
+- existing destination files always win — migration never overwrites newer state;
+- directories merge recursively and copied source files are removed only after the destination bytes have been flushed and verified;
+- collision survivors remain in the legacy tree instead of being silently destroyed;
+- state files keep their names and bytes verbatim; the only intentional file rename is `power-mode.log` → `minibook-toolkit.log`;
+- the HKCU autostart value `PowerMode` becomes `MiniBookToolkit` after the new value has been written;
+- the three Windows power schemes are renamed in place to `MiniBook Toolkit Eco/Normal/Max`, preserving their existing GUIDs, backup keys and all power-setting contents.
+
+A migrated user is an upgrade, not a first run: the onboarding wizard is suppressed automatically when legacy state was migrated.
+
+The optional hardware service cannot be migrated silently because service control correctly requires elevation. Settings → Hardware detects an orphaned legacy `power-mode-hw` registration and offers one explicit migration/repair button. Deployment stops/removes the legacy registration, migrates `%ProgramData%\power-mode` service state with the same tree-merge rules, and installs the hardened round-11 service. Its SCM executable is a staged copy in `%ProgramData%\minibook-toolkit\bin\minibook-toolkit-hw.exe`, never the user-writable application installation copy.
 
 ## How the modes work
 
@@ -73,11 +97,11 @@ Silent automation is supported with the standard Inno Setup switches (`/VERYSILE
 
 Mode switching uses no driver, service, MSR access or administrator rights. (The separate, explicitly user-initiated sleep-remediation and diagnostic-retry paths can request one normal UAC consent; ordinary mode switching never does.) On first startup the app idempotently duplicates the stock Balanced power scheme three times:
 
-- `PowerMode Eco`
-- `PowerMode Normal`
-- `PowerMode Max`
+- `MiniBook Toolkit Eco`
+- `MiniBook Toolkit Normal`
+- `MiniBook Toolkit Max`
 
-`Normal` remains a Balanced clone and is a rollback/reference profile. Eco and Max are customized through documented `powercfg` settings. In particular, Eco disables processor boost (`PERFBOOSTMODE = 0`) and Max enables aggressive boost (`PERFBOOSTMODE = 2`). Both AC and DC setting branches are written. These scheme-content writes are performed only when a scheme is missing or its GUID does not match the GUID recorded in the power-mode config; normal startup and normal mode switching do not rewrite the schemes.
+`Normal` remains a Balanced clone and is a rollback/reference profile. Eco and Max are customized through documented `powercfg` settings. In particular, Eco disables processor boost (`PERFBOOSTMODE = 0`) and Max enables aggressive boost (`PERFBOOSTMODE = 2`). Both AC and DC setting branches are written. These scheme-content writes are performed only when a scheme is missing or its GUID does not match the GUID recorded in the MiniBook Toolkit config; normal startup and normal mode switching do not rewrite the schemes.
 
 Windows has two related but distinct power controls:
 
@@ -86,11 +110,11 @@ Windows has two related but distinct power controls:
 
 Mode switching updates both. The legacy scheme is activated in-process through `PowerSetActiveScheme` from `powrprof.dll` (with a hidden `powercfg /setactive` fallback), and the overlay is written through `PowerSetUserConfiguredACPowerMode` and `PowerSetUserConfiguredDCPowerMode` so AC and battery behavior remain consistent:
 
-| power-mode | legacy scheme | Windows 11 overlay |
+| MiniBook Toolkit | legacy scheme | Windows 11 overlay |
 |---|---|---|
-| Eco | `PowerMode Eco` | Best power efficiency (`961cc777-2547-4f9d-8174-7d86181b8a7a`) |
-| Normal | `PowerMode Normal` | Balanced (`00000000-0000-0000-0000-000000000000`) |
-| Max | `PowerMode Max` | Best performance (`ded574b5-45a0-4f42-8737-46345c09c238`) |
+| Eco | `MiniBook Toolkit Eco` | Best power efficiency (`961cc777-2547-4f9d-8174-7d86181b8a7a`) |
+| Normal | `MiniBook Toolkit Normal` | Balanced (`00000000-0000-0000-0000-000000000000`) |
+| Max | `MiniBook Toolkit Max` | Best performance (`ded574b5-45a0-4f42-8737-46345c09c238`) |
 
 The `powrprof` entry points are resolved at runtime with `LoadLibraryA`/`GetProcAddress`; no driver, service, MSR access, administrator elevation, `windows-sys` dependency or bundled Microsoft code is used. Switch execution is moved to a short-lived worker thread so the tray and widget remain responsive while the Windows power service processes the call. Any remaining console subprocesses (`powercfg`, hook shells) are spawned with the Win32 `CREATE_NO_WINDOW` flag, preventing console-window flicker from the GUI process.
 
@@ -103,7 +127,7 @@ The two toggles are orthogonal to the three power modes and to each other. Both 
 **Agent mode** combines two mechanisms:
 
 1. `SetThreadExecutionState` with `ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED`, applied on the application's long-lived UI thread. Execution-state is per-thread state, so applying it from one of the short-lived power workers would silently lose the assertion when the worker exits; the process-lifetime placement is deliberate. The assertion is dynamic: Windows releases it automatically when the process exits, even on a crash, so nothing can leak. `ES_SYSTEM_REQUIRED` prevents idle sleep. Away mode is best-effort semantics for externally initiated sleep (screen off, system keeps running); it cannot be validated remotely and is documented as such.
-2. Persistent `LIDACTION = 0` ("do nothing") writes in the hidden `SUB_BUTTONS` power subgroup, because lid close is a hardware button that execution-state cannot intercept. The values are written for AC and DC into all three `PowerMode *` schemes — so the behavior survives mode switches — plus a foreign active scheme if one is in use. Before the first write, the original per-scheme values are captured into the config (`windows.lid_backup` — since schema version 2 one unified table shared with the custom lid-close behaviors); disabling the toggle writes them back and clears the backup. Backup entries are never overwritten once captured, so a crash anywhere in the sequence cannot mistake the application's own zeros for user data; startup convergence completes or re-applies whatever state the config describes. The writes go through `powercfg` on worker threads with `CREATE_NO_WINDOW`, and the active scheme is re-asserted afterwards so the change applies immediately.
+2. Persistent `LIDACTION = 0` ("do nothing") writes in the hidden `SUB_BUTTONS` power subgroup, because lid close is a hardware button that execution-state cannot intercept. The values are written for AC and DC into all three `MiniBook Toolkit *` schemes — so the behavior survives mode switches — plus a foreign active scheme if one is in use. Before the first write, the original per-scheme values are captured into the config (`windows.lid_backup` — since schema version 2 one unified table shared with the custom lid-close behaviors); disabling the toggle writes them back and clears the backup. Backup entries are never overwritten once captured, so a crash anywhere in the sequence cannot mistake the application's own zeros for user data; startup convergence completes or re-applies whatever state the config describes. The writes go through `powercfg` on worker threads with `CREATE_NO_WINDOW`, and the active scheme is re-asserted afterwards so the change applies immediately.
 
 **Keep screen on** is purely `SetThreadExecutionState` with `ES_DISPLAY_REQUIRED` added (plus `ES_SYSTEM_REQUIRED`, because a sleeping machine cannot keep its display on). No persistent power settings are written and nothing needs restoration.
 
@@ -113,7 +137,7 @@ The validation machine is a classic S3 (`Standby (S3)`) system; `Standby (S0 Low
 
 ### Power button action (Windows)
 
-The settings window manages what Windows does when the physical power button is pressed (`PBUTTONACTION` in the hidden `SUB_BUTTONS` power subgroup): **System default**, **Do nothing** (0), **Sleep** (1), **Hibernate** (2), **Shut down** (3) or **Display off** (4) — the full documented 0–4 range, verified writeable on the validation machine. Plugged-in and battery are configured **independently per branch**, mirroring the granularity of Windows' own power options; each branch's action is written into all three `PowerMode *` schemes, so the behavior survives mode switches, and the active scheme is re-asserted so the change applies immediately.
+The settings window manages what Windows does when the physical power button is pressed (`PBUTTONACTION` in the hidden `SUB_BUTTONS` power subgroup): **System default**, **Do nothing** (0), **Sleep** (1), **Hibernate** (2), **Shut down** (3) or **Display off** (4) — the full documented 0–4 range, verified writeable on the validation machine. Plugged-in and battery are configured **independently per branch**, mirroring the granularity of Windows' own power options; each branch's action is written into all three `MiniBook Toolkit *` schemes, so the behavior survives mode switches, and the active scheme is re-asserted so the change applies immediately.
 
 Userspace cannot intercept the button press itself; the product manages only the documented power-manager action that follows it. Multi-click or press-pattern behavior is impossible on Windows, and a long press remains firmware/EC force-off no matter what is configured. A custom application-defined action on power-button press was designed and experimentally evaluated in round 7 ("system action = display off, application catches the display-state transition and runs the custom behavior instead") and is **not implementable**: `GUID_CONSOLE_DISPLAY_STATE` notifications were never delivered to either message-only or top-level windows across six experiment variants even while the display power state visibly changed, and the complementary `NtPowerInformation` display-state queries return `STATUS_INVALID_PARAMETER` on current Windows 11 — the full negative evidence is in `AGENT_LOG.md` and the probe source (`examples/displaystate_probe.rs`) is kept in the repository as experiment documentation.
 
@@ -123,7 +147,7 @@ Userspace cannot intercept the button press itself; the product manages only the
 
 Two independent layers, both configured in the settings window:
 
-**Native lid action** (`LIDACTION`, same hidden `SUB_BUTTONS` subgroup): System default, Do nothing (0), Sleep (1), Hibernate (2) or Shut down (3), again with independent plugged-in/battery branches written into all three PowerMode schemes. There is deliberately **no Display off entry**: `powercfg` rejects index 4 for the lid as malformed on Windows 11 26H2 (measured) — use the custom behavior below for that.
+**Native lid action** (`LIDACTION`, same hidden `SUB_BUTTONS` subgroup): System default, Do nothing (0), Sleep (1), Hibernate (2) or Shut down (3), again with independent plugged-in/battery branches written into all three MiniBook Toolkit schemes. There is deliberately **no Display off entry**: `powercfg` rejects index 4 for the lid as malformed on Windows 11 26H2 (measured) — use the custom behavior below for that.
 
 **Custom lid-close behavior** — things Windows cannot do at all, implemented in userspace on the documented `GUID_LIDSWITCH_STATE_CHANGE` power-setting notification (registration proven at startup; physical lid events follow documented semantics):
 
@@ -133,7 +157,7 @@ Two independent layers, both configured in the settings window:
 - **Run a command** — lid close executes a user shell command (`CREATE_NO_WINDOW` like hooks);
 - **Display off** — the missing native action, done through the documented `SC_MONITORPOWER` broadcast.
 
-Any active custom behavior forces the native lid action to Do nothing in every managed scheme so the two never stack; originals are captured first into the unified `windows.lid_backup` table and restored when the feature is unmanaged — the same backup table agent mode shares, so both protections coexist and restore cleanly. Custom behaviors run only while power-mode itself is running (they are userspace features, honestly presented as such in the settings text).
+Any active custom behavior forces the native lid action to Do nothing in every managed scheme so the two never stack; originals are captured first into the unified `windows.lid_backup` table and restored when the feature is unmanaged — the same backup table agent mode shares, so both protections coexist and restore cleanly. Custom behaviors run only while MiniBook Toolkit itself is running (they are userspace features, honestly presented as such in the settings text).
 
 ### Sleep/Battery Guardian (Windows)
 
@@ -141,37 +165,37 @@ Round 8 adds a detection-driven sleep-drain feature. It probes platform capabili
 
 **Drain measurement.** A hidden top-level power-broadcast window records suspend/resume endpoints synchronously into append-only JSON Lines at `sleep-journal.jsonl` in the config directory. The suspend entry is flushed before the machine can freeze. Battery endpoints use the kernel battery capacity in mWh rather than integer percent. Power-Troubleshooter provider EventID 1 is imported as forensic history because one event contains both endpoints plus wake ownership; malformed lines/events are counted and isolated rather than guessed. Rolling drain is duration/energy weighted, AC-powered and charge-gaining sessions are excluded from battery-drain averages, hibernate-classified sessions are excluded from S3-drain statistics, and `NoMeasuredDrop` is never presented as proof of zero drain because the capacity register is quantized.
 
-**Escalation.** `hibernate_after_sleep_minutes_ac` and `hibernate_after_sleep_minutes_dc` are configurable independently; zero means never. Defaults are 0 on AC and 120 minutes on battery. When power-mode is running and observes `PBT_APMSUSPEND`, it synchronously arms a one-shot process-local wake timer for the configured deadline, then writes the durable journal entry. After resume it waits a short grace window, correlates the Power-Troubleshooter event, uses direct waiter-thread evidence when available, and hibernates only when the deadline has elapsed unattended. Any user-resume broadcast or keyboard/mouse input near/after resume cancels escalation. A wake from hibernate without user input is re-hibernated as `preserve_hibernate_intent` because user-mode cannot know whether S3 or S4 will be entered when the timer is armed; the guardian's own hibernation suppresses re-arming once, preventing the sleep→wake→hibernate→wake loop. Every decision is journaled with stable machine-readable action/reason keys.
+**Escalation.** `hibernate_after_sleep_minutes_ac` and `hibernate_after_sleep_minutes_dc` are configurable independently; zero means never. Defaults are 0 on AC and 120 minutes on battery. When MiniBook Toolkit is running and observes `PBT_APMSUSPEND`, it synchronously arms a one-shot process-local wake timer for the configured deadline, then writes the durable journal entry. After resume it waits a short grace window, correlates the Power-Troubleshooter event, uses direct waiter-thread evidence when available, and hibernates only when the deadline has elapsed unattended. Any user-resume broadcast or keyboard/mouse input near/after resume cancels escalation. A wake from hibernate without user input is re-hibernated as `preserve_hibernate_intent` because user-mode cannot know whether S3 or S4 will be entered when the timer is armed; the guardian's own hibernation suppresses re-arming once, preventing the sleep→wake→hibernate→wake loop. Every decision is journaled with stable machine-readable action/reason keys.
 
-Windows only permits process wake timers according to the active scheme's `RTCWAKE` setting (`0` disabled, `1` enabled, `2` important timers only; ordinary application timers need `1`). When the guardian is enabled, power-mode captures the original per-scheme AC/DC values first, writes the needed values, and converges crashed/interrupted sequences at startup. When it is fully disabled (both thresholds zero), the backup is restored and cleared only after success; backups are never overwritten by newer power-mode-owned state.
+Windows only permits process wake timers according to the active scheme's `RTCWAKE` setting (`0` disabled, `1` enabled, `2` important timers only; ordinary application timers need `1`). When the guardian is enabled, MiniBook Toolkit captures the original per-scheme AC/DC values first, writes the needed values, and converges crashed/interrupted sequences at startup. When it is fully disabled (both thresholds zero), the backup is restored and cleared only after success; backups are never overwritten by newer MiniBook Toolkit-owned state.
 
 **Active-work boundary.** There is no documented unelevated Windows API that enumerates other applications' power availability requests. `powercfg /requests` required administrator privileges on the validation machine, and parsing its localized text would be brittle; the undocumented native alternatives are inappropriate for a safety-critical user-level decision. The guardian therefore deliberately uses user presence as its only automatic veto rather than pretending to know whether a download or background job is important. Hibernation preserves the application session, but network transfers and computations do not continue while the machine is hibernated; users who need unattended tasks should keep the corresponding threshold at zero. This tradeoff is explicit rather than hidden behind a fake activity detector.
 
-**Forensics and reports.** The flyout summarizes average drain, guardian state/activation count and explicitly counterfactual estimated savings; settings shows recent sessions plus raw `powercfg /lastwake`, `/waketimers` and `/devicequery wake_armed` diagnostic text labeled as Windows output. The detailed-report button first tries `powercfg /sleepstudy` and a five-second `powercfg /energy` trace without elevation. Sleep Study is skipped only when capability probing positively proves that S0 Low Power Idle is unavailable; an unknown probe is not relabeled as unsupported, so the read-only report is still attempted. If report generation fails, power-mode asks through a normal UAC prompt and retries through a closed helper operation in the same executable. Report output paths are fixed under the config `reports` directory rather than caller-controlled, successful HTML files are opened in the default browser, and unsupported Sleep Study is reported as unsupported rather than faked.
+**Forensics and reports.** The flyout summarizes average drain, guardian state/activation count and explicitly counterfactual estimated savings; settings shows recent sessions plus raw `powercfg /lastwake`, `/waketimers` and `/devicequery wake_armed` diagnostic text labeled as Windows output. The detailed-report button first tries `powercfg /sleepstudy` and a five-second `powercfg /energy` trace without elevation. Sleep Study is skipped only when capability probing positively proves that S0 Low Power Idle is unavailable; an unknown probe is not relabeled as unsupported, so the read-only report is still attempted. If report generation fails, MiniBook Toolkit asks through a normal UAC prompt and retries through a closed helper operation in the same executable. Report output paths are fixed under the config `reports` directory rather than caller-controlled, successful HTML files are opened in the default browser, and unsupported Sleep Study is reported as unsupported rather than faked.
 
-**One-click remediation.** Hibernation can be enabled if it is disabled; Fast Startup can be toggled in either direction; `PlatformAoAcOverride=0` is offered only on machines with S0 Low Power Idle and no classic S3. Every state-changing remediation reads the original state, persists it in the config, asks for one interactive UAC consent, performs a closed operation in a short-lived copy of the same executable, and reads the result back. Rollback restores the exact original state of that remediation control — including original absence of the AoAc registry value — and never recaptures power-mode's own write as the user's original. Hibernation availability and the Fast Startup DWORD are related but independently recorded controls; rollback is not a whole-machine snapshot of unrelated dependent settings. When Microsoft's documented `Require use of fast startup` administrator policy is enabled, the row shows that override and does not offer a futile local off write; an existing rollback can still restore the backed-up local DWORD. Power-mode itself otherwise remains unelevated.
+**One-click remediation.** Hibernation can be enabled if it is disabled; Fast Startup can be toggled in either direction; `PlatformAoAcOverride=0` is offered only on machines with S0 Low Power Idle and no classic S3. Every state-changing remediation reads the original state, persists it in the config, asks for one interactive UAC consent, performs a closed operation in a short-lived copy of the same executable, and reads the result back. Rollback restores the exact original state of that remediation control — including original absence of the AoAc registry value — and never recaptures MiniBook Toolkit's own write as the user's original. Hibernation availability and the Fast Startup DWORD are related but independently recorded controls; rollback is not a whole-machine snapshot of unrelated dependent settings. When Microsoft's documented `Require use of fast startup` administrator policy is enabled, the row shows that override and does not offer a futile local off write; an existing rollback can still restore the backed-up local DWORD. MiniBook Toolkit itself otherwise remains unelevated.
 
-**Hardware boundaries.** Battery drain while the machine is fully shut down and 12 V-only charging behavior are hardware/platform properties. power-mode can measure and explain them honestly; software cannot repair them, and the UI says so rather than implying otherwise.
+**Hardware boundaries.** Battery drain while the machine is fully shut down and 12 V-only charging behavior are hardware/platform properties. MiniBook Toolkit can measure and explain them honestly; software cannot repair them, and the UI says so rather than implying otherwise.
 
 ### ThrottleStop companion (Windows)
 
-ThrottleStop is a separate freeware utility by TechPowerUp. It is not open-source, so this clean-room MIT repository never downloads, bundles, copies or reimplements it. What power-mode offers is configuration of an installation the user already has: tray → Settings → **Configure ThrottleStop for invisible start** sets the "Start minimized" and "Minimize on close" options in the user's own `ThrottleStop.ini`, so subsequent starts show no window and no taskbar button — only the tray icon — and closing the window minimizes instead of exiting.
+ThrottleStop is a separate freeware utility by TechPowerUp. It is not open-source, so this clean-room MIT repository never downloads, bundles, copies or reimplements it. What MiniBook Toolkit offers is configuration of an installation the user already has: tray → Settings → **Configure ThrottleStop for invisible start** sets the "Start minimized" and "Minimize on close" options in the user's own `ThrottleStop.ini`, so subsequent starts show no window and no taskbar button — only the tray icon — and closing the window minimizes instead of exiting.
 
 Facts and boundaries:
 
 - The options live in bit `0x80` ("Start minimized") and bit `0x800` ("Minimize on close") of the hexadecimal `Options1..Options4` masks in `ThrottleStop.ini`. This mapping was validated against **ThrottleStop 9.7** only, both statically and behaviorally (the validation evidence is in `AGENT_LOG.md`); the constants are parametrized in `src/throttlestop.rs` so a future ThrottleStop version can be revalidated and adjusted.
 - ThrottleStop rewrites its ini when it exits, so editing the file while it runs is unreliable. The companion therefore performs a stop → patch → restart cycle and keeps a sibling backup copy of the pre-patch ini. When the bits are already correct the file is not rewritten (`changed=false`), but the restart still happens so the end state is uniform.
-- ThrottleStop normally runs **elevated**. An ordinary power-mode process cannot stop or restart it reliably, so the operation is delegated to a short-lived copy of the same power-mode binary launched with ShellExecute `runas` — one interactive UAC consent per run, no UAC bypass, no service, no token manipulation. power-mode itself still needs no elevation for anything else.
+- ThrottleStop normally runs **elevated**. An ordinary MiniBook Toolkit process cannot stop or restart it reliably, so the operation is delegated to a short-lived copy of the same MiniBook Toolkit binary launched with ShellExecute `runas` — one interactive UAC consent per run, no UAC bypass, no service, no token manipulation. MiniBook Toolkit itself still needs no elevation for anything else.
 - Detection scans the per-user winget package layout (`%LOCALAPPDATA%\Microsoft\WinGet\Packages\TechPowerUp.ThrottleStop_*`); other install locations can be set explicitly with `windows.throttlestop_path` in the config.
 - Do not redistribute `ThrottleStop.exe` or its driver files inside this repository or its release artifacts.
 
 ### Energy saver synchronization (Windows)
 
-Windows 11 has a system **energy saver** (the Quick Settings tile, successor of battery saver) that is independent from both the legacy scheme and the Power mode overlay. power-mode synchronizes it with the three modes: switching into **Eco turns energy saver on**, switching into **Max turns it off**, and **Normal does not manage it at all**. The preference is configurable per mode (`[modes.eco]`/`[modes.normal]`/`[modes.max]`, `es_preference = "on" | "off" | "none"`).
+Windows 11 has a system **energy saver** (the Quick Settings tile, successor of battery saver) that is independent from both the legacy scheme and the Power mode overlay. MiniBook Toolkit synchronizes it with the three modes: switching into **Eco turns energy saver on**, switching into **Max turns it off**, and **Normal does not manage it at all**. The preference is configurable per mode (`[modes.eco]`/`[modes.normal]`/`[modes.max]`, `es_preference = "on" | "off" | "none"`).
 
 Semantics and boundaries, honestly:
 
-- The preference is applied **exactly once per successful mode switch**. There is no continuous enforcement loop: a manual energy-saver flip by the user afterwards is never overwritten until the next mode switch. power-mode does not fight the user.
+- The preference is applied **exactly once per successful mode switch**. There is no continuous enforcement loop: a manual energy-saver flip by the user afterwards is never overwritten until the next mode switch. MiniBook Toolkit does not fight the user.
 - When Microsoft's documented group policy "Enable Energy Saver to Always Be On" (`HKLM\Software\Policies\Microsoft\Power\EnergySaver`, `EnableEnergySaver`) is in force, the write is skipped deliberately and the fact is logged, because user-level writes are meaningless under that policy.
 - Every application is logged with its before-state read back through three independent channels, so the log shows what the system actually did rather than what the write hoped for.
 
@@ -262,7 +286,7 @@ a real, easy-to-miss requirement:
 The single executable is:
 
 ```text
-target\release\power-mode.exe
+target\release\minibook-toolkit.exe
 ```
 
 ### Linux compile check
@@ -277,7 +301,7 @@ Native Linux GUI builds may additionally require system development libraries re
 ## Run
 
 ```powershell
-.\target\release\power-mode.exe
+.\target\release\minibook-toolkit.exe
 ```
 
 The application is a tray process. It does not require a terminal or administrator elevation.
@@ -296,13 +320,13 @@ The example regenerates the PNG files in `assets/` from the same vector geometry
 The default config path follows the platform configuration convention. On Windows it is normally:
 
 ```text
-%APPDATA%\power-mode\config.toml
+%APPDATA%\minibook-toolkit\config.toml
 ```
 
 Example:
 
 ```toml
-schema_version = 4
+schema_version = 8
 autostart = true
 show_widget = false
 widget_always_on_top = false
@@ -322,7 +346,7 @@ power_button_action_dc = "system_default"
 lid_action_ac = "system_default"
 lid_action_dc = "system_default"
 
-# Custom lid-close behavior (userspace, runs while power-mode is running):
+# Custom lid-close behavior (userspace, runs while MiniBook Toolkit is running):
 # system_default / do_nothing / cycle_modes / switch_mode / run_command /
 # display_off. lid_custom_mode is the mode slug for switch_mode,
 # lid_custom_command the shell command for run_command.
@@ -331,13 +355,19 @@ lid_custom_mode = "normal"
 lid_custom_command = ""
 
 # Which live-data items the panel and widget render. All default to true.
+# Detailed battery/GPU/memory rows are panel-only; the compact widget keeps
+# its intentionally smaller battery + CPU summary.
 [display]
 battery_percent = true
 watts = true
 time_remaining = true
 cpu_load = true
 cpu_freq = true
+battery_details = true
+gpu = true
+memory = true
 effective_state = true
+hardware_telemetry = true
 
 # Per-mode energy-saver synchronization. Defaults shown; "none" means the
 # mode never touches the system energy saver.
@@ -386,13 +416,13 @@ on_normal = ""
 on_max = "C:\\Tools\\cooling-profile.cmd high"
 ```
 
-Hooks are optional user-controlled shell commands executed after a successful mode switch. They are the extension point for OEM tools or advanced utilities. On Windows the hook shell is started with `CREATE_NO_WINDOW`, so a hook does not open a flashing console window. (Hardware access in power-mode itself exists only through the separate, explicitly consent-gated round-9 hardware service described below — never through hooks, never unelevated, never silently.)
+Hooks are optional user-controlled shell commands executed after a successful mode switch. They are the extension point for OEM tools or advanced utilities. On Windows the hook shell is started with `CREATE_NO_WINDOW`, so a hook does not open a flashing console window. (Hardware access in MiniBook Toolkit itself exists only through the separate, explicitly consent-gated round-9 hardware service described below — never through hooks, never unelevated, never silently.)
 
 Invalid TOML is not silently ignored: it is moved aside as `config.toml.bad` and defaults are used.
 
 ### Using hooks with ThrottleStop
 
-The companion described above covers the common case — making an existing ThrottleStop install start invisibly. Mode-dependent process orchestration remains available through hooks if you want it: install ThrottleStop yourself, keep its configuration in its own `ThrottleStop.ini`, and let power-mode start or stop that separate installation when modes change.
+The companion described above covers the common case — making an existing ThrottleStop install start invisibly. Mode-dependent process orchestration remains available through hooks if you want it: install ThrottleStop yourself, keep its configuration in its own `ThrottleStop.ini`, and let MiniBook Toolkit start or stop that separate installation when modes change.
 
 Example (adapt the path and choose the modes yourself):
 
@@ -410,15 +440,15 @@ on_max = "taskkill /IM ThrottleStop.exe /F >nul 2>&1 & exit /b 0"
 Notes:
 
 - This is only an example of process orchestration, not a recommended thermal or voltage profile.
-- Hooks run unelevated like power-mode itself. Starting or killing an elevated ThrottleStop from a hook is limited by Windows permissions; the companion's consented elevated helper exists precisely because of that boundary. For unattended elevation, use the official Task Scheduler instructions outside power-mode.
+- Hooks run unelevated like MiniBook Toolkit itself. Starting or killing an elevated ThrottleStop from a hook is limited by Windows permissions; the companion's consented elevated helper exists precisely because of that boundary. For unattended elevation, use the official Task Scheduler instructions outside MiniBook Toolkit.
 
-## Hardware control service (round 9 — implemented, live validation pending)
+## Hardware control service (round 9 architecture, round 11 hardened deployment)
 
 Round 9 adds an optional, strictly consent-gated hardware-control layer for the Chuwi MiniBook X (Intel U300). It exists as a separate privileged Windows service, architecturally isolated from the tray app:
 
 ```
 unprivileged tray UI  →  ACL'd named pipe (strict versioned whitelist protocol)
-                      →  power-mode-hw service  →  signed PawnIO driver  →  EC / MSR
+                      →  minibook-toolkit-hw service  →  signed PawnIO driver  →  EC / MSR
 ```
 
 Security and safety properties, enforced in code rather than documentation:
@@ -428,37 +458,38 @@ Security and safety properties, enforced in code rather than documentation:
 - **RAPL power limits** (per-mode PL1/PL2/window, user-configurable) implement capture-once stock baseline before any write, readback verification of every write, foreign-write conflict refusal (writes are refused outright while ThrottleStop runs), verified restore-to-stock on reset/shutdown, and post-resume re-verification. Corrupt baseline evidence disables writes rather than being overwritten.
 - **Fan control** (Auto/Quiet/Balanced/Performance policy classes — raw duty is not representable anywhere above the controller) implements the full ownership architecture: a durable create-new ownership marker written before the first hardware write, read-modify-write of exactly one control bit, duty writes confined to the validated set (zero or 32–74), +2/−1 bounded ramping that never enters the untested low range, a thermal-emergency override driven by the independent MSR package temperature (never the EC byte alone), readback-verified writes, foreign-write detection that releases instead of fighting, fail-closed release on sensor loss or invariant violation, bounded idempotent release with `release_pending` evidence, startup reconciliation of orphaned state, and an explicitly user-confirmed supervised recovery flow for foreign ownership. Power transitions release before sleep within the power-event budget and re-verify after resume.
 - **Defense in depth below the controller:** the service-side EC write path whitelists exactly two registers no matter what any higher layer asks; the MSR write path whitelists exactly one.
+- **Round-11 deployment hardening:** the Service Control Manager never executes the copy inside the user-writable application directory. Deployment stages the runtime image at `%ProgramData%\minibook-toolkit\bin\minibook-toolkit-hw.exe`, points the service registration there, removes the runtime image again on consented service removal, and refuses to deploy when an undeletable legacy registration would leave two brokers racing the same hardware.
 - **Keyboard backlight is an honest negative:** investigation established that control lives in I2EC internal memory validated only on the sibling N150 platform, that even read-only observation requires SuperIO configuration writes, and that the stock signed module permitting them is too wide for production. The capability reports `NotProbed` with cause rather than pretending support.
 
-**Validation status, honestly:** every rule above is proven by 277 synthetic unit tests including write-ordering, exact-write-set and zero-write-on-refusal proofs. What is NOT yet done is the consolidated on-hardware validation round (EC retry behavior under live contention, RAPL write/readback/restore, fan takeover/ramp/release) and the service install/uninstall cycle — both require interactive UAC consent on the validation machine and are tracked explicitly in `AGENT_LOG.md`. Until they complete, all hardware-control features should be treated as implemented-but-unproven on physical hardware, which is exactly what the capability surface reports.
+**Validation status, honestly:** the privileged hardware path was live-validated on the MiniBook X before the rebrand; the full evidence matrix is in `docs/HW_VALIDATION_VERDICT.md`. PawnIO signature enforcement, MSR telemetry, RAPL write/readback/restore, ThrottleStop-conflict refusal, EC reads, the service lifecycle, and the fan ownership/ramp/release mechanics all passed controlled on-hardware validation. Sustained fan control is truthful **partial/platform-contended**: when firmware thermal management reasserted itself during validation, the controller correctly refused to fight, released ownership, verified automatic control, and reported the event. Round 11 changed the service's identity and deployment path, so that exact renamed install/upgrade chain still requires the team lead's sacrificial-environment installer validation before production rollout; no claim is made here that the rebrand-specific installer has already been run on the production machine.
 
 ## Limitations and known issues
 
-- Windows mode detection outside the three `PowerMode *` schemes is a presentation heuristic. Clicking a mode always performs an explicit switch.
+- Windows mode detection outside the three `MiniBook Toolkit *` schemes is a presentation heuristic. Clicking a mode always performs an explicit switch.
 - Agent mode, keep screen on and immediate display power-off are implemented for Windows. On Linux the toggles are persisted but currently have no effect; logind inhibitor locks are the natural future implementation.
 - The physical lid-close path cannot be proven remotely: closing the lid requires someone at the machine. What round 7 proves is the full chain short of the physical press: successful registration for `GUID_LIDSWITCH_STATE_CHANGE` at startup, byte-exact unit tests of the broadcast parser, per-branch native actions and the force-do-nothing resolution applied and read back across all schemes, and complete backup/restore cycles returning every scheme — including a foreign unrelated one — to its exact original state (full evidence in `AGENT_LOG.md`). The end-to-end lid behavior itself follows documented `powercfg`/power-setting-notification semantics.
 - `ES_AWAYMODE_REQUIRED` is latched without error, but its real-world effect (converting externally initiated sleep into display-off operation) cannot be validated without deliberately sleeping the machine, which is unrecoverable in a remote session.
-- The physical power button cannot be pressed in a remote validation session. What is proven is the externally read back `PBUTTONACTION` setting for every supported value in every PowerMode scheme; actual press behavior follows documented Windows semantics, and long press remains firmware/EC force-off regardless of configuration.
+- The physical power button cannot be pressed in a remote validation session. What is proven is the externally read back `PBUTTONACTION` setting for every supported value in every MiniBook Toolkit scheme; actual press behavior follows documented Windows semantics, and long press remains firmware/EC force-off regardless of configuration.
 - The power button action, the lid close actions and the ThrottleStop companion are Windows features; their menu items are disabled on Linux. On Linux the power button and lid are owned by systemd-logind (`HandlePowerKey`/`HandleLidSwitch` in `/etc/systemd/logind.conf`), which requires editing a system configuration file as root — outside this utility's user-level scope by design.
 - The watts reading is the battery firmware's charge/discharge estimate, not a live system power meter. Measured on the round-7 machine (Windows 11 26H2, Intel U300): on AC the value is charge-controller telemetry updated in steps only when the capacity register ticks over — every ~15–30 s while charging at 7+ W, every few minutes in the full-battery taper region — and it does not respond to CPU load on AC within a 20 s stress window. A zero or directionless reading means "firmware not reporting" and hides the display rather than showing a misleading zero. The discharge path could not be measured remotely (the machine was AC-connected whenever under observation); sign handling follows the documented semantics and is magnitude-based so either firmware convention renders correctly. The settings UI itself carries a shortened form of this caveat next to the toggle.
 - A custom application-defined power-button action is not implementable on current Windows: the round-7 experiment (documented in `AGENT_LOG.md`, probe source kept in `examples/displaystate_probe.rs`) showed `GUID_CONSOLE_DISPLAY_STATE` notifications are never delivered even when the display power state changes, so the designed "catch the display-off transition" mechanism has no event source. Multi-click or press-pattern power-button behavior remains impossible as before.
 - The ThrottleStop companion's ini bit mapping is validated against ThrottleStop 9.7 only and must be revalidated before use with other versions. It requires one interactive UAC consent per run and cannot operate unattended. Auto-detection covers the per-user winget package layout; other install locations need `windows.throttlestop_path`.
-- The Sleep/Battery Guardian is implemented for Windows only. It can arm escalation only for a sleep transition it observes while power-mode is running; importing the event log can reconstruct history but cannot retroactively arm a timer. Wake timers are best-effort platform mechanisms, require the scheme's `RTCWAKE` policy to allow ordinary timers, and are not precise real-time guarantees.
+- The Sleep/Battery Guardian is implemented for Windows only. It can arm escalation only for a sleep transition it observes while MiniBook Toolkit is running; importing the event log can reconstruct history but cannot retroactively arm a timer. Wake timers are best-effort platform mechanisms, require the scheme's `RTCWAKE` policy to allow ordinary timers, and are not precise real-time guarantees.
 - The guardian's only automatic work-preservation veto is user input/resume evidence. As documented above, there is no reliable documented unelevated global active-work query; downloads and computations do not continue while hibernated, so unattended-task users should set the relevant threshold to zero.
 - Drain precision is bounded by the battery firmware's capacity quantization and update cadence. A session with no measured capacity drop is labeled honestly as no measured drop, not as zero power consumption.
 - Sleep Study is inherently a Modern Standby report and is expected to be unavailable or empty on the validation machine's classic-S3 configuration. The Energy report is a real short kernel-diagnostic trace best run while idle; it may require one UAC consent, and opening the resulting HTML depends on the machine's browser association.
 - Sleep remediation writes are rare explicit actions, not continuous enforcement. Each requires interactive UAC consent; AoAc remediation also requires a reboot to take effect. Rollback restores the recorded pre-write state but cannot undo a reboot the user has already performed.
-- Battery drain while fully shut down and 12 V-only charging are hardware/platform boundaries, not software defects that power-mode can fix.
+- Battery drain while fully shut down and 12 V-only charging are hardware/platform boundaries, not software defects that MiniBook Toolkit can fix.
 - Round-8 validation is intentionally conservative: parsers, journal reconstruction, decisions, backup mapping and helper serialization are unit-tested, and earlier controlled experiments validated the wake/hibernate escalation evidence chain. A final user-approved controlled test of the finished UI-driven remediation/rollback flow is still pending; it is documented in `AGENT_LOG.md` rather than silently treated as complete.
 - The round-9 hardware service is Windows-only and machine-specific: it engages only on the EC-qualified Chuwi MiniBook X U300 profile and refuses — with the reason visible — anywhere else. Its consolidated live hardware validation and install/uninstall cycle are pending user-approved elevated rounds; see `AGENT_LOG.md`.
 - Linux has compile coverage but no runtime hardware validation in this workspace.
 - The autostart-after-relogin path is created and inspectable, but a full reboot/relogin validation was not part of the development-machine test unless explicitly noted in `AGENT_LOG.md`.
-- The floating widget uses an OpenGL (`glow`) window. Very old or broken OpenGL drivers may prevent it from opening; the tray remains the primary interface. On this Windows/winit combination the initial window size and position requested through the viewport builder are dropped at creation; power-mode re-asserts both after startup, which is verified empirically but may interact with unusual multi-monitor DPI setups.
+- The floating widget uses an OpenGL (`glow`) window. Very old or broken OpenGL drivers may prevent it from opening; the tray remains the primary interface. On this Windows/winit combination the initial window size and position requested through the viewport builder are dropped at creation; MiniBook Toolkit re-asserts both after startup, which is verified empirically but may interact with unusual multi-monitor DPI setups.
 - Energy-saver synchronization writes through an undocumented WNF state publication. It is the same mechanism the Quick Settings tile performs and is field-proven by G-Helper, but Microsoft may change it without notice; a failure is logged and never breaks mode switching itself. The documented `GetSystemPowerStatus` `SystemStatusFlag` does not reflect modern energy-saver engagement on AC power (measured on the validation machine), so the product reads the registry override and the kernel effective-state channel instead.
-- The energy-saver effect of Eco depends on the machine's own energy-saver configuration (brightness weight, etc.); power-mode only flips the system state, it does not define what energy saver does.
+- The energy-saver effect of Eco depends on the machine's own energy-saver configuration (brightness weight, etc.); MiniBook Toolkit only flips the system state, it does not define what energy saver does.
 - Measured idle memory on the Windows validation machine was marginal: 50.09 MiB private memory (82.8 MiB working set), slightly above the strict 50 MiB product target even though idle CPU measured zero. This is documented transparently in `AGENT_LOG.md`.
 - Accessibility is deliberately layered: the widget exposes its full control tree to screen readers through accesskit (measured), while the flyout panel and settings window are egui *child viewports*, for which eframe 0.38 initializes no accessibility adapter at all (`init_accesskit` runs for the root viewport only — verified in the framework source). Every panel and settings function is therefore duplicated in the native tray menu, which Windows itself renders accessibly; screen-reader users lose no functionality, only the custom-window presentation.
-- The PowerMode schemes are faithful custom copies, not byte-identical clones of stock Windows schemes (stock Balanced for example keeps a different brightness); an external switch to a foreign scheme is shown honestly as a custom state.
+- The MiniBook Toolkit schemes are faithful custom copies, not byte-identical clones of stock Windows schemes (stock Balanced for example keeps a different brightness); an external switch to a foreign scheme is shown honestly as a custom state.
 
 ## Roadmap
 
@@ -469,13 +500,17 @@ Security and safety properties, enforced in code rather than documentation:
 
 ## Русский раздел
 
-`power-mode` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. Левый клик открывает флаяут-панель у трея с карточками режимов, живой строкой батареи/CPU и быстрыми тумблерами; правый клик сохраняет доступное нативное меню. Есть полное окно настроек, необязательный плавающий виджет, русская и английская локализация, управление действиями кнопки питания и крышки, пользовательские действия при закрытии крышки, синхронизация энергосбережения Windows 11 и настройка уже установленного ThrottleStop без его распространения. На Windows переключаются и классическая схема питания, и современный ползунок Windows 11 через `powrprof`; драйверы, сервисы и постоянные права администратора не используются. На Linux применяется `powerprofilesctl`.
+`MiniBook Toolkit` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. Левый клик открывает флаяут-панель у трея с карточками режимов, живой строкой батареи/CPU и быстрыми тумблерами; правый клик сохраняет доступное нативное меню. Есть полное окно настроек, необязательный плавающий виджет, русская и английская локализация, управление действиями кнопки питания и крышки, пользовательские действия при закрытии крышки, синхронизация энергосбережения Windows 11 и настройка уже установленного ThrottleStop без его распространения. На Windows переключаются и классическая схема питания, и современный ползунок Windows 11 через `powrprof`; обычное переключение режимов не требует драйверов, служб или прав администратора. Отдельный необязательный hardware service для MiniBook X разворачивается только явной кнопкой с обычным согласием UAC. На Linux применяется `powerprofilesctl`.
 
 Новый раздел **«Сон и батарея»** измеряет реальный разряд во сне и при необходимости переводит долгий сон в гибернацию. Вход и выход из сна записываются в append-only журнал `sleep-journal.jsonl`, история дополняется событиями Power-Troubleshooter, а статистика честно учитывает квантование счётчика ёмкости, зарядку и питание от сети. Пороги для сети и батареи настраиваются отдельно; ноль означает «никогда». Страж ставит одноразовый таймер пробуждения при входе в сон, отменяет эскалацию при возвращении пользователя, распознаёт пробуждение из гибернации и подавляет опасный цикл «сон → пробуждение → гибернация → пробуждение». Исходные значения `RTCWAKE` сначала сохраняются, а при полном отключении стража восстанавливаются.
 
-Раздел также показывает последние сессии, источники пробуждения, кнопку подробного отчёта powercfg и исправления с точным откатом: включение гибернации, переключение быстрого запуска и — только на машинах с S0 Low Power Idle без классического S3 — `PlatformAoAcOverride`. Каждая такая операция выполняется через обычное интерактивное согласие UAC короткоживущей копии power-mode; сначала сохраняется точное исходное состояние. Откат восстанавливает записанное состояние именно выбранного исправления; доступность гибернации и DWORD быстрого запуска сохраняются независимо, а не как общий снимок всех зависимых настроек Windows. Если включена административная политика `Require use of fast startup`, интерфейс показывает этот override и не предлагает бесполезную локальную попытку отключения; существующий откат по-прежнему восстанавливает сохранённый локальный DWORD. Важные границы показаны прямо в интерфейсе: разряд при полном выключении и зарядка только от 12 В — аппаратные особенности, которые программно не исправить; активные загрузки и вычисления не продолжаются во время гибернации, поэтому для unattended-задач соответствующий порог нужно оставить нулевым.
+Раздел также показывает последние сессии, источники пробуждения, кнопку подробного отчёта powercfg и исправления с точным откатом: включение гибернации, переключение быстрого запуска и — только на машинах с S0 Low Power Idle без классического S3 — `PlatformAoAcOverride`. Каждая такая операция выполняется через обычное интерактивное согласие UAC короткоживущей копии MiniBook Toolkit; сначала сохраняется точное исходное состояние. Откат восстанавливает записанное состояние именно выбранного исправления; доступность гибернации и DWORD быстрого запуска сохраняются независимо, а не как общий снимок всех зависимых настроек Windows. Если включена административная политика `Require use of fast startup`, интерфейс показывает этот override и не предлагает бесполезную локальную попытку отключения; существующий откат по-прежнему восстанавливает сохранённый локальный DWORD. Важные границы показаны прямо в интерфейсе: разряд при полном выключении и зарядка только от 12 В — аппаратные особенности, которые программно не исправить; активные загрузки и вычисления не продолжаются во время гибернации, поэтому для unattended-задач соответствующий порог нужно оставить нулевым.
 
-Сборка: `cargo build --release`; запуск: `target\release\power-mode.exe`. Подробная эмпирическая хроника, ограничения и матрица проверок — в `AGENT_LOG.md`.
+Версия 0.11.0 — это ребрендинг power-mode без потери данных. Установщик сознательно сохраняет прежний Windows AppId как единую цепочку обновления, ставит файлы в `%LOCALAPPDATA%\Programs\minibook-toolkit` и убирает старые исполняемые файлы/ярлыки power-mode после успешной установки. При первом запуске `%APPDATA%\power-mode` рекурсивно и без перезаписи переносится в `%APPDATA%\minibook-toolkit`; существующие новые файлы не затираются, журнал сна и резервные копии сохраняются, схемы питания переименовываются с теми же GUID, а автозапуск `PowerMode` заменяется на `MiniBookToolkit` только после записи нового значения. Обновлённая установка не считается первым запуском, поэтому мастер онбординга ей не показывается.
+
+Для действительно новых установок есть одноразовый мастер первого запуска: честное приветствие unofficial/community-проекта, живое сканирование оборудования и сна, понятные предложения без скрытого включения опасных функций и финальный экран «что где искать». Мастер можно пропустить в любой момент и вручную открыть заново из Настройки → О программе.
+
+Сборка: `cargo build --release`; запуск: `target\release\minibook-toolkit.exe`. Подробная эмпирическая хроника, ограничения и матрица проверок — в `AGENT_LOG.md`.
 
 ## License
 
