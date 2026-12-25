@@ -18,8 +18,8 @@
 //   FILESUBTYPE   0x00000000  = VFT2_UNKNOWN
 
 1 VERSIONINFO
-FILEVERSION     0,11,0,0
-PRODUCTVERSION  0,11,0,0
+FILEVERSION     0,12,0,0
+PRODUCTVERSION  0,12,0,0
 FILEFLAGSMASK   0x0000003F
 FILEFLAGS       0
 FILEOS          0x00040004
@@ -32,12 +32,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "MiniBook Toolkit open source project"
             VALUE "FileDescription",  "MiniBook Toolkit — Eco/Normal/Max power switching"
-            VALUE "FileVersion",      "0.11.0"
+            VALUE "FileVersion",      "0.12.0"
             VALUE "InternalName",     "minibook-toolkit"
             VALUE "LegalCopyright",   "MIT License — clean-room implementation"
             VALUE "OriginalFilename", "minibook-toolkit.exe"
             VALUE "ProductName",      "MiniBook Toolkit"
-            VALUE "ProductVersion",   "0.11.0"
+            VALUE "ProductVersion",   "0.12.0"
         END
     END
     BLOCK "VarFileInfo"
