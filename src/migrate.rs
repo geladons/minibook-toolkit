@@ -26,8 +26,10 @@
 //! `%ProgramData%` migration (hardware-state records and pinned driver
 //! modules), so both moves share one tested implementation.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// File renames applied inside the configuration tree during migration.
 /// Everything not listed moves verbatim under its existing name.
@@ -139,25 +141,23 @@ pub fn migrate_tree(legacy: &Path, target: &Path, renames: &[(&str, &str)]) -> M
             moved += 1;
             continue;
         }
-        // Rename failed (cross-volume or a transient lock): copy-verify-remove
-        // is the lossless fallback. The remove only happens after a
-        // successful full copy, so a crash mid-copy loses nothing.
-        match fs::copy(&file, &destination) {
-            Ok(bytes) if bytes == fs::metadata(&file).map(|m| m.len()).unwrap_or(u64::MAX) => {
-                match fs::remove_file(&file) {
-                    Ok(()) => moved += 1,
-                    Err(error) => errors.push(format!(
-                        "copied {} but could not remove the original: {error}",
-                        file.display()
-                    )),
-                }
-            }
-            Ok(_) => {
-                // Short copy: never trust it, never delete the original.
-                let _ = fs::remove_file(&destination);
-                errors.push(format!("short copy of {}", file.display()));
-            }
-            Err(error) => errors.push(format!("copy {}: {error}", file.display())),
+        // Rename failed (cross-volume or a transient lock): copy through a
+        // temporary file, flush it, verify its length and only then publish
+        // it at the destination name. This matters in exactly the crash case:
+        // a half-written temporary file never occupies the real destination,
+        // so the next run can retry instead of treating corruption as a
+        // legitimate pre-existing collision. The source is removed only
+        // after the destination has been published.
+        match copy_verified_then_publish(&file, &destination) {
+            CopyOutcome::Published => match fs::remove_file(&file) {
+                Ok(()) => moved += 1,
+                Err(error) => errors.push(format!(
+                    "copied {} but could not remove the original: {error}",
+                    file.display()
+                )),
+            },
+            CopyOutcome::Collision => kept += 1,
+            CopyOutcome::Failed(error) => errors.push(error),
         }
     }
     prune_empty_dirs(legacy);
@@ -165,6 +165,120 @@ pub fn migrate_tree(legacy: &Path, target: &Path, renames: &[(&str, &str)]) -> M
         return Migration::Failed(errors.join("; "));
     }
     Migration::Merged { moved, kept }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CopyOutcome {
+    Published,
+    Collision,
+    Failed(String),
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Copy one file through an unpublished temporary name, flush and verify it,
+/// then publish it with one rename. This helper exists only for the rare
+/// path where direct renaming is impossible (normally a cross-volume move);
+/// the production per-user and ProgramData migrations are same-volume and
+/// use plain renames. No final destination is ever created before its bytes
+/// are complete.
+fn copy_verified_then_publish(source: &Path, destination: &Path) -> CopyOutcome {
+    let expected_len = match fs::metadata(source) {
+        Ok(metadata) => metadata.len(),
+        Err(error) => {
+            return CopyOutcome::Failed(format!("stat {}: {error}", source.display()));
+        }
+    };
+    let mut input = match fs::File::open(source) {
+        Ok(file) => file,
+        Err(error) => {
+            return CopyOutcome::Failed(format!("open {}: {error}", source.display()));
+        }
+    };
+
+    let mut temporary = None;
+    let mut output = None;
+    for _ in 0..64 {
+        let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut name = destination
+            .file_name()
+            .map(std::ffi::OsStr::to_os_string)
+            .unwrap_or_else(|| std::ffi::OsString::from("migrated-file"));
+        name.push(format!(
+            ".mbt-migrate-{}-{sequence}",
+            std::process::id()
+        ));
+        let candidate = destination.with_file_name(name);
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => {
+                temporary = Some(candidate);
+                output = Some(file);
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return CopyOutcome::Failed(format!(
+                    "create migration temporary for {}: {error}",
+                    destination.display()
+                ));
+            }
+        }
+    }
+    let (Some(temporary), Some(mut output)) = (temporary, output) else {
+        return CopyOutcome::Failed(format!(
+            "could not allocate migration temporary for {}",
+            destination.display()
+        ));
+    };
+
+    let copy_result = (|| -> io::Result<u64> {
+        let copied = io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        Ok(copied)
+    })();
+    // Close before the publish rename; Windows otherwise correctly refuses
+    // renames over open handles on some filesystem/filter combinations.
+    drop(output);
+    match copy_result {
+        Ok(copied) if copied == expected_len => {}
+        Ok(copied) => {
+            let _ = fs::remove_file(&temporary);
+            return CopyOutcome::Failed(format!(
+                "short copy of {} ({copied}/{expected_len} bytes)",
+                source.display()
+            ));
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            return CopyOutcome::Failed(format!("copy {}: {error}", source.display()));
+        }
+    }
+
+    // `fs::rename` is not a portable no-replace operation: Unix semantics
+    // replace an existing destination. Migration therefore performs its own
+    // collision gate before publishing. The application performs migration
+    // once before its own writers start; the remaining theoretical external
+    // race is why the post-failure collision branch below is retained too.
+    if destination.exists() {
+        let _ = fs::remove_file(&temporary);
+        return CopyOutcome::Collision;
+    }
+
+    if fs::rename(&temporary, destination).is_ok() {
+        CopyOutcome::Published
+    } else {
+        let _ = fs::remove_file(&temporary);
+        if destination.exists() {
+            // A concurrent external writer won the destination name. That is
+            // a collision by contract, never something migration overwrites.
+            CopyOutcome::Collision
+        } else {
+            CopyOutcome::Failed(format!(
+                "publish copied bytes as {}: rename failed",
+                destination.display()
+            ))
+        }
+    }
 }
 
 /// Apply the bare-name rename map inside an already-moved tree. Collisions
@@ -280,6 +394,59 @@ mod tests {
 
     fn renames() -> &'static [(&'static str, &'static str)] {
         CONFIG_RENAMES
+    }
+
+    #[test]
+    fn copy_fallback_publishes_exact_bytes_at_the_final_name() {
+        let tree = TempTree::new();
+        let source = tree.root.join("source.bin");
+        let destination = tree.root.join("destination.bin");
+        write(&source, "copy fallback bytes\n");
+
+        assert_eq!(
+            copy_verified_then_publish(&source, &destination),
+            CopyOutcome::Published
+        );
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            "copy fallback bytes\n"
+        );
+        assert!(
+            fs::read_dir(&tree.root)
+                .unwrap()
+                .flatten()
+                .all(|entry| !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".mbt-migrate-")),
+            "no temporary file remains after publication"
+        );
+    }
+
+    #[test]
+    fn copy_fallback_collision_never_overwrites_or_removes_source() {
+        let tree = TempTree::new();
+        let source = tree.root.join("source.bin");
+        let destination = tree.root.join("destination.bin");
+        write(&source, "legacy\n");
+        write(&destination, "current\n");
+
+        assert_eq!(
+            copy_verified_then_publish(&source, &destination),
+            CopyOutcome::Collision
+        );
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "current\n");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "legacy\n");
+        assert!(
+            fs::read_dir(&tree.root)
+                .unwrap()
+                .flatten()
+                .all(|entry| !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".mbt-migrate-")),
+            "a collision cleans up its unpublished temporary"
+        );
     }
 
     #[test]
