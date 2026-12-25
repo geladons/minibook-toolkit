@@ -1,241 +1,324 @@
-; Inno Setup script for power-mode — user-scope installer, no administrator
-; rights required.
+; Inno Setup script for MiniBook Toolkit — user-scope installer, no
+; administrator rights required for the application itself.
 ;
-; Build contract (validated empirically on the development machine, see
-; AGENT_LOG.md round 7):
-;   1. cargo build --release must have produced target\release\power-mode.exe
-;      (the script references it relative to this file's location).
-;   2. Compile with the Inno Setup compiler:
+; Build contract:
+;   1. cargo build --release must have produced both
+;      target\release\minibook-toolkit.exe and
+;      target\release\minibook-toolkit-hw.exe.
+;   2. Compile with Inno Setup 6.3+/7:
 ;        & "C:\Program Files\Inno Setup 7\ISCC.exe" scripts\installer.iss
-;      (or wherever Inno Setup 6/7 is installed; the script uses no features
-;      beyond what Inno 6.3+ provides — ArchitecturesAllowed x64compatible —
-;      so any recent Inno version works).
+;      (or the per-user Inno installation used on the release machine).
 ;   3. The compiled installer lands in target\installer\ (gitignored).
 ;
-; Design decisions, deliberately:
+; Upgrade/AppId decision (round 11, deliberate): the installer KEEPS the
+; power-mode AppId. It is the same product and Windows must see one upgrade
+; chain rather than two parallel "installed apps". Because the product and
+; paths were rebranded, UsePreviousAppDir/UsePreviousGroup are disabled and
+; the [Code] section performs an explicit legacy-install cleanup: terminate
+; the old exact-path process, install into the rebranded directory, remove
+; the old executable/uninstaller/Start Menu entry, and leave any foreign
+; user files untouched. A new AppId would have created duplicate uninstall
+; registrations and an objectively broken upgrade path.
 ;
-; * USER-SCOPE install (PrivilegesRequired=lowest): the application itself
-;   never needs elevation, so neither does its installer. The default
-;   directory is the Windows per-user programs convention
-;   (%LOCALAPPDATA%\Programs\power-mode) — the same layout the development
-;   machine's manual installation already used.
-; * NO autostart task in this installer: the application manages its own
-;   HKCU Run entry (self-healing at every startup, user-controllable from
-;   its settings, default on). A second writer here would create two
-;   sources of truth for one registry value; the installer leaves the
-;   mechanism entirely to the application. See src/autostart.rs.
-; * The running application cannot be closed gracefully at all: it
-;   redefines window close as back-to-tray, so the Restart Manager's
-;   message-based close is a no-op — measured empirically: an update
-;   install over a running copy fails with exit code 5 without the custom
-;   step. Both install (PrepareToInstall) and uninstall therefore
-;   force-terminate exactly this installation's processes through the
-;   exact-path CIM/WMI filter — crash-safe by the application's own design;
-;   see the [Code] section header for the full reasoning. CloseApplications
-;   stays enabled as a harmless second line of defense.
-; * User configuration (%APPDATA%\power-mode) is never touched silently:
-;   the uninstaller ASKS before removing it, because power scheme GUIDs,
-;   backup state and hooks live there and the user may reinstall.
-; * Persistent power-settings the app may have written while its features
-;   were enabled (lid/power button actions and Sleep Guardian RTCWAKE inside
-;   power schemes) are application state, not installer state: turning those
-;   features off before uninstalling restores the system, and the
-;   uninstaller says so. This is documented in README.md.
+; Other design decisions:
+; * USER-SCOPE install (PrivilegesRequired=lowest): ordinary mode switching
+;   never needs elevation, so neither does installation. The optional
+;   hardware service is not installed by this installer; it is deployed later
+;   only from inside the product behind an explicit UAC consent.
+; * NO autostart task: the application manages its own HKCU Run entry
+;   (self-healing, user-controllable, default on). One registry value must
+;   have one owner.
+; * The running tray application cannot be closed gracefully: it redefines
+;   window close as back-to-tray. Install/update/uninstall therefore
+;   terminates exact-path processes before file operations. Every persistent
+;   application write is crash-atomic or convergence-recoverable by design.
+; * User configuration is never removed silently. Interactive uninstall asks
+;   (default No) before deleting either the current or pre-rebrand config
+;   tree; silent uninstall never deletes configuration.
 
-#define MyAppVersion "0.10.0"
-; ^^^ Keep in sync with Cargo.toml `version` and power-mode.rc. The release
-; checklist in docs/RELEASING.md includes this line explicitly.
+#define MyAppVersion "0.11.0"
+; ^^^ Keep in sync with Cargo.toml `version` and minibook-toolkit.rc.
 
 [Setup]
-; Stable application identity. NEVER change this GUID once published:
-; it is how Windows recognizes upgrades and uninstalls of the same product.
+; Stable application identity, intentionally unchanged across the rebrand.
+; Never change this GUID: it is the single upgrade/uninstall chain.
 AppId={{2BAE56EB-43FE-4B47-9B42-42F7FD36F0DB}
-AppName=power-mode
+AppName=MiniBook Toolkit
 AppVersion={#MyAppVersion}
-AppVerName=power-mode {#MyAppVersion}
-AppPublisher=power-mode open source project
-; Forward-looking project home; confirmed at first GitHub release (see
-; docs/RELEASING.md checklist item).
-AppPublisherURL=https://github.com/geladons/power-mode
-AppSupportURL=https://github.com/geladons/power-mode/issues
-AppUpdatesURL=https://github.com/geladons/power-mode/releases
+AppVerName=MiniBook Toolkit {#MyAppVersion}
+AppPublisher=MiniBook Toolkit open source project
+AppPublisherURL=https://github.com/geladons/minibook-toolkit
+AppSupportURL=https://github.com/geladons/minibook-toolkit/issues
+AppUpdatesURL=https://github.com/geladons/minibook-toolkit/releases
 AppCopyright=MIT License — clean-room implementation
-VersionInfoVersion=0.10.0.0
-VersionInfoDescription=power-mode {#MyAppVersion} installer
+VersionInfoVersion=0.11.0.0
+VersionInfoDescription=MiniBook Toolkit {#MyAppVersion} installer
 
 PrivilegesRequired=lowest
-; Per-user install root; no Program Files elevation anywhere.
-DefaultDirName={localappdata}\Programs\power-mode
+DefaultDirName={localappdata}\Programs\minibook-toolkit
 DisableDirPage=no
 DirExistsWarning=no
+; The rebrand deliberately does not inherit the old power-mode directory or
+; Start Menu group. Legacy artifacts are cleaned explicitly in [Code] after
+; a successful install instead of silently installing the new product into
+; the old identity.
+UsePreviousAppDir=no
+UsePreviousGroup=no
 
 ; 64-bit binary; x64compatible covers x64 Windows plus ARM64 Windows 11
 ; emulation (the binary is x86_64 either way).
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
-; Installer artifact naming: target\installer\power-mode-0.10.0-setup.exe
 OutputDir=..\target\installer
-OutputBaseFilename=power-mode-{#MyAppVersion}-setup
+OutputBaseFilename=minibook-toolkit-{#MyAppVersion}-setup
 Compression=lzma2/ultra64
 SolidCompression=yes
-
 WizardStyle=modern
-; The application has no bundlable assets of its own (icons are procedural);
-; the default wizard images are used deliberately.
 
-; Gracefully close a running power-mode (install/update/uninstall) through
-; the Restart Manager instead of failing with file-in-use.
 CloseApplications=yes
-CloseApplicationsFilter=power-mode.exe
+CloseApplicationsFilter=minibook-toolkit.exe,minibook-toolkit-hw.exe
 RestartApplications=no
 
-; Uninstaller presentation and behavior.
-UninstallDisplayName=power-mode
-UninstallDisplayIcon={app}\power-mode.exe
-; A power-mode uninstall should never require a reboot for its own files.
+UninstallDisplayName=MiniBook Toolkit
+UninstallDisplayIcon={app}\minibook-toolkit.exe
 RestartIfNeededByRun=no
-
-; Start menu entry only — a tray utility does not want a desktop icon.
-DefaultGroupName=power-mode
-
-; Keep the installer's own metadata honest and reproducible.
-SetupMutex=power-mode-setup-mutex
+DefaultGroupName=MiniBook Toolkit
+SetupMutex=minibook-toolkit-setup-mutex
 ChangesEnvironment=no
 ChangesAssociations=no
 
 [Files]
-Source: "..\target\release\power-mode.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\minibook-toolkit.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\minibook-toolkit-hw.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\power-mode"; Filename: "{app}\power-mode.exe"
-Name: "{group}\Uninstall power-mode"; Filename: "{uninstallexe}"
+Name: "{group}\MiniBook Toolkit"; Filename: "{app}\minibook-toolkit.exe"
+Name: "{group}\Uninstall MiniBook Toolkit"; Filename: "{uninstallexe}"
 
-; The application cannot usefully be launched silently at the very end of
-; installation because it is a tray process — but offering to run it is
-; exactly what users expect from a tray utility installer.
 [Run]
-Filename: "{app}\power-mode.exe"; Description: "Launch power-mode now"; Flags: postinstall nowait skipifsilent unchecked
+Filename: "{app}\minibook-toolkit.exe"; Description: "Launch MiniBook Toolkit now"; Flags: postinstall nowait skipifsilent unchecked
 
 [Code]
-// Stop running copies of THIS installation before files are removed.
-//
-// Why not Restart Manager / WM_CLOSE: power-mode is a tray application whose
-// window close is deliberately redefined as "back to tray" (src/app.rs —
-// close requests are cancelled and the widget hides), so neither the
-// Restart Manager nor CloseMainWindow can ever exit it. Inno's uninstaller
-// moreover never invokes the Restart Manager at all (measured on Inno
-// 7.1.1: the UninstallCloseApplications directive does not exist). The only
-// correct shutdown is process termination, and that is safe here by design:
-// every persistent write in power-mode is crash-atomic (backups are merged
-// before writes and never overwritten; startup convergence completes
-// interrupted sequences), so termination loses nothing.
-//
-// The filter is the EXACT install path: other copies of the same product
-// (a parallel install, a development build) are never touched.
-//
-// Measured implementation constraint (round 7, AGENT_LOG): the uninstaller
-// is a 32-bit process even in x64 install mode, so its PowerShell child is
-// SysWOW64 PowerShell — and 32-bit Get-Process CANNOT read the .Path of
-// 64-bit processes (empty string, verified empirically), which silently
-// breaks any exact-path matching. Get-CimInstance Win32_Process goes
-// through the WMI service instead and reports ExecutablePath correctly
-// regardless of the client's bitness. The command deliberately contains no
-// nested double quotes: the whole -Command payload is wrapped in one pair.
-procedure StopInstalledInstances;
 var
-  ExePath, PsCommand, Params: string;
+  LegacyAppPath: string;
+  LegacyIconGroup: string;
+
+function PsSingleQuoted(Text: string): string;
+begin
+  StringChangeEx(Text, '''', '''''', True);
+  Result := '''' + Text + '''';
+end;
+
+function CanonicalDir(Path: string): string;
+begin
+  Result := RemoveBackslashUnlessRoot(ExpandFileName(Path));
+end;
+
+// Terminate processes whose executable path is EXACTLY the supplied path.
+// Get-CimInstance rather than Get-Process is load-bearing: the uninstaller
+// is a 32-bit process and 32-bit Get-Process cannot read 64-bit process
+// paths on Windows. Single quotes in paths are doubled before entering the
+// PowerShell literal.
+procedure StopProcessAtPath(ExePath: string);
+var
+  PsCommand, Params: string;
   ResultCode: Integer;
 begin
-  ExePath := ExpandConstant('{app}\power-mode.exe');
+  if ExePath = '' then
+    exit;
   PsCommand :=
     'Get-CimInstance Win32_Process | ' +
-    'Where-Object { $_.ExecutablePath -eq ''' + ExePath + ''' } | ' +
+    'Where-Object { $_.ExecutablePath -eq ' + PsSingleQuoted(ExePath) + ' } | ' +
     'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
   Params :=
     '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "' +
     PsCommand + '"';
   Exec('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  // Process death is asynchronous; give the handles a moment to release.
+end;
+
+procedure StopInstalledInstances;
+var
+  CurrentExe, LegacyExe: string;
+begin
+  CurrentExe := ExpandConstant('{app}\minibook-toolkit.exe');
+  StopProcessAtPath(CurrentExe);
+  if LegacyAppPath <> '' then
+  begin
+    LegacyExe := AddBackslash(LegacyAppPath) + 'power-mode.exe';
+    StopProcessAtPath(LegacyExe);
+  end;
+  // Process death is asynchronous; give image handles a moment to release.
   Sleep(1200);
+end;
+
+function InitializeSetup: Boolean;
+var
+  UninstallKey, Value: string;
+begin
+  Result := True;
+  LegacyAppPath := '';
+  LegacyIconGroup := '';
+  UninstallKey :=
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\' +
+    '{2BAE56EB-43FE-4B47-9B42-42F7FD36F0DB}_is1';
+  if RegQueryStringValue(HKCU, UninstallKey, 'Inno Setup: App Path', Value) then
+  begin
+    // The same AppId also sees reinstalls of MiniBook Toolkit itself. Treat
+    // the previous location as legacy only when the old executable actually
+    // exists there; otherwise upgrade/reinstall cleanup must not touch the
+    // current installation.
+    if FileExists(AddBackslash(Value) + 'power-mode.exe') then
+    begin
+      LegacyAppPath := RemoveBackslashUnlessRoot(Value);
+      if not RegQueryStringValue(HKCU, UninstallKey, 'Inno Setup: Icon Group', LegacyIconGroup) then
+        LegacyIconGroup := 'power-mode';
+    end;
+  end;
 end;
 
 function InitializeUninstall: Boolean;
 begin
   Result := True;
-  // No separate "app is running" prompt: the uninstaller confirmation the
-  // user already accepted covers the removal, termination is crash-safe by
-  // design, and a second dialog would only train click-through.
+  // No separate prompt: the user already confirmed uninstall, termination is
+  // crash-safe, and exact-path filtering protects other copies.
   StopInstalledInstances;
 end;
 
-// Install/update needs the same termination, and it is NOT optional:
-// measured on this machine (round 7, AGENT_LOG.md) an update install over a
-// running power-mode FAILS with exit code 5 — Inno's CloseApplications asks
-// the Restart Manager to close the app, the Restart Manager uses window
-// messages, and power-mode redefines window close as back-to-tray, so the
-// close never happens, the exe stays locked and the copy step cannot
-// proceed. Terminating exactly this installation's processes before the
-// install step is the only working path; it is crash-safe by the
-// application's own design (backups merged before writes, never
-// overwritten, startup convergence completes interrupted sequences).
-// PrepareToInstall runs after the user confirms the install, so cancelling
-// the wizard never kills a running copy.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   StopInstalledInstances;
 end;
 
-// Offer — never force — removal of the user configuration directory.
-// The config holds the user's hooks, backup state for crash-safe restore,
-// and scheme GUIDs; silently deleting it would destroy data a reinstalling
-// user may want, while silently keeping it leaves residue behind a user
-// who is deliberately purging. Asking is the only honest default.
-//
-// Safety contract: in silent uninstalls NOTHING is asked and NOTHING extra
-// is deleted. Suppressed MsgBox calls return their default button, which
-// would make an unattended uninstall destroy configuration data — that is
-// why the entire interactive block is gated on UninstallSilent, and why
-// the destructive question additionally defaults to NO (MB_DEFBUTTON2)
-// interactively.
+procedure RemoveLegacyInstallArtifacts;
+var
+  NewDir, LegacyDir, IconDir: string;
+begin
+  if LegacyAppPath = '' then
+    exit;
+
+  LegacyDir := AddBackslash(LegacyAppPath);
+  NewDir := AddBackslash(ExpandConstant('{app}'));
+
+  // The old executables are product residue in every layout, including the
+  // unusual case where the user manually chose the old directory again. The
+  // hardware helper is deliberately included: leaving it behind would let a
+  // legacy SCM registration resurrect a privileged pre-rebrand broker.
+  DeleteFile(LegacyDir + 'power-mode.exe');
+  DeleteFile(LegacyDir + 'power-mode-hw.exe');
+
+  // When the directories differ, remove the files the old installer owned.
+  // DeleteFile/RemoveDir never recurse here: foreign user files make the
+  // directory stay behind rather than being destroyed. Empty directories
+  // disappear; non-empty ones are honestly preserved.
+  if not SameText(CanonicalDir(LegacyDir), CanonicalDir(NewDir)) then
+  begin
+    DeleteFile(LegacyDir + 'LICENSE');
+    DeleteFile(LegacyDir + 'unins000.exe');
+    DeleteFile(LegacyDir + 'unins000.dat');
+    DeleteFile(LegacyDir + 'unins000.msg');
+    RemoveDir(LegacyAppPath);
+  end;
+
+  if LegacyIconGroup = '' then
+    LegacyIconGroup := 'power-mode';
+  IconDir := ExpandConstant('{userprograms}\' + LegacyIconGroup);
+  DeleteFile(AddBackslash(IconDir) + 'power-mode.lnk');
+  DeleteFile(AddBackslash(IconDir) + 'Uninstall power-mode.lnk');
+  RemoveDir(IconDir);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    RemoveLegacyInstallArtifacts;
+end;
+
+function HwServiceRegistered: Boolean;
+var
+  ResultCode: Integer;
+begin
+  // sc.exe's exit status is service-presence truth and is not localized.
+  // If even the query cannot execute, treat the service as present so the
+  // privileged runtime image is never deleted out from under a registration.
+  if Exec('sc.exe', 'query minibook-toolkit-hw', '', SW_HIDE,
+          ewWaitUntilTerminated, ResultCode) then
+    Result := ResultCode = 0
+  else
+    Result := True;
+end;
+
+// Offer — never force — removal of user configuration. Both config trees
+// are named because collision survivors of a migration can legitimately
+// remain in the legacy tree. Interactive default is NO; silent uninstall
+// performs no destructive config cleanup at all.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  ConfigDir: string;
+  ConfigDir, LegacyConfigDir, ServiceExe: string;
+  ErrorCode: Integer;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
     if not UninstallSilent then
     begin
-      ConfigDir := ExpandConstant('{userappdata}\power-mode');
-      if DirExists(ConfigDir) then
+      ConfigDir := ExpandConstant('{userappdata}\minibook-toolkit');
+      LegacyConfigDir := ExpandConstant('{userappdata}\power-mode');
+      if DirExists(ConfigDir) or DirExists(LegacyConfigDir) then
       begin
-        if MsgBox('Remove power-mode configuration files too?' #13#10#13#10 +
-                  ConfigDir + #13#10#13#10 +
+        if MsgBox('Remove MiniBook Toolkit configuration files too?' #13#10#13#10 +
+                  ConfigDir + #13#10 +
+                  LegacyConfigDir + #13#10#13#10 +
                   'Choose Yes only if you do not plan to reinstall: the configuration ' +
-                  'stores your hooks and the crash-recovery backups of your original ' +
-                  'Windows power settings.',
+                  'stores your automation rules, hooks, hardware preferences and the ' +
+                  'crash-recovery backups of your original Windows power settings. ' +
+                  'The legacy power-mode path is included only because migration ' +
+                  'collision survivors may remain there.',
                   mbConfirmation, MB_YESNO or $100 { MB_DEFBUTTON2 }) = IDYES then
         begin
           DelTree(ConfigDir, True, True, True);
+          DelTree(LegacyConfigDir, True, True, True);
         end;
       end;
-      // One-time informational reminder about persistent power settings the
-      // application may have written while its features were active. The
-      // application writes nothing until a feature is enabled, and startup
-      // convergence restores originals when features are turned off while the
-      // app is still installed — so the truly clean uninstall path is to turn
-      // the features off first, and the user deserves to know that.
+
+      // The optional privileged service is independent machine state and
+      // cannot be removed silently by a user-scope uninstaller. Offer the
+      // same explicit one-UAC removal path the product UI uses. In silent
+      // uninstalls nothing is launched and nothing is hidden.
+      ServiceExe := ExpandConstant('{commonappdata}\minibook-toolkit\bin\minibook-toolkit-hw.exe');
+      if FileExists(ServiceExe) then
+      begin
+        if MsgBox('Remove the optional MiniBook Toolkit hardware service too?' #13#10#13#10 +
+                  'This requires one administrator (UAC) consent. If you cancel or ' +
+                  'decline, the service remains installed and can be removed later ' +
+                  'by reinstalling MiniBook Toolkit and using Settings → Hardware.',
+                  mbConfirmation, MB_YESNO or $100 { MB_DEFBUTTON2 }) = IDYES then
+        begin
+          ShellExec('runas', ServiceExe, '--remove', '', SW_HIDE,
+                    ewWaitUntilTerminated, ErrorCode);
+          // The helper cannot delete its own running executable image. Once
+          // the SCM registration is gone and the helper process has exited,
+          // the uninstaller itself can remove the privileged runtime copy.
+          // If removal was declined or failed, sc query still finds the
+          // service and the executable is deliberately left in place.
+          if not HwServiceRegistered then
+          begin
+            DeleteFile(ServiceExe);
+            RemoveDir(ExtractFileDir(ServiceExe));
+          end;
+        end;
+      end;
+
       MsgBox('Note: if you used Agent mode, custom lid actions, a managed power ' +
              'button action or the Sleep/Battery Guardian, those features wrote ' +
              'persistent Windows power settings whose originals were meant to be ' +
-             'restored when the feature is turned off inside power-mode (guardian ' +
-             'off means both hibernation thresholds set to zero). If you uninstalled ' +
-             'with a feature still active, the settings remain ordinary powercfg ' +
-             'values — you can change them in Windows power options. Sleep ' +
-             'remediation rollback is available after reinstalling when its backup ' +
-             'configuration was kept.',
+             'restored when the feature is turned off inside MiniBook Toolkit ' +
+             '(guardian off means both hibernation thresholds set to zero). If ' +
+             'you uninstalled with a feature still active, the settings remain ' +
+             'ordinary powercfg values — you can change them in Windows power ' +
+             'options. Sleep remediation rollback is available after reinstalling ' +
+             'when its backup configuration was kept.',
              mbInformation, MB_OK);
     end;
   end;
