@@ -236,11 +236,11 @@ pub fn ec_read_byte<P: EcPortIo>(
     Ok(out[0])
 }
 
-/// Internal primitive for the future bounded fan-write implementation. It is
-/// deliberately not exposed through IPC and is never called by the read-only
-/// qualification path.
-#[allow(dead_code)]
-pub(crate) fn ec_write_byte<P: EcPortIo>(
+/// Bounded write primitive shared by the production fan controller and the
+/// elevated qualification harness. It is deliberately not exposed through
+/// IPC: the only callers are in-repo, and every one of them implements its
+/// own register/value whitelist on top.
+pub fn ec_write_byte<P: EcPortIo>(
     ports: &mut P,
     register: u8,
     value: u8,
