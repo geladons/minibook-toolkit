@@ -1412,3 +1412,43 @@ docs/EC-CHARGE-RECON.md: charge control is NOT implementable through the
 host-visible EC window on this hardware; the question is closed honestly,
 no imitation UI will be shipped. The experiment cost two minutes of the
 user's hands and produced a definitive negative — cheap, decisive science.
+
+## Round 13 addendum — fan-envelope qualification: false start analysis and hardening (2026-12-25)
+
+First ceremony attempt (evidence target/fan-qual/fan-qual-1798261188.jsonl)
+aborted before any hardware write. Forensic reconstruction from the event
+log: baseline completed 6/6 samples clean (duty 46, rpm ~3400-3464, temp
+47-51 C), then the FIRST critical-path operation after baseline — the
+firmware-duty read of 0x4B — timed out through all three transaction-level
+resilient attempts (~1.7 s of continuous polling). Error surfaced at the
+output-buffer-full wait stage: response bytes were being collected by the
+documented acpi.sys response-byte thief faster than the spin-polled cadence
+across three consecutive windows.
+
+Safety verdict of the false start: zero writes ever landed. The manual bit
+was never set — post-hoc verification through the service wire protocol
+showed control_state=Automatic, duty/rpm telemetry nominal, EC responsive.
+The fail-closed design performed exactly as specified: any transaction
+failure before engagement aborts the ceremony with the machine untouched.
+
+Root cause is architectural, not random: transaction-level resilience
+(EC_MAX_ATTEMPTS inside ecproto) covers sub-millisecond theft within a few
+hundred milliseconds, but the thief's attention is time-varying on this
+machine (documented in ecproto.rs: 18/18 success streaks alternate with
+~90% failure windows). Production telemetry tolerates this by design —
+best-effort samples, skipped on loss. The probe's critical path incorrectly
+treated any single operation failure as fatal. Fix applied at the correct
+layer in dce801e: bounded operation-level retries with growing spacing on
+all critical-path reads/writes (6x reads, 4x writes), the step() drift
+check now distinguishes an unknown sample (stolen byte, None) from a
+completed mismatching read (genuine evidence), and the ManualHold Drop
+safety net retries the release up to 3 times. Zero-warning cleanup swept
+the transformation leftovers in the same session.
+
+Operational lesson recorded for the ecosystem: elevated ceremonies on this
+box require exactly one UAC consent on the secure desktop, which is
+unautomatable by design (verified empirically — pc-control screenshots
+return black while consent.exe is up). Autonomous hardware qualification
+therefore needs either the user's single click per ceremony or a
+pre-registered narrow-scope elevated scheduled task; the latter is a
+design proposal pending user approval, not implemented.
