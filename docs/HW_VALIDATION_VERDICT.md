@@ -32,3 +32,56 @@ Control chain re-engaged after ThrottleStop kill; ~1-2 s after takeover the duty
 ## Machine-cleanliness invariant
 
 Every round ended with: fan in verified firmware-automatic control, RAPL at verified stock semantic fields, ownership markers cleaned (only rapl-baseline.json persists, by design), ThrottleStop restarted to the user's autostart state, no orphan processes. Verified after round 4.
+
+## Round 13 — fan duty-envelope expansion qualification (2026-12-25)
+
+Method: the bounded autonomous ceremony `examples/fan_envelope_qual.rs` —
+direct PawnIO EC access behind the cooperative mutex, production service in
+automatic mode, write whitelist exactly {0x4B, 0x4F}, manual-bit
+self-release on every exit path including panic, thermal abort at 80 C
+(corroborated, see below), hard runtime cap. Evidence:
+target/fan-qual/fan-qual-1798269352.jsonl (completed ceremony) plus three
+aborted-attempt files and firmware-auto-duty-observe.csv in the same
+directory.
+
+### Measured answers
+
+Up-sweep: duties 74, 76, 80, 84, 88 all accepted, rpm response monotonic
+(4120 -> 4559 rpm), zero drift events across the entire completed ceremony.
+**Duty 92 is accepted by the EC but the fan decelerates to a full halt** —
+reproduced in two independent ceremonies with the write verified sticking
+(no clamp, no override). 89..=91 remain unmeasured.
+
+Down-sweep through the previously untested band: rotation sustained at 28
+(1981 rpm), 24 (1657), 20 (1323), 16 (1006), 12 (650), 8 (392 rpm);
+marginal stall zone at 4 (86 rpm with dropouts); stopped at 1 and 0.
+
+Restart hysteresis, the decisive measurement: from a verified-stopped fan,
+duty 8 does NOT restart rotation (0 rpm through the hold), duty 20 DOES
+restart (1313 rpm), duty 32 restarts (2199 rpm). The validated write set
+therefore becomes **{0} ∪ 20..=88**: every nonzero member can start
+rotation by itself. Sustained rotation below 20 is physically possible
+once spinning, but it is honestly excluded from the write set because no
+state-independent contract can guarantee continuity there.
+
+### Corrupted-read reality documented by the campaign itself
+
+The first three attempts died to single-sample corrupted EC reads (a
+stolen/desynchronized response byte surfacing as a wrong value — the byte
+0x90 recurring in wrong slots), each time flanked by correct neighbors.
+The completed ceremony used corroborated detectors: thermal abort and
+drift abort both require two consecutive agreeing samples. Across 131
+samples in the evidence base, every corruption was isolated; none ever
+repeated. Production's existing tolerance posture (best-effort telemetry,
+independent MSR thermal input) is validated as the correct architecture by
+this campaign.
+
+### Consequences baked into the implementation
+
+MIN/MAX_VALIDATED_FAN_DUTY are now 20/88 with the evidence citations in
+the constant documentation. The Quiet preset's floor moved 32 -> 20
+(exploiting the now-proven restart-safe quiet band — roughly 2200 rpm to
+roughly 1300 rpm at the low end). The settings curve editor envelope band
+and the manual slider derive from the constants instead of restating them.
+Contract tests updated; 403/403 pass on the windows target, linux-target
+check clean.

@@ -17,8 +17,18 @@ pub const EC_REG_VERSION_2: u8 = 0xC1;
 
 pub const EC_FAN_MANUAL_BIT: u8 = 0x40;
 pub const EXPECTED_PWM_PERIOD: u8 = 91;
-pub const MIN_VALIDATED_FAN_DUTY: u8 = 32;
-pub const MAX_VALIDATED_FAN_DUTY: u8 = 74;
+/// Round-13 live qualification (target/fan-qual/fan-qual-1798269352.jsonl):
+/// rotation is sustained down to duty 8 (392 rpm), marginal at 4, absent at
+/// 1 — but restart from a stopped fan FAILS at duty 8 and succeeds at duty
+/// 20. The validated floor is therefore the restart-proven 20: any nonzero
+/// target in the write set must be able to start rotation by itself.
+pub const MIN_VALIDATED_FAN_DUTY: u8 = 20;
+/// Round-13 live qualification: writes are accepted with stable monotonic
+/// rpm response through duty 88 (4559 rpm, zero drift events). Duty 92 is
+/// accepted by the EC but the fan DECELERATES TO A FULL HALT (reproduced in
+/// two independent ceremonies); 89..=91 are unmeasured. The validated
+/// ceiling is the highest fully-qualified value: 88.
+pub const MAX_VALIDATED_FAN_DUTY: u8 = 88;
 pub const PWM_COUNTS: u16 = EXPECTED_PWM_PERIOD as u16 + 1;
 
 pub const READ_ONLY_EC_WHITELIST: [u8; 9] = [
@@ -187,7 +197,7 @@ mod tests {
         assert!(!assess_u300_read_only(&snapshot).compatible_read_only);
 
         let mut snapshot = good_snapshot();
-        snapshot.fan_duty_raw = 75;
+        snapshot.fan_duty_raw = 89;
         assert!(!assess_u300_read_only(&snapshot).compatible_read_only);
 
         let mut snapshot = good_snapshot();
@@ -207,7 +217,7 @@ mod tests {
     #[test]
     fn low_nonzero_firmware_duty_is_warning_not_hidden() {
         let mut snapshot = good_snapshot();
-        snapshot.fan_duty_raw = 20;
+        snapshot.fan_duty_raw = 19;
         let qualification = assess_u300_read_only(&snapshot);
         assert!(qualification.compatible_read_only);
         assert_eq!(qualification.warnings.len(), 1);

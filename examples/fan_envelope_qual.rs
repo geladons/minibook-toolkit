@@ -546,13 +546,26 @@ mod windows_qual {
         write_duty(device, duty)?;
         let mut rpms = Vec::new();
         let mut saw_zero = false;
+        let mut hot_streak = 0u32;
+        let mut drift_streak = 0u32;
         for _ in 0..hold_secs {
             std::thread::sleep(Duration::from_secs(1));
             let s = sample(device, phase, Some(duty));
             if let Some(t) = s.temp_c {
                 if t >= ABORT_TEMP_C {
-                    log.record(s);
-                    return Err(format!("thermal abort at duty {duty}: {t} C"));
+                    if hot_streak == 0 {
+                        // First hot sample: record but corroborate before
+                        // acting - single corrupted reads are documented on
+                        // this machine (144 C flanked by 45/45 in attempt 1).
+                        hot_streak = 1;
+                    } else {
+                        log.record(s);
+                        return Err(format!(
+                            "thermal abort at duty {duty}: {t} C in two consecutive samples"
+                        ));
+                    }
+                } else {
+                    hot_streak = 0;
                 }
             }
             if let Some(r) = s.rpm {
@@ -562,15 +575,26 @@ mod windows_qual {
                 }
             }
             // duty_read None means the sample lost the documented theft
-            // race — unknown, not drift. Only a completed read disagreeing
-            // with the written value is evidence of foreign interference or
-            // firmware override.
+            // race — unknown, not drift. A completed read disagreeing with
+            // the written value is either genuine override evidence or a
+            // corrupted stream byte — and attempt 2 measured both: real rpm
+            // holds steady across single-sample "drift" readings, proving
+            // the byte lies. Corroboration distinguishes them: genuine
+            // firmware override persists on the next sample, corruption
+            // never reproduces. Two consecutive mismatching samples abort;
+            // a lone mismatch is recorded with a null-marker in the log.
             if let Some(observed) = s.duty_read {
                 if observed != duty {
-                    log.record(s);
-                    return Err(format!(
-                        "duty drifted mid-hold: wrote {duty}, read {observed}; foreign interference or firmware override — aborting"
-                    ));
+                    if drift_streak == 0 {
+                        drift_streak = 1;
+                    } else {
+                        log.record(s);
+                        return Err(format!(
+                            "duty drifted mid-hold in two consecutive samples: wrote {duty}, read {observed}; foreign interference or firmware override — aborting"
+                        ));
+                    }
+                } else {
+                    drift_streak = 0;
                 }
             }
             log.record(s);

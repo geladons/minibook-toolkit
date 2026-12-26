@@ -1452,3 +1452,36 @@ return black while consent.exe is up). Autonomous hardware qualification
 therefore needs either the user's single click per ceremony or a
 pre-registered narrow-scope elevated scheduled task; the latter is a
 design proposal pending user approval, not implemented.
+
+## Round 13 addendum — fan duty-envelope expansion qualified live (2026-12-25)
+
+The autonomous ceremony completed on the fourth attempt (the first three
+were killed by single-sample corrupted EC reads — see below; every abort
+was fail-closed and the machine was verified in firmware-automatic control
+after each). Completed evidence: target/fan-qual/fan-qual-1798269352.jsonl.
+
+Measured verdict: write set expands from {0} ∪ 32..=74 to **{0} ∪ 20..=88**.
+Up-sweep monotonic and drift-free through 88 (4559 rpm). Duty 92 is the
+campaign's surprise: the EC accepts the write (verified sticking, no clamp)
+but the fan decelerates to a full halt — reproduced in two independent
+ceremonies. Down-sweep sustains rotation to duty 8 (392 rpm) but restart
+from stopped fails at 8 and succeeds at 20 — classic hysteresis — so the
+restart-proven floor is 20. Full analysis in docs/HW_VALIDATION_VERDICT.md.
+
+Methodology lesson of record: this machine's EC response-byte theft race
+does not only produce timeouts — desynchronized bytes surface as WRONG
+values in completed transactions (0x90 recurring in wrong slots, e.g. a
+temp_c of 144 flanked by 45/45, a duty_read of 3 flanked by 28/28 with rpm
+provably steady). Single-sample critical-path detectors are therefore
+unusable on this machine; two-consecutive corroboration is the minimal
+honest posture, matching what production telemetry already practices.
+
+Engineering consequences: constants updated with evidence citations; Quiet
+preset floor 32 -> 20 (user-audible: ~2200 rpm floor becomes ~1300 rpm);
+curve editor envelope band and manual slider derive from the constants;
+contract tests redesigned for the new boundaries (403/403). Elevation
+operations note: the ceremony required the user's interactive UAC consent;
+input injection into elevated windows is blocked by UIPI (verified
+empirically), so autonomous hardware qualification either costs one click
+per ceremony or needs the service-native ceremony design (proposed, not
+yet scheduled).

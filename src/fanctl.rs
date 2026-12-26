@@ -9,7 +9,7 @@
 //!   first manual-mode hardware write — a persistence failure is a hard
 //!   takeover refusal, never a silent continue;
 //! * writes touch exactly two registers: `0x4F` read-modify-write of bit 6
-//!   only, and `0x4B` with values from the validated set {0} ∪ 32..=74;
+//!   only, and `0x4B` with values from the validated set {0} ∪ 20..=88;
 //! * every write is verified by readback; a mismatch is foreign-interference
 //!   evidence and triggers fail-closed release, never a rewrite war;
 //! * ramping is +2/−1 raw per step and never passes through the untested
@@ -105,7 +105,7 @@ pub fn curve_for_mode(mode: FanModeWire) -> Option<FanCurve> {
         FanModeWire::Auto => None,
         FanModeWire::Quiet => Some(FanCurve {
             low_temp_centic: 5_500,
-            low_duty: 32,
+            low_duty: 20,
             high_temp_centic: 8_000,
             high_duty: MAX_VALIDATED_FAN_DUTY,
         }),
@@ -192,16 +192,17 @@ pub fn curve_target(curve: FanCurve, temp_centic: i32) -> u8 {
     ) as u8
 }
 
-/// Validated write set membership: exactly zero or 32..=74. Nothing else may
-/// ever be written to 0x4B, no matter how a value arose.
+/// Validated write set membership: exactly zero or 20..=88 (the round-13
+/// restart-proven floor and halt-free ceiling). Nothing else may ever be
+/// written to 0x4B, no matter how a value arose.
 pub fn duty_write_valid(duty: u8) -> bool {
     duty == 0 || (MIN_VALIDATED_FAN_DUTY..=MAX_VALIDATED_FAN_DUTY).contains(&duty)
 }
 
 /// One ramp step from `current` toward `target`, implementing the dossier
 /// rules: at most +2 raw upward and −1 raw downward per step, never emitting
-/// the untested 1..=31 range, with direct jumps permitted only when target
-/// is 0, current is 0 or the emergency override applies.
+/// the never-validated 1..=19 range, with direct jumps permitted only when
+/// target is 0, current is 0 or the emergency override applies.
 pub fn ramp_step(current: u8, target: u8, emergency: bool) -> Option<u8> {
     if current == target {
         return None;
@@ -596,7 +597,8 @@ impl<E: EcIo, T: TempSource> FanController<E, T> {
             )));
         }
         if current_duty != 0 && current_duty < MIN_VALIDATED_FAN_DUTY {
-            // The low-start range 1..=31 is untested: the only permitted
+            // The low range 1..=19 is outside the validated write set
+            // (restart unproven or impossible there): the only permitted
             // transition is up to the validated minimum, which the dossier
             // mandates explicitly.
             if let Err(error) = self.write_duty_verified(MIN_VALIDATED_FAN_DUTY) {
@@ -1367,10 +1369,10 @@ mod tests {
     #[test]
     fn curve_anchor_points_are_exact() {
         let quiet = curve_for_mode(FanModeWire::Quiet).unwrap();
-        assert_eq!(curve_target(quiet, 4_000), 32);
+        assert_eq!(curve_target(quiet, 4_000), 20);
         assert_eq!(curve_target(quiet, 8_500), MAX_VALIDATED_FAN_DUTY);
         let mid = curve_target(quiet, 6_750);
-        assert!(mid > 32 && mid < MAX_VALIDATED_FAN_DUTY);
+        assert!(mid > 20 && mid < MAX_VALIDATED_FAN_DUTY);
     }
 
     #[test]
@@ -1386,16 +1388,16 @@ mod tests {
         assert_eq!(ramp_step(46, 0, false), Some(0));
         // Emergency jumps directly anywhere.
         assert_eq!(ramp_step(32, 74, true), Some(74));
-        // No sequence of ramp steps ever produces 1..=31.
-        let mut duty = 32_u8;
+        // No sequence of ramp steps ever produces 1..=19.
+        let mut duty = 20_u8;
         for _ in 0..100 {
-            match ramp_step(duty, 74, false) {
+            match ramp_step(duty, 88, false) {
                 Some(next) => duty = next,
                 None => break,
             }
-            assert!(duty == 0 || duty >= 32);
+            assert!(duty == 0 || duty >= 20);
         }
-        assert_eq!(duty, 74);
+        assert_eq!(duty, 88);
     }
 
     // -- takeover tests -----------------------------------------------------------
@@ -1443,10 +1445,12 @@ mod tests {
     #[test]
     fn takeover_raises_low_nonzero_duty_to_the_validated_minimum() {
         let (mut ctl, dir) = controller("low-duty", 5_000);
-        ctl.ec_io().set(EC_REG_FAN_DUTY, 20);
+        ctl.ec_io().set(EC_REG_FAN_DUTY, 12);
         ctl.set_mode(FanModeWire::Quiet).unwrap();
         let writes = ctl.ec_io().write_ops();
-        assert!(writes.iter().any(|op| op.contains("write 0x4B = 0x20")));
+        // 20 decimal is 0x14: the corrective write raises duty to the
+        // restart-proven validated minimum.
+        assert!(writes.iter().any(|op| op.contains("write 0x4B = 0x14")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1879,9 +1883,9 @@ mod tests {
 
     #[test]
     fn custom_curve_rejects_duties_outside_validated_envelope() {
-        // 30 is inside the untested 1..=31 band; 75+ exceeds the validated
+        // 19 is below the restart-proven floor; 89+ exceeds the validated
         // maximum. Both must be refused before hardware.
-        for (low, high) in [(30u8, 60u8), (34, 75), (0, 60), (34, 0)] {
+        for (low, high) in [(19u8, 60u8), (34, 89), (0, 60), (34, 0)] {
             assert_eq!(
                 curve_for_mode(FanModeWire::Custom {
                     low_temp_centic: 5_000,
@@ -1967,8 +1971,12 @@ mod tests {
     #[test]
     fn manual_duty_rejects_invalid_values() {
         assert_eq!(curve_for_mode(FanModeWire::Manual { duty: 0 }), None);
-        assert_eq!(curve_for_mode(FanModeWire::Manual { duty: 20 }), None);
+        assert_eq!(curve_for_mode(FanModeWire::Manual { duty: 19 }), None);
+        assert_eq!(curve_for_mode(FanModeWire::Manual { duty: 89 }), None);
         assert_eq!(curve_for_mode(FanModeWire::Manual { duty: 100 }), None);
+        // The round-13 qualified boundary values themselves are accepted.
+        assert!(curve_for_mode(FanModeWire::Manual { duty: 20 }).is_some());
+        assert!(curve_for_mode(FanModeWire::Manual { duty: 88 }).is_some());
     }
 
     #[test]

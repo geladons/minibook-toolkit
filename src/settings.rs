@@ -2052,8 +2052,12 @@ impl ToolkitApp {
                             // the user must discover by error.
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut value, 32..=74)
-                                        .suffix("/255"),
+                                    egui::Slider::new(
+                                        &mut value,
+                                        crate::hwqual::MIN_VALIDATED_FAN_DUTY
+                                            ..=crate::hwqual::MAX_VALIDATED_FAN_DUTY,
+                                    )
+                                    .suffix("/255"),
                                 )
                                 .changed()
                             {
@@ -2590,8 +2594,8 @@ fn fan_curve_editor(
     const TEMP_MIN: f32 = 30.0;
     const TEMP_MAX: f32 = 95.0;
     const DUTY_MAX: f32 = 100.0;
-    const ENVELOPE_LO: f32 = 32.0;
-    const ENVELOPE_HI: f32 = 74.0;
+    const ENVELOPE_LO: f32 = crate::hwqual::MIN_VALIDATED_FAN_DUTY as f32;
+    const ENVELOPE_HI: f32 = crate::hwqual::MAX_VALIDATED_FAN_DUTY as f32;
 
     let width = ui.available_width().min(330.0);
     let height = 148.0f32;
