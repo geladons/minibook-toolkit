@@ -2776,6 +2776,12 @@ impl ToolkitApp {
     fn render_settings_about(&mut self, ui: &mut egui::Ui) {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_about);
+        // Round-15 identity sheet — the Tesla vehicle-info parallel: the
+        // product/machine identity rendered as a disciplined spec sheet
+        // (caps labels left, values right, hairline separators) instead of
+        // loose prose lines. Every row is a cheap available truth.
+        let service_connected = self.hw_snapshot.is_some();
+        let config_path = self.store.path().display().to_string();
         settings_card(ui, |ui| {
         ui.label(
             egui::RichText::new(format!("MiniBook Toolkit {}", env!("CARGO_PKG_VERSION")))
@@ -2783,17 +2789,61 @@ impl ToolkitApp {
                 .color(theme::text_primary()),
         );
         ui.label(egui::RichText::new(strings.settings_about_license).color(theme::text_secondary()).size(11.5));
+        ui.add_space(8.0);
+
+        let rows: [(String, String, Color32); 3] = [
+            (
+                strings.settings_about_machine.to_uppercase(),
+                "MiniBook X".to_owned(),
+                theme::text_primary(),
+            ),
+            (
+                strings.settings_about_service.to_uppercase(),
+                if service_connected {
+                    strings.settings_hw_service_present.to_owned()
+                } else {
+                    strings.settings_about_not_connected.to_owned()
+                },
+                if service_connected {
+                    Color32::from_rgb(126, 200, 132)
+                } else {
+                    theme::text_secondary()
+                },
+            ),
+            (
+                strings.settings_about_config_path.to_uppercase(),
+                config_path.clone(),
+                theme::text_secondary(),
+            ),
+        ];
+        let width = ui.available_width();
+        for (index, (label, value, color)) in rows.iter().enumerate() {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), egui::Sense::hover());
+            let painter = ui.painter();
+            if index > 0 {
+                painter.hline(
+                    rect.min.x..=rect.max.x,
+                    rect.min.y,
+                    egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+                );
+            }
+            painter.text(
+                Pos2::new(rect.min.x, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(8.5),
+                crate::viz::label_color(),
+            );
+            painter.text(
+                Pos2::new(rect.max.x, rect.center().y),
+                Align2::RIGHT_CENTER,
+                ellipsize_str(value, 64),
+                FontId::proportional(11.0),
+                *color,
+            );
+        }
+
         ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(format!(
-                "{}: {}",
-                strings.settings_about_config_path,
-                self.store.path().display()
-            ))
-            .size(10.5)
-            .color(theme::text_faint()),
-        );
-        ui.add_space(4.0);
         ui.label(
             egui::RichText::new(strings.settings_about_tagline)
                 .size(10.5)

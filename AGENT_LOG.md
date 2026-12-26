@@ -1559,3 +1559,11 @@ User confirmed continuation. Two more instrument surfaces in settings:
 Validation note: machine antivirus interferes with freshly compiled unsigned binaries in temp paths (fresh rustc output in /tmp was unreadable even for copying) — diagnostic experiments should compile into the target tree instead.
 
 403/403 tests pass. Version 0.17.0.
+
+## Round 15 phase 4 — validation sweep with real config + About identity sheet (2026-12-26)
+
+Validated all round-15 surfaces against a copy of the real production config in an isolated safe-mode instance — which also meant the first EN-locale review (production runs language=auto on an English Windows display language, so the real user experience is English). Findings: the live dashboard correctly rendered the on-battery state ("on battery · 6.9 W", accent-blue bar vs charging green); the real per-mode fan policies (Eco=Quiet, Normal=Auto, Max=Performance) make the Modes cross-link show genuine variation; the real config has zero hotkey bindings so keycaps correctly wait for actual use; Devices was already visual.
+
+The About section was the last plain-prose surface — rebuilt as the Tesla vehicle-info parallel: a disciplined spec sheet (caps labels left, values right, hairline separators) with machine identity, service connection state in green, and config path. Every settings section now has considered visual design; nothing is decoration because every pixel shows honest data or honest absence.
+
+Version 0.17.1. 403/403 tests pass.

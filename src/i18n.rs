@@ -212,6 +212,9 @@ pub struct Strings {
     pub settings_sleep_chart_caption: &'static str,
     pub settings_modes_fan_line: &'static str,
     pub settings_widget_preview: &'static str,
+    pub settings_about_machine: &'static str,
+    pub settings_about_service: &'static str,
+    pub settings_about_not_connected: &'static str,
     pub settings_section_hardware: &'static str,
     pub settings_section_devices: &'static str,
 
@@ -867,6 +870,9 @@ pub const EN: Strings = Strings {
     settings_sleep_chart_caption: "Recent sleep sessions — drain %/h each",
     settings_modes_fan_line: "Fan policy in this mode",
     settings_widget_preview: "Live preview — this is what the widget looks like now",
+    settings_about_machine: "Machine",
+    settings_about_service: "Hardware service",
+    settings_about_not_connected: "not connected",
     settings_section_hardware: "Hardware",
     settings_section_devices: "Devices",
 
@@ -1328,6 +1334,9 @@ pub const RU: Strings = Strings {
     settings_sleep_chart_caption: "Недавние сессии сна — дрейн %/ч каждая",
     settings_modes_fan_line: "Политика вентилятора в этом режиме",
     settings_widget_preview: "Живое превью — так виджет выглядит сейчас",
+    settings_about_machine: "Машина",
+    settings_about_service: "Служба оборудования",
+    settings_about_not_connected: "не подключена",
     settings_section_hardware: "Оборудование",
     settings_section_devices: "Устройства",
 

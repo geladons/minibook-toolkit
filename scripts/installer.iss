@@ -36,7 +36,7 @@
 ;   (default No) before deleting either the current or pre-rebrand config
 ;   tree; silent uninstall never deletes configuration.
 
-#define MyAppVersion "0.17.0"
+#define MyAppVersion "0.17.1"
 ; ^^^ Keep in sync with Cargo.toml `version` and minibook-toolkit.rc.
 
 [Setup]
