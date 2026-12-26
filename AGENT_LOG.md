@@ -1397,3 +1397,18 @@ user's yes/no; fan duty-envelope expansion qualification ceremony (needs
 ~20 minutes of loud sustained load, user not yet scheduled); open-panel-on-
 wake/unlock automation offered as the honest power-button substitute, user
 has not decided.
+
+## Round 13 addendum — EC charge-control capture ritual executed, question closed (2025-12-25)
+
+The user performed the physical capture ritual (unplug/plug/unplug under
+script guidance, ~3 minutes). Run directory target/ec-charge-recon/
+20261225-195509 (kept local per the privacy note — battery identity bytes).
+
+Measured outcome: exactly two bytes diff across the AC transition, both
+reversible A-B-A and both known telemetry (power/battery status bits).
+The family-hypothesis candidates 0x14, 0xBB, 0xBC are constant zero in all
+three states — unmapped on U300 firmware. Verdict recorded in
+docs/EC-CHARGE-RECON.md: charge control is NOT implementable through the
+host-visible EC window on this hardware; the question is closed honestly,
+no imitation UI will be shipped. The experiment cost two minutes of the
+user's hands and produced a definitive negative — cheap, decisive science.

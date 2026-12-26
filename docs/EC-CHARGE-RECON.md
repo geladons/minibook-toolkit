@@ -225,3 +225,42 @@ Until that evidence exists, the round-12 verdict remains:
   register inspection.
 - TI BQ24780S datasheet — charger current/options commands and device identity;
   no standalone percentage-ceiling policy.
+
+
+## Phase 1 outcome — capture executed 2026-12-25, verdict: NOT IMPLEMENTABLE via host window
+
+The physical A-B-A capture ritual was performed on live hardware (run
+`20261225-195509`): battery → charging → battery, three rounds per byte,
+2 ms inter-read delay. Capture validity is proven by the telemetry itself:
+the two known power-status bytes flipped and restored exactly with the
+physical transitions (0x80: 02→03→02; 0x8C: 01→02→01), and the battery
+rate/percent context lines confirm discharging → charging → discharging.
+
+Evidence:
+
+- Exactly two bytes changed across the AC transition, both reversible
+  A-B-A, both already-known telemetry (power status, battery status).
+  No byte earned even the heuristic watchlist score.
+- The IT5570-family hypothesis bytes are constant zero in every state:
+  0x14 (N161A charge-policy hypothesis) and 0xBB/0xBC (Emdoor FlexiCharger
+  threshold hypothesis) never moved and never held a nonzero value. On
+  firmware where those features exist the threshold bytes carry nonzero
+  configuration; constant zero means unmapped/not implemented here.
+- Combined with the phase-0 facts (minibookx-ctl documents no charge limit
+  for this EC family; charger policy lives in internal XDATA outside the
+  host window and is periodically rewritten by the EC firmware), the
+  conclusion is definitive for the host-window path: **there is no
+  observable — and therefore no controllable — charge-limit register in
+  the U300's 256-byte host-visible EC space**.
+
+Remaining theoretical paths (mailbox commands, internal XDATA/SMBus policy)
+are unobservable through every interface available on this machine and
+pursuing them would require firmware reverse engineering with unjustifiable
+risk-to-benefit. The question is closed as honestly impossible on this
+hardware. No EC writes were ever performed; the phase-1 write experiment
+is cancelled, not deferred.
+
+Practical consequence for the product: battery longevity protection stays
+in the software-policy domain the toolkit already covers (sleep guardian,
+drain measurement, honest wear telemetry). No imitation charge-limit UI
+will ever be shipped.
