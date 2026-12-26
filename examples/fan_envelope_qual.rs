@@ -608,7 +608,13 @@ mod windows_qual {
         // restart rotation? Measured honestly, per candidate.
         for duty in [8u8, 20, 32] {
             write_duty(device, 0)?;
-            std::thread::sleep(Duration::from_secs(5));
+            // Sample the spin-down itself: the restart verdict is only as
+            // strong as the evidence that rotation actually ceased first.
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_secs(1));
+                let s = sample(device, "spin-down", Some(0));
+                log.record(s);
+            }
             let (rpm, _) = step(device, log, started, "restart", duty, 8)?;
             let _ = write!(table, "restart_from0 duty={duty} rpm={rpm:?}; ");
             log.event(&format!("restart_from0 duty={duty} rpm={rpm:?}"));

@@ -1,7 +1,8 @@
 # Fan duty-envelope qualification runner (elevated). ASCII-only by repo law.
 # One UAC click starts the full autonomous ceremony; the script retries the
-# probe up to 3 times on transient precondition failures and keeps the
-# window open with the verdict at the end.
+# probe up to 3 times on transient precondition failures, holds a system-
+# awake power request for the duration (auto-released with the process),
+# and keeps the window open with the verdict at the end.
 $repo = "C:\Users\MiniBook\Desktop\Agents_Workspace\powermode-r12"
 Set-Location $repo
 $exe = ".\target\debug\examples\fan_envelope_qual.exe"
@@ -12,6 +13,22 @@ if (-not (Test-Path $exe)) {
     Read-Host "Press Enter to close"
     exit 1
 }
+
+# Keep the machine awake for the ceremony window. The execution state is a
+# per-thread request: it dies with this process, so a killed runner can
+# never leave the machine sleepless.
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class AwakeHolder {
+    [DllImport("kernel32.dll")]
+    public static extern uint SetThreadExecutionState(uint esFlags);
+}
+"@
+$ES_CONTINUOUS = 0x80000000
+$ES_SYSTEM_REQUIRED = 0x00000001
+[void][AwakeHolder]::SetThreadExecutionState($ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED)
+Write-Host "system-awake request held for the ceremony duration" -ForegroundColor DarkGray
 
 $attempt = 0
 $done = $false
