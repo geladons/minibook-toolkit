@@ -2068,8 +2068,10 @@ impl ToolkitApp {
                     }
                 };
                 ui.horizontal(|ui| {
+                    // 86px: the Russian mode name "Нормальный" measures ~78px
+                    // at 12px — the round-14 RU-locale validation catch.
                     let (label_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(64.0, 22.0),
+                        Vec2::new(86.0, 22.0),
                         egui::Sense::hover(),
                     );
                     ui.painter().text(
@@ -2651,7 +2653,7 @@ fn fan_mode_same_variant(a: crate::config::FanModeConfig, b: crate::config::FanM
 }
 
 /// Round-12 visual fan curve editor: a temperature→duty graph with two
-/// draggable anchors. The validated write envelope (32..=74 raw) is the
+/// draggable anchors. The validated write envelope (hwqual constants) is the
 /// highlighted band; everything outside is visibly dimmed because the
 /// hardware contract does not yet reach there. Dragging clamps into the
 /// envelope and enforces the monotonicity/ordering rules the controller
