@@ -19,6 +19,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 /// win32 ERROR_SERVICE_DOES_NOT_EXIST — the SCM's own absence evidence.

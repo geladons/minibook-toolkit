@@ -37,10 +37,6 @@ pub const PANEL_WIDTH: f32 = 348.0;
 pub const PANEL_MAX_HEIGHT: f32 = 812.0;
 /// Telemetry rows use a real two-column grid: short capability labels in the
 /// first column and width-padded values starting at one invariant x position.
-/// This is what stops the 1 Hz monitoring block from looking like six
-/// unrelated strings sliding around.
-const STATUS_LABEL_X: f32 = 16.0;
-const STATUS_VALUE_X: f32 = 82.0;
 /// Height of the fixed panel content with both optional cards completely
 /// removed. The round-8 sleep card is always present in practice (even its
 /// empty state is useful), but the arithmetic keeps absence representable.
@@ -2272,35 +2268,7 @@ fn paint_thermal_block(
     }
 }
 
-fn paint_load_bar(
-    ui: &mut egui::Ui,
-    card_rect: egui::Rect,
-    y: f32,
-    fraction: Option<f32>,
-    color: Color32,
-) {
-    let Some(fraction) = fraction else {
-        return;
-    };
-    let bar_rect = egui::Rect::from_min_size(
-        Pos2::new(card_rect.max.x - 76.0, y - 3.0),
-        Vec2::new(60.0, 6.0),
-    );
-    ui.painter().rect_filled(
-        bar_rect,
-        3.0,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-    );
-    let fill_w = bar_rect.width() * fraction.clamp(0.0, 1.0);
-    if fill_w > 1.0 {
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 6.0)),
-            3.0,
-            color,
-        );
-    }
-}
-
+#[cfg(test)]
 fn gib(bytes: u64) -> f32 {
     bytes as f32 / 1024.0 / 1024.0 / 1024.0
 }
@@ -2336,6 +2304,7 @@ fn gpu_text(gpu: GpuStatus, strings: &crate::i18n::Strings) -> String {
     format!("{}: {}", strings.panel_gpu, gpu_value_text(gpu, strings))
 }
 
+#[cfg(test)]
 fn gpu_value_text(gpu: GpuStatus, strings: &crate::i18n::Strings) -> String {
     let mut parts = Vec::new();
     if let Some(utilization) = gpu.utilization_percent {
@@ -2371,6 +2340,7 @@ fn memory_text(memory: Option<MemoryStatus>, strings: &crate::i18n::Strings) -> 
     )
 }
 
+#[cfg(test)]
 fn memory_value_text(memory: Option<MemoryStatus>, strings: &crate::i18n::Strings) -> String {
     let Some(memory) = memory else {
         return strings.panel_unavailable.to_owned();
@@ -2399,6 +2369,7 @@ fn ellipsize(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+#[cfg(test)]
 fn utc_clock(unix_ms: i64) -> String {
     let minute_of_day = unix_ms.div_euclid(60_000).rem_euclid(1_440);
     format!("{:02}:{:02}Z", minute_of_day / 60, minute_of_day % 60)
@@ -2516,6 +2487,7 @@ fn timeline_span_text(
     }
 }
 
+#[cfg(test)]
 fn sleep_session_line(
     session: &crate::sleepjournal::SleepSession,
     strings: &crate::i18n::Strings,
