@@ -24,6 +24,18 @@ fn main() -> eframe::Result<()> {
             std::path::Path::new(&args[2]),
         ));
     }
+    // Refresh-trial watchdog: detached guard process that reverts an
+    // experimental refresh rate unless the app confirms in time. Same
+    // short-lived-worker shape as the elevated helpers — runs before any
+    // GUI, tray or config machinery exists.
+    if args.len() >= 2 && args[1] == minibook_toolkit::refreshguard::guard_cli_arg() {
+        std::process::exit(minibook_toolkit::refreshguard::run_guard_cli(&args));
+    }
+    if args.len() == 3 && args[1] == minibook_toolkit::displayunlock::helper_cli_arg() {
+        std::process::exit(minibook_toolkit::displayunlock::run_helper_cli(
+            std::path::Path::new(&args[2]),
+        ));
+    }
 
     // Round-11 rebrand migration is the very first filesystem touch of the
     // configuration directory: the wholesale move is only possible while

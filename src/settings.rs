@@ -26,6 +26,7 @@ pub enum Section {
     PowerButton,
     SleepBattery,
     Hardware,
+    Display,
     Devices,
     Hotkeys,
     Automation,
@@ -90,6 +91,38 @@ pub struct SettingsState {
     /// card's sparkline — the panel proved this is the difference between
     /// digits and instrumentation. Capacity matches the panel's 90 samples.
     pub live_temp_history: std::collections::VecDeque<f32>,
+    /// Round-16 display unlock: cached override/enumeration status, polled
+    /// on section entry and after every operation — never on a timer,
+    /// because registry+enumeration reads are cheap but pointless when the
+    /// user is not looking at this section.
+    pub display_status: Option<crate::displayunlock::OverrideStatus>,
+    /// In-progress elevated override operation (apply or remove): the job
+    /// path whose result file is polled once per frame while the helper
+    /// works. The screen may flash black during this — the UI shows the
+    /// working line so the flash never reads as a crash.
+    pub display_op: Option<DisplayOpState>,
+    /// Last elevated-operation failure, kept visible until the next try.
+    pub display_op_error: Option<String>,
+    /// Active refresh-rate trial, if any. Drives both the countdown UI and
+    /// the faster repaint cadence the countdown needs.
+    pub display_trial: Option<DisplayTrialState>,
+}
+
+/// Elevated display-unlock operation in flight.
+pub struct DisplayOpState {
+    pub job_path: std::path::PathBuf,
+    pub operation: crate::displayunlock::OverrideOperation,
+    pub started: std::time::Instant,
+}
+
+/// Refresh-rate trial in flight: the guard process is already armed and
+/// counting when this exists. `restore_hz` is the rate the guard returns
+/// to — the rate that was active when the trial began.
+pub struct DisplayTrialState {
+    pub rate: u32,
+    pub restore_hz: u32,
+    pub started: std::time::Instant,
+    pub keep_file: std::path::PathBuf,
 }
 
 impl SettingsState {
@@ -113,6 +146,10 @@ impl SettingsState {
             live_cpu_mhz: None,
             live_cpu_sampler: crate::sysmon::CpuSampler::default(),
             live_temp_history: std::collections::VecDeque::with_capacity(90),
+            display_status: None,
+            display_op: None,
+            display_op_error: None,
+            display_trial: None,
         }
     }
 
@@ -311,6 +348,7 @@ impl ToolkitApp {
                 Some(strings.nav_group_hardware),
                 &[
                     (Section::Hardware, strings.settings_section_hardware),
+                    (Section::Display, strings.settings_section_display),
                     (Section::Devices, strings.settings_section_devices),
                     (Section::ThrottleStop, strings.settings_section_throttlestop),
                 ],
@@ -421,6 +459,7 @@ impl ToolkitApp {
                     Section::PowerButton => self.render_settings_power_button(ui),
                     Section::SleepBattery => self.render_settings_sleep(ui),
                     Section::Hardware => self.render_settings_hardware(ui),
+                    Section::Display => self.render_settings_display(ui),
                     Section::Devices => self.render_settings_devices(ui),
                     Section::Hotkeys => self.render_settings_hotkeys(ui),
                     Section::Automation => self.render_settings_automation(ui),
@@ -2546,6 +2585,431 @@ impl ToolkitApp {
     /// Round-10 Driver Hub: live device health against the curated MiniBook
     /// expectation table. Read-only diagnosis — scanning runs on workers,
     /// the render consumes immutable snapshots exactly like the sleep sections.
+    // ---------------------------------------------------------------------
+    // Round 16: display refresh-rate unlock ladder
+    // ---------------------------------------------------------------------
+
+    /// Refresh the cached display status. Registry + enumeration reads —
+    /// cheap, but only done on section entry and after operations, never
+    /// on a timer.
+    fn refresh_display_status(&mut self) {
+        if let Some(state) = self.settings.as_mut() {
+            state.display_status = Some(crate::displayunlock::status());
+        }
+    }
+
+    /// Begin a refresh-rate trial. Order is the whole safety story: the
+    /// guard process must exist and be counting BEFORE the mode changes,
+    /// so even a crash inside apply_hz leaves the rollback armed.
+    fn start_display_trial(&mut self, rate: u32) {
+        let current = match crate::displayctl::current_mode() {
+            Ok(mode) => mode,
+            Err(err) => {
+                if let Some(state) = self.settings.as_mut() {
+                    state.display_op_error = Some(err);
+                }
+                return;
+            }
+        };
+        if current.hz == rate {
+            return;
+        }
+        let keep_file = std::env::temp_dir().join(format!(
+            "mbt-refresh-keep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        crate::refreshguard::cleanup_keep_file(&keep_file);
+        if let Err(err) = crate::refreshguard::spawn_guard(current.hz, &keep_file) {
+            if let Some(state) = self.settings.as_mut() {
+                state.display_op_error = Some(err);
+            }
+            return;
+        }
+        match crate::displayctl::apply_hz(rate, false) {
+            Ok(()) => {
+                if let Some(state) = self.settings.as_mut() {
+                    state.display_trial = Some(DisplayTrialState {
+                        rate,
+                        restore_hz: current.hz,
+                        started: std::time::Instant::now(),
+                        keep_file,
+                    });
+                }
+            }
+            Err(err) => {
+                // The mode never engaged — stand the guard down immediately.
+                crate::refreshguard::neutralize_guard(&keep_file);
+                crate::refreshguard::cleanup_keep_file(&keep_file);
+                if let Some(state) = self.settings.as_mut() {
+                    state.display_op_error = Some(format!("{} Hz: {}", rate, err));
+                }
+            }
+        }
+    }
+
+    /// User confirmed the trial: persist the rate — the ONLY place in the
+    /// feature where the registry is written for a refresh mode — and
+    /// record the confirmation so the ladder remembers.
+    fn keep_display_trial(&mut self) {
+        let Some((rate, keep_file)) = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.display_trial.as_ref())
+            .map(|t| (t.rate, t.keep_file.clone()))
+        else {
+            return;
+        };
+        let persist_result = crate::displayctl::apply_hz(rate, true);
+        crate::refreshguard::neutralize_guard(&keep_file);
+        crate::refreshguard::cleanup_keep_file(&keep_file);
+        if let Some(state) = self.settings.as_mut() {
+            state.display_trial = None;
+            if let Err(err) = persist_result {
+                state.display_op_error = Some(err);
+            }
+        }
+        self.store.config.display_unlock.mark_confirmed(rate);
+        self.save_config();
+    }
+
+    /// User reverted manually: the panel showed artifacts or they simply
+    /// disliked it. Remember the rejection so the ladder stops suggesting
+    /// a retest of a rate this unit cannot do.
+    fn revert_display_trial(&mut self) {
+        let Some((rate, restore_hz, keep_file)) = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.display_trial.as_ref())
+            .map(|t| (t.rate, t.restore_hz, t.keep_file.clone()))
+        else {
+            return;
+        };
+        let _ = crate::displayctl::apply_hz(restore_hz, false);
+        crate::refreshguard::neutralize_guard(&keep_file);
+        crate::refreshguard::cleanup_keep_file(&keep_file);
+        if let Some(state) = self.settings.as_mut() {
+            state.display_trial = None;
+        }
+        self.store.config.display_unlock.mark_rejected(rate);
+        self.save_config();
+    }
+
+    /// Launch the elevated override operation (one UAC consent), then poll
+    /// its result file once per frame inside the section render.
+    fn start_display_op(&mut self, operation: crate::displayunlock::OverrideOperation) {
+        let job_dir = std::env::temp_dir().join(format!("mbt-edidop-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&job_dir);
+        let job_path = job_dir.join("job.txt");
+        crate::displayunlock::cleanup_job(&job_path);
+        if let Err(err) = crate::displayunlock::write_job_file(&job_path, operation) {
+            if let Some(state) = self.settings.as_mut() {
+                state.display_op_error = Some(err);
+            }
+            return;
+        }
+        match crate::displayunlock::launch_elevated_helper(&job_path) {
+            Ok(()) => {
+                if let Some(state) = self.settings.as_mut() {
+                    state.display_op = Some(DisplayOpState {
+                        job_path,
+                        operation,
+                        started: std::time::Instant::now(),
+                    });
+                    state.display_op_error = None;
+                }
+            }
+            Err(err) => {
+                crate::displayunlock::cleanup_job(&job_path);
+                if let Some(state) = self.settings.as_mut() {
+                    state.display_op_error = Some(err);
+                }
+            }
+        }
+    }
+
+    /// Frame-driven polling of the elevated helper's terminal result.
+    /// Returns true while an operation is still in flight.
+    fn poll_display_op(&mut self) -> bool {
+        let Some((job_path, started)) = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.display_op.as_ref())
+            .map(|o| (o.job_path.clone(), o.started))
+        else {
+            return false;
+        };
+        let terminal = crate::displayunlock::read_result(&job_path)
+            .filter(|r| r.status == "ok" || r.status == "error");
+        if let Some(result) = terminal {
+            let failed = result.status != "ok";
+            let apply_error_label = crate::i18n::strings(self.lang).disp_apply_error;
+            if let Some(state) = self.settings.as_mut() {
+                state.display_op = None;
+                if failed {
+                    state.display_op_error =
+                        Some(format!("{}: {}", apply_error_label, result.detail));
+                } else {
+                    state.display_op_error = None;
+                }
+            }
+            crate::displayunlock::cleanup_job(&job_path);
+            self.refresh_display_status();
+            return false;
+        }
+        // The driver restart takes seconds; the UAC prompt itself was
+        // already past when the helper launched. Two minutes of silence
+        // means something wedged — fail honestly rather than spin forever.
+        if started.elapsed() > std::time::Duration::from_secs(120) {
+            if let Some(state) = self.settings.as_mut() {
+                state.display_op = None;
+                state.display_op_error = Some("helper timed out".to_owned());
+            }
+            crate::displayunlock::cleanup_job(&job_path);
+            return false;
+        }
+        true
+    }
+
+    fn render_settings_display(&mut self, ui: &mut egui::Ui) {
+        let strings = crate::i18n::strings(self.lang);
+        heading(ui, strings.settings_section_display);
+        caption(ui, strings.disp_intro);
+
+        // Section entry refresh: the first render after the status cache
+        // is empty performs the discovery.
+        if self
+            .settings
+            .as_ref()
+            .map(|s| s.display_status.is_none())
+            .unwrap_or(true)
+        {
+            self.refresh_display_status();
+        }
+
+        // Elevated operation polling rides the section's frames.
+        let op_in_flight = self.poll_display_op();
+        if op_in_flight {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(300));
+        }
+
+        // --- trial card: the safety-critical surface, rendered first ----
+        let trial_active = self
+            .settings
+            .as_ref()
+            .map(|s| s.display_trial.is_some())
+            .unwrap_or(false);
+        if trial_active {
+            // Fast cadence for the countdown.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+            let Some((rate, elapsed)) = self
+                .settings
+                .as_ref()
+                .and_then(|s| s.display_trial.as_ref())
+                .map(|t| (t.rate, t.started.elapsed()))
+            else {
+                return;
+            };
+            let timeout = crate::refreshguard::TRIAL_TIMEOUT;
+            if elapsed >= timeout {
+                // The guard has reverted or is reverting independently —
+                // the app only tidies its own state. No config mark: an
+                // expired trial is neither confirmation nor rejection.
+                if let Some(state) = self.settings.as_mut() {
+                    if let Some(trial) = state.display_trial.take() {
+                        crate::refreshguard::cleanup_keep_file(&trial.keep_file);
+                    }
+                }
+                self.refresh_display_status();
+            } else {
+                let remaining = timeout - elapsed;
+                let secs = remaining.as_secs() + 1;
+                settings_card_accent(ui, Some(theme::ui_accent()), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} Hz — {}",
+                            rate, strings.disp_trial_question
+                        ))
+                        .color(theme::text_primary())
+                        .strong(),
+                    );
+                    ui.add_space(6.0);
+                    // Countdown bar draining toward the automatic revert.
+                    let fraction = remaining.as_secs_f32() / timeout.as_secs_f32();
+                    let bar = egui::ProgressBar::new(fraction)
+                        .fill(theme::ui_accent())
+                        .text(strings.disp_countdown.replace("{s}", &secs.to_string()));
+                    ui.add(bar);
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(strings.disp_keep).clicked() {
+                            self.keep_display_trial();
+                        }
+                        if ui.button(strings.disp_revert).clicked() {
+                            self.revert_display_trial();
+                        }
+                    });
+                });
+            }
+        }
+
+        // --- status / ladder card ---------------------------------------
+        let status = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.display_status.clone());
+        let op_error = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.display_op_error.clone());
+        let current = crate::displayctl::current_mode().ok();
+
+        settings_card(ui, |ui| {
+            if let Some(mode) = current {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(strings.disp_current_mode)
+                            .color(theme::text_secondary())
+                            .small(),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}×{} @ {} Hz",
+                            mode.width, mode.height, mode.hz
+                        ))
+                        .color(theme::text_primary())
+                        .strong(),
+                    );
+                });
+                ui.add_space(4.0);
+            }
+
+            if op_in_flight {
+                caption(ui, strings.disp_working);
+                return;
+            }
+
+            let Some(status) = status else {
+                caption(ui, strings.disp_working);
+                return;
+            };
+
+            if let Some(err) = op_error {
+                ui.label(egui::RichText::new(err).color(Color32::from_rgb(235, 170, 90)).small());
+                ui.add_space(4.0);
+            }
+
+            if !status.override_present {
+                // Stock state: the unlock offer.
+                ui.label(
+                    egui::RichText::new(strings.disp_locked_explanation)
+                        .color(theme::text_secondary())
+                        .small(),
+                );
+                ui.add_space(8.0);
+                if ui
+                    .add_enabled(!trial_active, egui::Button::new(strings.disp_unlock_button))
+                    .clicked()
+                {
+                    self.start_display_op(crate::displayunlock::OverrideOperation::Apply);
+                }
+                caption(ui, strings.disp_unlock_note);
+            } else {
+                // Unlocked state: the ladder.
+                ui.label(egui::RichText::new(strings.disp_unlocked_rates).color(theme::text_primary()));
+                ui.add_space(4.0);
+
+                if status.enumerated_rates.iter().all(|r| *r == 50) {
+                    // Override written but nothing new enumerated — the
+                    // driver ignored it. Honest dead end with a way back.
+                    ui.label(
+                        egui::RichText::new(strings.disp_rates_missing)
+                            .color(Color32::from_rgb(235, 170, 90))
+                            .small(),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                let unlock = self.store.config.display_unlock.clone();
+                for rate in [50u32, 60, 75, 90] {
+                    if !status.enumerated_rates.contains(&rate) {
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        let is_current = current.as_ref().map(|m| m.hz) == Some(rate);
+                        let label = format!("{} Hz", rate);
+                        if is_current {
+                            ui.label(egui::RichText::new(label).color(theme::ui_accent()).strong());
+                        } else {
+                            ui.label(egui::RichText::new(label).color(theme::text_primary()));
+                        }
+                        if rate == 50 {
+                            ui.label(
+                                egui::RichText::new(strings.disp_stock_rate_note)
+                                    .color(theme::text_secondary())
+                                    .small(),
+                            );
+                        } else if unlock.is_confirmed(rate) {
+                            ui.label(
+                                egui::RichText::new(strings.disp_status_confirmed)
+                                    .color(theme::ui_accent())
+                                    .small(),
+                            );
+                        } else if unlock.is_rejected(rate) {
+                            ui.label(
+                                egui::RichText::new(strings.disp_status_rejected)
+                                    .color(Color32::from_rgb(235, 170, 90))
+                                    .small(),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(strings.disp_status_experimental)
+                                    .color(theme::text_secondary())
+                                    .small(),
+                            );
+                        }
+                        if !is_current && rate != 50 {
+                            if ui
+                                .add_enabled(!trial_active, egui::Button::new(strings.disp_test_button).small())
+                                .clicked()
+                            {
+                                self.start_display_trial(rate);
+                            }
+                        }
+                        // Returning to a confirmed or stock rate needs no
+                        // trial ceremony — the rate is already proven on
+                        // this exact panel unit.
+                        if !is_current && (rate == 50 || unlock.is_confirmed(rate)) {
+                            if ui
+                                .add_enabled(!trial_active, egui::Button::new(strings.disp_keep).small())
+                                .clicked()
+                            {
+                                let _ = crate::displayctl::apply_hz(rate, true);
+                            }
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
+                caption(ui, strings.disp_lottery_note);
+                ui.add_space(6.0);
+                if ui
+                    .add(egui::Button::new(
+                        egui::RichText::new(strings.disp_remove_unlock).small(),
+                    ))
+                    .clicked()
+                {
+                    self.start_display_op(crate::displayunlock::OverrideOperation::Remove);
+                }
+            }
+        });
+    }
+
     fn render_settings_devices(&mut self, ui: &mut egui::Ui) {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_devices);

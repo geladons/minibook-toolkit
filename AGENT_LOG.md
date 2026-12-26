@@ -1567,3 +1567,30 @@ Validated all round-15 surfaces against a copy of the real production config in 
 The About section was the last plain-prose surface — rebuilt as the Tesla vehicle-info parallel: a disciplined spec sheet (caps labels left, values right, hairline separators) with machine identity, service connection state in green, and config path. Every settings section now has considered visual design; nothing is decoration because every pixel shows honest data or honest absence.
 
 Version 0.17.1. 403/403 tests pass.
+
+## Round 16 — display refresh-rate unlock ladder, safety-first construction (2026-12-26)
+
+User request: unlock the internal panel's 50 Hz cap with optional 60/75/90 Hz modes. Hard requirement from the user's own history: a previous attempt (CRU-style tooling) produced full-screen stripe artifacts and recovery went through Safe Mode — the feature must follow the Windows-native model: apply, confirm within 10-15 seconds, automatic rollback otherwise.
+
+### Reconnaissance facts (read-only probes, no writes)
+
+- Stock enumeration: exactly one refresh rate across all modes — 50 Hz. 60/75/90 do not exist without EDID intervention; this is why external tooling was needed at all.
+- The internal panel is exposed as Generic PnP Monitor `MS_0000` instance `4&370263ed&0&UID8388713`; its registry EDID is a 256-byte Intel-synthetic stub whose first detailed timing decodes as a VGA relic — the real panel timings live in the driver/VBT, not in this blob.
+- Panel physics: portrait 1200x1920 DSI rotated to landscape by the driver — confirmed both by the EDID stub's physical size bytes (15x24 cm portrait) and by community documentation.
+- Community evidence (linux-minibook-x, muxup MiniBook X notes, CHUWI forums): 60 and even 90 Hz have run on Windows on this exact machine family via CRU "Exact reduced" timings (documented working case: 1200x1920@60 → 159.12 MHz pixel clock, 1360x1950 totals, 117 kHz horizontal). CHUWI locked 50 because a manufacturing fraction of panels shows white-line artifacts at 60 — whether a given unit tolerates more is a hardware lottery, so the feature is an honest experimentation harness, not a guaranteed unlock.
+
+### Architecture built (no panel writes yet — validation with user pending)
+
+1. `edidgen.rs` — pure-math EDID base-block constructor, CVT reduced-blanking timings for the ladder 50/60/75/90 at native portrait geometry. Unit test reproduces the documented working case exactly (1360x1950, 159.12 MHz for 60 Hz); checksum validated.
+2. `displayctl.rs` — user-mode mode control cloning the current DEVMODE so only frequency changes; volatile apply (no registry write — cannot survive reboot) vs persistent apply as separate explicit operations.
+3. `refreshguard.rs` — the independent rollback path: a detached copy of the application binary in a hidden CLI mode, spawned BEFORE any experimental mode is applied, reverting to the stock rate after 15 s unless a keep-file appears. Survives the death of the settings app; machine-crash is covered by volatility itself. End-to-end validated on the real binary with no-op 50→50 reverts (zero visual impact).
+4. `displayunlock.rs` — the one elevated step, closed-operation helper in the sleepremediate shape: EDID bytes travel hex-encoded in the job file (content, never paths); the helper self-discovers the panel instance and PCI display adapter, validates the EDID checksum independently, writes `EDID_OVERRIDE\0`, restarts the adapter via system `pnputil /restart-device` (available on this machine, verified). Removal restores stock through the same machinery.
+5. Settings UI: new Display section in the HARDWARE group — stock state offers the unlock with honest lottery explanation; unlocked state renders the rate ladder with per-rate status chips (stock/confirmed/rejected/experimental); trial renders the countdown card with Keep/Revert; confirmed rates switch directly without ceremony. Config schema-9 additive section remembers per-unit confirmations/rejections.
+
+### Lessons recorded
+
+- `spawn_guard` re-executes the current binary and therefore only works from the real application binary. The smoke-test example called it too: the example's own main re-ran instead of the guard, spawning another guard — linear self-replication until killed (21 processes at peak, zero hardware impact since the smoke target was 50→50 and neutralization was fast). Documented in-code; the correct end-to-end guard test drives the real debug binary directly.
+- Persist-path bug caught in self-review before any hardware contact: `apply_hz` early-returned when the frequency already matched — but the confirm path persists exactly the rate the volatile trial is scanning out, so the registry write would never have happened. Volatile no-op avoidance now applies only to volatile calls.
+- Bug class not present but worth noting: trial confirmation writes the registry ONLY in `keep_display_trial`; there is no other persist call in the feature.
+
+Status: 411/411 tests pass. Everything validatable without visual panel contact is validated. Remaining — the live ceremony with the user present: elevated override apply (one UAC, screen flash) then the 60/75/90 trial ladder. NOT done autonomously by design: the user's fear scenario is a non-recoverable visual state, and the validation itself is the dangerous moment.

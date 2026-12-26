@@ -437,6 +437,53 @@ impl Default for OnboardingStatus {
     }
 }
 
+/// Refresh-ladder trial outcomes (round 16), additive schema-9 section.
+/// Machine-specific knowledge: whether this particular panel unit tolerates
+/// a rate is a manufacturing lottery, so the memory of which rates the user
+/// already confirmed or rejected lives here rather than being re-tested.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayUnlockConfig {
+    /// Rates the user explicitly confirmed working after a visible trial.
+    pub confirmed_rates: Vec<u32>,
+    /// Rates the user reverted from manually — the panel showed artifacts
+    /// or the user disliked the result; do not suggest re-testing these.
+    pub rejected_rates: Vec<u32>,
+}
+
+impl Default for DisplayUnlockConfig {
+    fn default() -> Self {
+        Self {
+            confirmed_rates: Vec::new(),
+            rejected_rates: Vec::new(),
+        }
+    }
+}
+
+impl DisplayUnlockConfig {
+    pub fn mark_confirmed(&mut self, hz: u32) {
+        if !self.confirmed_rates.contains(&hz) {
+            self.confirmed_rates.push(hz);
+        }
+        self.rejected_rates.retain(|r| *r != hz);
+    }
+
+    pub fn mark_rejected(&mut self, hz: u32) {
+        if !self.rejected_rates.contains(&hz) {
+            self.rejected_rates.push(hz);
+        }
+        self.confirmed_rates.retain(|r| *r != hz);
+    }
+
+    pub fn is_confirmed(&self, hz: u32) -> bool {
+        self.confirmed_rates.contains(&hz)
+    }
+
+    pub fn is_rejected(&self, hz: u32) -> bool {
+        self.rejected_rates.contains(&hz)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OnboardingConfig {
@@ -531,6 +578,10 @@ pub struct Config {
     /// requires `fresh_install`, so upgraded installations without this field
     /// never see the wizard merely because their old config predates it.
     pub onboarding: OnboardingConfig,
+    /// Refresh-rate unlock trial memory (round 16). Additive schema-9
+    /// section; empty vecs are the missing-data default, meaning no rate
+    /// has been confirmed or rejected yet.
+    pub display_unlock: DisplayUnlockConfig,
 }
 
 /// Current config schema version. Version 2 introduced per-branch power
@@ -551,7 +602,10 @@ pub struct Config {
 /// the marker. Version 8 adds the round-11 onboarding lifecycle; it is
 /// additive with `not_started` as the missing-data default and requires no
 /// migration beyond the marker.
-pub const SCHEMA_VERSION: u32 = 8;
+/// Version 9 adds the round-16 display-unlock trial memory; it is additive
+/// with empty-vec defaults, so loading a schema-8 file needs no data
+/// migration beyond the marker.
+pub const SCHEMA_VERSION: u32 = 9;
 
 impl Default for Config {
     fn default() -> Self {
@@ -584,6 +638,7 @@ impl Default for Config {
             hotkeys: HotkeysConfig::default(),
             automation: AutomationConfig::default(),
             onboarding: OnboardingConfig::default(),
+            display_unlock: DisplayUnlockConfig::default(),
         }
     }
 }
