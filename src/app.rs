@@ -1306,6 +1306,10 @@ impl ToolkitApp {
     /// lives on a worker; completion refreshes the snapshot because the
     /// operational truth (the pipe) is what the controls degrade on.
     pub(crate) fn hw_setup_op(&mut self, deploy: bool) {
+        if validation_safe_mode() {
+            crate::logging::log_line("validation safe mode: service deploy/remove skipped");
+            return;
+        }
         if self.hw_setup_op_in_progress {
             return;
         }
@@ -1338,6 +1342,10 @@ impl ToolkitApp {
     /// is the user's explicit undo for every RAPL write minibook-toolkit has ever
     /// made; the service verifies the readback either way.
     pub(crate) fn reset_rapl_to_stock(&mut self) {
+        if validation_safe_mode() {
+            crate::logging::log_line("validation safe mode: rapl reset skipped");
+            return;
+        }
         if self.hw_rapl_reset_in_progress {
             return;
         }
@@ -1372,6 +1380,15 @@ impl ToolkitApp {
     pub(crate) fn apply_fan_mode(&mut self, mode: Mode, fan_mode: crate::config::FanModeConfig) {
         *self.store.config.hardware.fan_mut(mode) = fan_mode;
         self.save_config();
+        // Validation safe mode must strip the hardware write here too —
+        // the stripped-config mechanism only covers mode-switch workers,
+        // while this path carries the live edit. Round-14 validation
+        // session evidence: an unguarded click through this path did
+        // reach the real service before the hole was closed.
+        if validation_safe_mode() {
+            crate::logging::log_line("validation safe mode: fan apply hardware write skipped");
+            return;
+        }
         if self.effective_mode != Some(mode) || self.hw_fan_apply_in_progress {
             return;
         }
@@ -1396,6 +1413,10 @@ impl ToolkitApp {
     /// Two-click armed supervised recovery. Returns whether this click was
     /// the confirming second one (used by the UI for honest labeling only).
     pub(crate) fn click_supervised_recovery(&mut self) {
+        if validation_safe_mode() {
+            crate::logging::log_line("validation safe mode: supervised recovery skipped");
+            return;
+        }
         let now = Instant::now();
         let armed = self
             .hw_recovery_armed_until
@@ -2794,6 +2815,10 @@ impl ToolkitApp {
     /// blocking IPC pair, so it runs on a worker like every other hardware
     /// operation; presses coalesce behind the single-flight guard.
     fn cycle_fan_override(&mut self) {
+        if validation_safe_mode() {
+            crate::logging::log_line("validation safe mode: fan override cycle skipped");
+            return;
+        }
         if self.hotkey_fan_cycle_in_progress {
             return;
         }
@@ -4025,7 +4050,7 @@ impl ToolkitApp {
                 // Enabling takes effect at the next mode switch or startup;
                 // when a real product mode is currently effective, apply the
                 // profile now so the checkbox is not a dead promise.
-                if enabled {
+                if enabled && !validation_safe_mode() {
                     if let Some(mode) = self.effective_mode {
                         if !self.switch_in_progress {
                             let hardware = self.store.config.hardware;

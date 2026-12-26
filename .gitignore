@@ -2,3 +2,4 @@
 **/*.rs.bk
 *.tmp
 *.log
+build_err.txt

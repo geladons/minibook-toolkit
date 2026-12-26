@@ -463,6 +463,7 @@ impl ToolkitApp {
                 let mut chosen = None;
                 egui::ComboBox::from_id_salt(("es-pref", mode.slug()))
                     .selected_text(label_of(pref))
+                    .width(130.0)
                     .show_ui(ui, |ui| {
                         for value in [
                             EnergySaverPreference::On,
@@ -2240,10 +2241,7 @@ impl ToolkitApp {
         subheading(ui, strings.settings_hw_rapl_header);
         ui.add_enabled_ui(controls_on, |ui| {
             let mut rapl_enabled = self.store.config.hardware.rapl_control_enabled;
-            if ui
-                .checkbox(&mut rapl_enabled, strings.settings_hw_rapl_enable)
-                .changed()
-            {
+            if checkbox(ui, &mut rapl_enabled, strings.settings_hw_rapl_enable) {
                 self.settings_actions
                     .push(SettingsAction::SetRaplControlEnabled(rapl_enabled));
             }
@@ -3274,12 +3272,12 @@ fn settings_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(Color32::from_rgb(31, 34, 44))
         .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(14, 11))
+        .inner_margin(egui::Margin::symmetric(16, 13))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width() - 28.0);
+            ui.set_min_width(ui.available_width() - 32.0);
             add_contents(ui);
         });
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 }
 
 fn subheading(ui: &mut egui::Ui, text: &str) {
