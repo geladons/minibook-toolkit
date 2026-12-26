@@ -76,6 +76,20 @@ pub struct SettingsState {
     /// cascade artifact), so the centered target position is re-asserted
     /// across the first frames after opening.
     pub opened_at: std::time::Instant,
+    /// Round-15 live dashboard cache: cheap sysmon reads sampled at most
+    /// once per second while the settings window is open, so the machine
+    /// status card breathes instead of showing frozen digits. CPU percent
+    /// is delta-based and needs the stateful sampler.
+    pub live_sampled_at: Option<std::time::Instant>,
+    pub live_battery: Option<crate::sysmon::BatteryStatus>,
+    pub live_cpu_percent: Option<f32>,
+    pub live_cpu_mhz: Option<u32>,
+    pub live_cpu_sampler: crate::sysmon::CpuSampler,
+    /// Round-15 thermal history ring: newest-last CPU-package temperatures
+    /// sampled off the same hardware-snapshot cadence, feeding the fan
+    /// card's sparkline — the panel proved this is the difference between
+    /// digits and instrumentation. Capacity matches the panel's 90 samples.
+    pub live_temp_history: std::collections::VecDeque<f32>,
 }
 
 impl SettingsState {
@@ -93,6 +107,12 @@ impl SettingsState {
             hotkey_capture: None,
             hotkey_capture_error: None,
             opened_at: std::time::Instant::now(),
+            live_sampled_at: None,
+            live_battery: None,
+            live_cpu_percent: None,
+            live_cpu_mhz: None,
+            live_cpu_sampler: crate::sysmon::CpuSampler::default(),
+            live_temp_history: std::collections::VecDeque::with_capacity(90),
         }
     }
 
@@ -225,6 +245,46 @@ impl ToolkitApp {
         if close_requested {
             self.settings_close_requested = true;
         }
+
+        // Round-15 live visuals: the window breathes at 1 Hz while open.
+        // Cheap one-shot sysmon reads ride the cadence directly; the
+        // hardware-service snapshot is re-requested on the same clock the
+        // panel already uses while visible. Everything degrades to a
+        // quieter static rendering when data is missing — never invented.
+        {
+            let now = std::time::Instant::now();
+            let stale = self
+                .settings
+                .as_ref()
+                .and_then(|state| state.live_sampled_at)
+                .is_none_or(|sampled| now.duration_since(sampled) >= std::time::Duration::from_millis(900));
+            if stale {
+                let battery = crate::sysmon::read_battery();
+                let cpu_mhz = crate::sysmon::read_cpu_mhz();
+                if let Some(state) = self.settings.as_mut() {
+                    state.live_cpu_percent = state.live_cpu_sampler.sample().map(|f| f * 100.0);
+                    state.live_battery = battery;
+                    state.live_cpu_mhz = cpu_mhz;
+                    state.live_sampled_at = Some(now);
+                }
+                if !self.hw_snapshot_loading {
+                    self.settings_actions.push(SettingsAction::RequestHwSnapshot);
+                }
+                if let Some(centic) = self
+                    .hw_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.fan.temperature_centic)
+                {
+                    if let Some(state) = self.settings.as_mut() {
+                        if state.live_temp_history.len() >= 90 {
+                            state.live_temp_history.pop_front();
+                        }
+                        state.live_temp_history.push_back(centic as f32 / 100.0);
+                    }
+                }
+            }
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(1000));
 
         // The settings window has a solid dark surface: it is a document,
         // not a HUD.
@@ -384,6 +444,31 @@ impl ToolkitApp {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_general);
 
+        // Round-15 machine status dashboard — the Tesla Vehicle-Info move:
+        // the home section opens on what the machine IS doing, live, before
+        // any setting. Data rides the 1 Hz settings cadence; every cell
+        // degrades independently and nothing is invented.
+        {
+            let battery = self.settings.as_ref().and_then(|state| state.live_battery);
+            let cpu_percent = self.settings.as_ref().and_then(|state| state.live_cpu_percent);
+            let cpu_mhz = self.settings.as_ref().and_then(|state| state.live_cpu_mhz);
+            let fan = self.hw_snapshot.as_ref().map(|snapshot| snapshot.fan.clone());
+            let effective_mode = self.effective_mode;
+            let switching_to = self.switching_to;
+            settings_card(ui, |ui| {
+                paint_machine_status(
+                    ui,
+                    strings,
+                    effective_mode,
+                    switching_to,
+                    battery,
+                    cpu_percent,
+                    cpu_mhz,
+                    fan,
+                );
+            });
+        }
+
         settings_card(ui, |ui| {
             let mut autostart = self.store.config.autostart;
             let response = checkbox(ui, &mut autostart, strings.settings_autostart);
@@ -438,7 +523,21 @@ impl ToolkitApp {
                 Mode::Normal => strings.mode_normal,
                 Mode::Max => strings.mode_max,
             };
-            settings_card(ui, |ui| {
+            // Round-15 visual hierarchy: the active mode's card carries the
+            // accent as a left hairline over a faintly tinted ground — the
+            // Tesla drive-mode idiom, where the engaged mode reads at a
+            // glance instead of hiding behind identical cards.
+            let is_active = self.effective_mode == Some(mode);
+            let accent = theme::mode_accent(mode).gamma_multiply(1.3);
+            let fan_label = match self.store.config.hardware.fan_for(mode) {
+                crate::config::FanModeConfig::Auto => strings.fan_mode_auto,
+                crate::config::FanModeConfig::Quiet => strings.fan_mode_quiet,
+                crate::config::FanModeConfig::Balanced => strings.fan_mode_balanced,
+                crate::config::FanModeConfig::Performance => strings.fan_mode_performance,
+                crate::config::FanModeConfig::Custom { .. } => strings.fan_mode_custom,
+                crate::config::FanModeConfig::Manual { .. } => strings.fan_mode_manual,
+            };
+            settings_card_accent(ui, is_active.then_some(accent), |ui| {
             ui.horizontal(|ui| {
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 4.0, theme::mode_accent(mode).gamma_multiply(1.3));
@@ -447,6 +546,23 @@ impl ToolkitApp {
                         .size(14.5)
                         .strong()
                         .color(theme::mode_accent(mode).gamma_multiply(1.3)),
+                );
+            });
+            // Fan-policy cross-link: the per-mode fan policy lives in the
+            // Hardware section, but its effect is part of what this mode IS.
+            // Surfacing it here turns three identical cards into three
+            // distinguishable machine behaviors. Quiet line, no control —
+            // the control stays in Hardware where the telemetry is.
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(strings.settings_modes_fan_line)
+                        .size(10.0)
+                        .color(theme::text_secondary()),
+                );
+                ui.label(
+                    egui::RichText::new(fan_label)
+                        .size(10.0)
+                        .color(theme::text_primary()),
                 );
             });
             ui.add_space(2.0);
@@ -801,6 +917,31 @@ impl ToolkitApp {
             );
             if snapshot.stats.no_measured_drop_sessions > 0 {
                 caption(ui, strings.settings_sleep_quantization_note);
+            }
+            // Round-15 drain visual: per-session bars replace the invisible
+            // arithmetic behind the weighted average. Every bar is one real
+            // measured sleep session — the same assess_drain the aggregate
+            // uses, so chart and digits can never disagree.
+            // Newest-first journal order: collect the newest fourteen
+            // measured sessions, then reverse so bars run oldest → newest
+            // left → right, the direction time reads.
+            let mut measured: Vec<(f64, bool)> = Vec::new();
+            for session in snapshot.recent_sessions.iter() {
+                if let Some(measurement) = crate::sleepjournal::assess_drain(session) {
+                    if measurement.ac_powered || measurement.direction == crate::sleepjournal::DrainDirection::Charge {
+                        continue;
+                    }
+                    let quantized_zero = measurement.direction == crate::sleepjournal::DrainDirection::NoMeasuredDrop;
+                    measured.push((measurement.percent_per_hour, quantized_zero));
+                }
+                if measured.len() >= 14 {
+                    break;
+                }
+            }
+            measured.reverse();
+            if !measured.is_empty() {
+                ui.add_space(6.0);
+                paint_sleep_drain_chart(ui, strings, &measured);
             }
         });
         ui.add_space(4.0);
@@ -1985,34 +2126,20 @@ impl ToolkitApp {
         settings_card(ui, |ui| {
         subheading(ui, strings.settings_hw_fan_header);
         // Live fan state first — the Tesla-service-mode ordering: what the
-        // hardware is doing now precedes what you can do about it. Rendered
-        // as the card's hero line rather than a footnote.
+        // hardware is doing now precedes what you can do about it. Round 15
+        // upgrades the hero digits into the panel's visual language: big
+        // readouts plus a live temperature sparkline fed by the settings
+        // telemetry ring, so the card shows the machine's thermal story,
+        // not just its latest digit.
         if let Some(snapshot) = &self.hw_snapshot {
-            let fan = &snapshot.fan;
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(duty) = fan.duty_raw {
-                parts.push(format!("{} {duty}/255", strings.panel_hw_fan_duty_label));
-            }
-            if let Some(rpm) = fan.rpm {
-                parts.push(format!("{rpm} {}", strings.unit_rpm));
-            }
-            if let Some(centic) = fan.temperature_centic {
-                parts.push(format!("{:.0}°C", centic as f32 / 100.0));
-            }
-            if !parts.is_empty() {
-                ui.label(
-                    egui::RichText::new(parts.join(" · "))
-                        .size(13.0)
-                        .strong()
-                        .color(theme::text_primary()),
-                );
-            }
-            ui.label(
-                egui::RichText::new(ellipsize_str(&fan.detail, 130))
-                    .size(10.0)
-                    .color(theme::text_secondary()),
-            );
-            ui.add_space(6.0);
+            let fan = snapshot.fan.clone();
+            let history: Vec<f32> = self
+                .settings
+                .as_ref()
+                .map(|state| state.live_temp_history.iter().copied().collect())
+                .unwrap_or_default();
+            paint_fan_cluster(ui, strings, &fan, &history);
+            ui.add_space(4.0);
         }
         // Mandatory dossier warning: visible in the control surface itself,
         // never hidden in a EULA. Rendered whenever manual modes exist —
@@ -2633,6 +2760,342 @@ impl ToolkitApp {
                 .color(theme::text_faint()),
         );
         });
+    }
+}
+
+/// Round-15 sleep drain bar chart: one bar per measured session, oldest
+/// left. Height scales to the worst session with a 1 %/h floor so quiet
+/// machines are not inflated into looking dramatic; the scale ceiling is
+/// labeled honestly. Quantized-zero sessions (the battery percent never
+/// moved — the counter resolution, not magic) render as thin baseline
+/// marks, visually distinct from measured drain.
+fn paint_sleep_drain_chart(
+    ui: &mut egui::Ui,
+    strings: &crate::i18n::Strings,
+    sessions: &[(f64, bool)],
+) {
+    let width = ui.available_width();
+    let height = 74.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+
+    let chart_top = rect.min.y + 16.0;
+    let chart_height = 44.0;
+    let baseline_y = chart_top + chart_height;
+
+    let max_rate = sessions
+        .iter()
+        .map(|(rate, _)| *rate)
+        .fold(1.0_f64, f64::max);
+
+    // Scale caption at top right — the viewer must know what full height means.
+    painter.text(
+        Pos2::new(rect.max.x, rect.min.y + 2.0),
+        Align2::RIGHT_TOP,
+        format!("{max_rate:.1}%/h"),
+        FontId::proportional(8.5),
+        theme::text_secondary(),
+    );
+    painter.text(
+        Pos2::new(rect.min.x, rect.min.y + 2.0),
+        Align2::LEFT_TOP,
+        strings.settings_sleep_chart_caption.to_uppercase(),
+        FontId::proportional(8.5),
+        crate::viz::label_color(),
+    );
+
+    let count = sessions.len();
+    let slot = width / count as f32;
+    let bar_width = (slot * 0.55).clamp(4.0, 22.0);
+    for (index, (rate, quantized_zero)) in sessions.iter().enumerate() {
+        let center_x = rect.min.x + slot * (index as f32 + 0.5);
+        if *quantized_zero {
+            // Flat baseline tick: measured nothing within counter resolution.
+            painter.rect_filled(
+                egui::Rect::from_center_size(
+                    Pos2::new(center_x, baseline_y - 1.5),
+                    Vec2::new(bar_width, 3.0),
+                ),
+                1.5,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 46),
+            );
+        } else {
+            let fraction = (rate / max_rate).clamp(0.02, 1.0) as f32;
+            let bar_height = chart_height * fraction;
+            let color = if *rate < 1.0 {
+                Color32::from_rgb(126, 200, 132)
+            } else if *rate < 2.5 {
+                Color32::from_rgb(235, 175, 90)
+            } else {
+                Color32::from_rgb(235, 120, 90)
+            };
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    Pos2::new(center_x - bar_width / 2.0, baseline_y - bar_height),
+                    Vec2::new(bar_width, bar_height),
+                ),
+                2.0,
+                color,
+            );
+        }
+    }
+    // Baseline hairline.
+    painter.hline(
+        rect.min.x..=rect.max.x,
+        baseline_y,
+        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+    );
+}
+
+/// Round-15 fan telemetry cluster: three big readouts in the viz idiom
+/// (temperature in the thermal scale, rpm, duty) over a live temperature
+/// sparkline, then the diagnostic detail as one quiet line. The sparkline
+/// is the card's protagonist — thermal behavior is a story over minutes,
+/// and digits cannot tell it.
+fn paint_fan_cluster(
+    ui: &mut egui::Ui,
+    strings: &crate::i18n::Strings,
+    fan: &crate::hwproto::FanState,
+    temp_history: &[f32],
+) {
+    use crate::viz;
+
+    let width = ui.available_width();
+    let height = 108.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    let left = rect.min.x;
+
+    let celsius = fan.temperature_centic.map(|centic| centic as f32 / 100.0);
+    let thermal = celsius.map(viz::thermal_color).unwrap_or(theme::text_secondary());
+
+    // --- three readouts across the top ------------------------------------
+    let grid_top = rect.min.y + 4.0;
+    let cell = width / 3.0;
+    viz::paint_big_readout(
+        painter,
+        left + cell * 0.5,
+        grid_top,
+        &celsius.map_or_else(|| "—".to_owned(), |c| format!("{c:.0}")),
+        "°C",
+        strings.settings_stat_temp,
+        thermal,
+    );
+    viz::paint_big_readout(
+        painter,
+        left + cell * 1.5,
+        grid_top,
+        &fan.rpm.map_or_else(|| "—".to_owned(), |r| r.to_string()),
+        strings.unit_rpm,
+        strings.settings_stat_fan,
+        theme::text_primary(),
+    );
+    viz::paint_big_readout(
+        painter,
+        left + cell * 2.5,
+        grid_top,
+        &fan.duty_raw.map_or_else(|| "—".to_owned(), |d| d.to_string()),
+        "/255",
+        strings.panel_hw_fan_duty_label,
+        theme::text_primary(),
+    );
+
+    // --- temperature sparkline --------------------------------------------
+    let spark_rect = egui::Rect::from_min_size(
+        Pos2::new(left, rect.min.y + 62.0),
+        Vec2::new(width, 34.0),
+    );
+    viz::paint_sparkline(painter, spark_rect, temp_history, thermal);
+
+    // --- quiet diagnostic detail ------------------------------------------
+    painter.text(
+        Pos2::new(left, rect.max.y - 8.0),
+        Align2::LEFT_CENTER,
+        ellipsize_str(&fan.detail, 110),
+        FontId::proportional(9.0),
+        theme::text_secondary(),
+    );
+}
+
+/// Round-15 machine status dashboard — the Tesla Vehicle-Info idiom
+/// translated to what this machine can honestly report: a mode badge, then
+/// four live big-readout cells sharing the panel's viz primitives, then the
+/// battery proportion bar with the power-flow fact at its right end. Every
+/// cell degrades independently to an em-dash; nothing is invented and no
+/// snapshot failure is hidden.
+fn paint_machine_status(
+    ui: &mut egui::Ui,
+    strings: &crate::i18n::Strings,
+    effective_mode: Option<Mode>,
+    switching_to: Option<Mode>,
+    battery: Option<crate::sysmon::BatteryStatus>,
+    cpu_percent: Option<f32>,
+    cpu_mhz: Option<u32>,
+    fan: Option<crate::hwproto::FanState>,
+) {
+    use crate::viz;
+
+    let width = ui.available_width();
+    let height = 128.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    let left = rect.min.x;
+
+    // --- mode badge row ---------------------------------------------------
+    let badge_y = rect.min.y + 10.0;
+    let (badge_text, badge_color) = if let Some(mode) = switching_to.or(effective_mode) {
+        let name = match mode {
+            Mode::Eco => strings.mode_eco,
+            Mode::Normal => strings.mode_normal,
+            Mode::Max => strings.mode_max,
+        };
+        (name, theme::mode_accent(mode).gamma_multiply(1.3))
+    } else {
+        (strings.mode_custom, theme::text_secondary())
+    };
+    painter.circle_filled(Pos2::new(left + 4.0, badge_y + 5.0), 4.0, badge_color);
+    painter.text(
+        Pos2::new(left + 14.0, badge_y),
+        Align2::LEFT_TOP,
+        badge_text,
+        FontId::proportional(12.5),
+        badge_color,
+    );
+    // Machine status caption, right-aligned — the card's title living in
+    // the same row as the badge keeps the grid below visually dominant.
+    painter.text(
+        Pos2::new(rect.max.x, badge_y + 1.0),
+        Align2::RIGHT_TOP,
+        strings.settings_status_header.to_uppercase(),
+        FontId::proportional(8.5),
+        viz::label_color(),
+    );
+
+    // --- four big-readout cells -------------------------------------------
+    let grid_top = rect.min.y + 30.0;
+    let cell = width / 4.0;
+    let centers = [
+        left + cell * 0.5,
+        left + cell * 1.5,
+        left + cell * 2.5,
+        left + cell * 3.5,
+    ];
+
+    // battery
+    let batt_present = battery.is_some_and(|b| b.present);
+    let batt_pct = battery.and_then(|b| b.percent);
+    viz::paint_big_readout(
+        painter,
+        centers[0],
+        grid_top,
+        &batt_pct.map_or_else(|| "—".to_owned(), |p| p.to_string()),
+        "%",
+        strings.settings_stat_battery,
+        if batt_present { theme::text_primary() } else { theme::text_secondary() },
+    );
+
+    // cpu load
+    viz::paint_big_readout(
+        painter,
+        centers[1],
+        grid_top,
+        &cpu_percent.map_or_else(|| "—".to_owned(), |p| format!("{p:.0}")),
+        "%",
+        strings.panel_cpu,
+        theme::text_primary(),
+    );
+
+    // cpu temperature — thermal color scale shared with the panel
+    let celsius = fan
+        .as_ref()
+        .and_then(|fan| fan.temperature_centic)
+        .map(|centic| centic as f32 / 100.0);
+    viz::paint_big_readout(
+        painter,
+        centers[2],
+        grid_top,
+        &celsius.map_or_else(|| "—".to_owned(), |c| format!("{c:.0}")),
+        "°C",
+        strings.settings_stat_temp,
+        celsius.map(viz::thermal_color).unwrap_or(theme::text_secondary()),
+    );
+
+    // fan rpm
+    let rpm = fan.as_ref().and_then(|fan| fan.rpm);
+    viz::paint_big_readout(
+        painter,
+        centers[3],
+        grid_top,
+        &rpm.map_or_else(|| "—".to_owned(), |r| r.to_string()),
+        strings.unit_rpm,
+        strings.settings_stat_fan,
+        theme::text_primary(),
+    );
+
+    // --- battery proportion bar with power flow ----------------------------
+    let bar_y = rect.min.y + 104.0;
+    if batt_present {
+        let fill = batt_pct.unwrap_or(0) as f32 / 100.0;
+        let bar_rect = egui::Rect::from_min_size(
+            Pos2::new(left, bar_y),
+            Vec2::new(width - 92.0, 5.0),
+        );
+        let bar_color = if battery.is_some_and(|b| b.charging) {
+            Color32::from_rgb(126, 200, 132)
+        } else {
+            theme::ui_accent()
+        };
+        viz::paint_proportion_bar(painter, bar_rect, fill, bar_color);
+        // Power flow fact at the right end: watts plus direction, or the
+        // plain charging/on-battery word when rate is unavailable.
+        let flow = battery.and_then(|b| {
+            b.rate_mw.map(|rate| {
+                let watts = rate.abs() as f32 / 1000.0;
+                let state_word = if b.charging {
+                    strings.panel_battery_charging
+                } else {
+                    strings.panel_battery_on_battery
+                };
+                format!("{state_word} · {watts:.1} W")
+            })
+        }).unwrap_or_else(|| {
+            let state_word = if battery.is_some_and(|b| b.charging) {
+                strings.panel_battery_charging
+            } else {
+                strings.panel_battery_on_battery
+            };
+            state_word.to_owned()
+        });
+        painter.text(
+            Pos2::new(rect.max.x, bar_y - 1.0),
+            Align2::RIGHT_CENTER,
+            flow,
+            FontId::proportional(9.5),
+            theme::text_secondary(),
+        );
+    }
+
+    // Fan duty context as a quiet right-side addition under the grid when
+    // known — the fourth cell's label already says FAN; duty completes the
+    // story without another digit row.
+    if let Some(duty) = fan.as_ref().and_then(|fan| fan.duty_raw) {
+        painter.text(
+            Pos2::new(centers[3], grid_top + 42.0),
+            Align2::CENTER_TOP,
+            format!("{} {duty}/255", strings.panel_hw_fan_duty_label),
+            FontId::proportional(8.0),
+            viz::label_color(),
+        );
+    }
+    // CPU frequency rides the CPU cell the same way.
+    if let Some(mhz) = cpu_mhz {
+        painter.text(
+            Pos2::new(centers[1], grid_top + 42.0),
+            Align2::CENTER_TOP,
+            format!("{:.1} GHz", mhz as f32 / 1000.0),
+            FontId::proportional(8.0),
+            viz::label_color(),
+        );
     }
 }
 
@@ -3271,14 +3734,44 @@ pub(crate) fn render_role_row(ui: &mut egui::Ui, verdict: &crate::driverdb::Role
 /// generous-padding treatment the quick panel introduced, replacing the
 /// flat wall of loose controls with scannable units.
 fn settings_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(Color32::from_rgb(31, 34, 44))
+    settings_card_accent(ui, None, add_contents);
+}
+
+/// Card with an optional engagement accent: a hairline on the left edge in
+/// the accent color over a barely tinted ground. Round 15 uses it for the
+/// active power mode — the Tesla drive-mode idiom, where the engaged state
+/// is distinguished by presence, not by a badge shouting "ACTIVE".
+fn settings_card_accent(
+    ui: &mut egui::Ui,
+    accent: Option<Color32>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let base = Color32::from_rgb(31, 34, 44);
+    let fill = accent.map_or(base, |color| {
+        let amount = 0.06_f32;
+        let inv = 1.0 - amount;
+        Color32::from_rgb(
+            (base.r() as f32 * inv + color.r() as f32 * amount) as u8,
+            (base.g() as f32 * inv + color.g() as f32 * amount) as u8,
+            (base.b() as f32 * inv + color.b() as f32 * amount) as u8,
+        )
+    });
+    let frame = egui::Frame::new()
+        .fill(fill)
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(16, 13))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width() - 32.0);
             add_contents(ui);
         });
+    if let Some(color) = accent {
+        let rect = frame.response.rect;
+        let hairline = egui::Rect::from_min_size(
+            Pos2::new(rect.min.x + 5.0, rect.min.y + 7.0),
+            Vec2::new(2.5, (rect.height() - 14.0).max(4.0)),
+        );
+        ui.painter().rect_filled(hairline, 1.2, color);
+    }
     ui.add_space(10.0);
 }
 

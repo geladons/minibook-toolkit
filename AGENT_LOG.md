@@ -1533,3 +1533,18 @@ record: the validation surface must be launched with
 MINIBOOK_TOOLKIT_CONFIG_DIR pointing at a scratch directory whenever
 interactive clicking is involved; safe mode alone never covered config
 writes by design.
+
+## Round 15 — settings interior visual overhaul phase 2: live instrument surfaces (2026-05-15)
+
+User feedback on round 14: navigation much better, but tab interiors still "boring and without visuals". Tesla service mode reference analysis: its strength is live instrument surfaces — big readouts, proportion bars, sparklines — not decoration.
+
+What shipped:
+
+1. **General machine-status dashboard** — the Tesla Vehicle-Info move: the home section now opens on what the machine IS doing. Four big readouts in the panel's viz idiom (battery %, CPU load %, CPU package temperature in thermal color, fan rpm), mode badge, battery proportion bar with live power-flow watts. Data rides a new 1 Hz settings cadence: cheap sysmon reads (battery, CPU delta sampler, frequency) plus re-requested hardware-service snapshots on the panel's clock. CPU sampler is stateful and delta-based; first sample honestly renders as em-dash.
+2. **Hardware fan telemetry cluster** — hero digits replaced by three big readouts (temperature/rpm/duty) over a live temperature sparkline fed by a new 90-sample settings-side ring, then the diagnostic detail as one quiet line.
+3. **Sleep drain bar chart** — one bar per measured sleep session, reusing the exact `assess_drain` the aggregate stats use, so chart and digits cannot disagree. Quantized-zero sessions render as distinct baseline ticks; scale labels the ceiling honestly with a 1 %/h floor. Newest 14 sessions, oldest-left.
+4. **Modes engagement accent** — the active mode's card carries the accent as a left hairline over a 6%-tinted ground (Tesla drive-mode idiom), plus a fan-policy cross-link line surfacing the per-mode fan configuration that previously only existed in the Hardware section.
+
+Validation: isolated scratch-config instances, RU locale reviewed visually (dashboard lives at 1 Hz — CPU/frequency/temp/rpm observed changing across screenshots). Sleep chart degradation verified honest on a machine with sparse session data. 403/403 tests pass; linux target compiles clean.
+
+Design rule recorded: visuals must be instrumentation, not decoration — every pixel shows measured machine truth or honest absence (em-dash), nothing invented.
