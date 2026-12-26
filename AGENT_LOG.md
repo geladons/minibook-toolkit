@@ -1485,3 +1485,51 @@ input injection into elevated windows is blocked by UIPI (verified
 empirically), so autonomous hardware qualification either costs one click
 per ceremony or needs the service-native ceremony design (proposed, not
 yet scheduled).
+
+## Round 14 — settings-window visual overhaul + validation-safe-mode hole closure (2026-12-26)
+
+User feedback of record: the settings window read "confusing and not very
+beautiful"; Tesla service mode named as the design standard. Audit method:
+element-by-element screenshot review of every section in the validation
+surface. Diagnosis: the dominant defect was documentation-as-UI — every
+section opened with one or more multi-line explanation/warning blocks
+(five separate text blocks before the first control in Sleep), plus the
+fan-control pill rows that wrapped into a word cloud, plus a flat
+thirteen-item navigation with no hierarchy.
+
+Implemented design moves (presentation-only; no SettingsAction,
+validation-contract or degradation-path logic touched):
+
+- Sidebar grouped under POWER/HARDWARE/INPUT/APPLICATION caps headers;
+  ThrottleStop reordered next to Hardware/Devices, About into Application.
+- note_box primitive redefined: amber fill+border boxes become quiet
+  dimmed one-to-two-line notes with a hairline leading rule — truths stay
+  visible but stop competing with controls.
+- Fan control: per-mode pill rows replaced by fixed-label-column rows
+  with uniform dropdowns; live fan state (duty/rpm/temp + control detail)
+  moved to the top of the card as the hero line — hardware state precedes
+  controls, the Tesla-service-mode ordering.
+- Mass string compression in both languages: section intros reduced to
+  one-line purpose statements; the safety-critical fan warning keeps both
+  load-bearing facts (EC-curve bypass + stuck-state risk) in two lines
+  instead of five.
+- Uniform control discipline: last default-egui checkbox (RAPL enable)
+  converted to the design-language switch; combo widths unified.
+
+Incident of record — validation-safe-mode hardware write hole. While
+validating the fan dropdown in a safe-mode instance, the service-side fan
+state visibly changed to manual (detail: "minibook-toolkit owns manual
+control"). Root cause: the stripped-config mechanism covers only
+mode-switch workers; the settings-action write paths carry live values
+and had no safe-mode guard. Confirmed paths patched with early-return +
+log-line guards: apply_fan_mode, click_supervised_recovery,
+reset_rapl_to_stock, hw_setup_op, SetRaplControlEnabled re-enable worker,
+cycle_fan_override hotkey path. Restoration evidence: the same UI path
+was used to write Auto back; service snapshot then read "firmware
+automatic fan control; last release: user selected auto" — verified
+release, machine never left a safe state acoustically (duty held ~46
+throughout, firmware curve equivalent at that temperature). Lesson of
+record: the validation surface must be launched with
+MINIBOOK_TOOLKIT_CONFIG_DIR pointing at a scratch directory whenever
+interactive clicking is involved; safe mode alone never covered config
+writes by design.
