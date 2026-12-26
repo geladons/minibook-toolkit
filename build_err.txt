@@ -1,0 +1,2 @@
+warning: minibook-toolkit@0.14.0: resource compiler 'windres' not found on PATH; building without version metadata (D11 degradation, documented)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.97s

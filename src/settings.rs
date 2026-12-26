@@ -234,20 +234,43 @@ impl ToolkitApp {
             Color32::from_rgb(26, 29, 37),
         );
 
-        let sections = [
-            (Section::General, strings.settings_section_general),
-            (Section::Modes, strings.settings_section_modes),
-            (Section::PowerButton, strings.settings_section_power_button),
-            (Section::SleepBattery, strings.settings_section_sleep),
-            (Section::Hardware, strings.settings_section_hardware),
-            (Section::Devices, strings.settings_section_devices),
-            (Section::Hotkeys, strings.settings_section_hotkeys),
-            (Section::Automation, strings.settings_section_automation),
-            (Section::AgentDisplay, strings.settings_section_agent),
-            (Section::Widget, strings.settings_section_widget),
-            (Section::ThrottleStop, strings.settings_section_throttlestop),
-            (Section::Hooks, strings.settings_section_hooks),
-            (Section::About, strings.settings_section_about),
+        // Grouped navigation (round 14 visual overhaul): the flat 13-item
+        // list scanned as noise. Tesla-service-mode grouping gives the rail
+        // a hierarchy without restructuring any section content.
+        let groups: [(Option<&str>, &[(Section, &str)]); 5] = [
+            (None, &[(Section::General, strings.settings_section_general)]),
+            (
+                Some(strings.nav_group_power),
+                &[
+                    (Section::Modes, strings.settings_section_modes),
+                    (Section::PowerButton, strings.settings_section_power_button),
+                    (Section::SleepBattery, strings.settings_section_sleep),
+                ],
+            ),
+            (
+                Some(strings.nav_group_hardware),
+                &[
+                    (Section::Hardware, strings.settings_section_hardware),
+                    (Section::Devices, strings.settings_section_devices),
+                    (Section::ThrottleStop, strings.settings_section_throttlestop),
+                ],
+            ),
+            (
+                Some(strings.nav_group_input),
+                &[
+                    (Section::Hotkeys, strings.settings_section_hotkeys),
+                    (Section::Hooks, strings.settings_section_hooks),
+                ],
+            ),
+            (
+                Some(strings.nav_group_application),
+                &[
+                    (Section::Automation, strings.settings_section_automation),
+                    (Section::AgentDisplay, strings.settings_section_agent),
+                    (Section::Widget, strings.settings_section_widget),
+                    (Section::About, strings.settings_section_about),
+                ],
+            ),
         ];
 
         let full = ui.max_rect();
@@ -258,51 +281,63 @@ impl ToolkitApp {
         let rail = egui::Rect::from_min_size(full.min, Vec2::new(170.0, full.height()));
         ui.painter().rect_filled(rail, 0.0, Color32::from_rgb(21, 24, 31));
 
-        let mut rail_ui = ui.new_child(egui::UiBuilder::new().max_rect(rail.shrink2(Vec2::new(8.0, 12.0))));
+        let mut rail_ui = ui.new_child(egui::UiBuilder::new().max_rect(rail.shrink2(Vec2::new(8.0, 10.0))));
         let current_section = self.settings.as_ref().map(|s| s.section).unwrap_or(Section::General);
         let mut picked = None;
-        for (section, label) in sections {
-            let selected = section == current_section;
-            let (rect, response) = rail_ui.allocate_exact_size(
-                Vec2::new(154.0, 30.0),
-                egui::Sense::click(),
-            );
-            if selected {
-                rail_ui.painter().rect_filled(
-                    rect,
-                    7.0,
-                    theme::ui_accent().gamma_multiply(0.24),
+        for (group_label, items) in groups {
+            if let Some(group_label) = group_label {
+                rail_ui.add_space(9.0);
+                rail_ui.label(
+                    egui::RichText::new(group_label.to_uppercase())
+                        .size(9.0)
+                        .strong()
+                        .color(theme::text_faint()),
                 );
-                // Shape redundancy for selection: the accent spine remains
-                // visible even for users who perceive the subtle fill poorly.
-                rail_ui.painter().rect_filled(
-                    egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
-                    2.0,
-                    theme::ui_accent().gamma_multiply(1.2),
-                );
-            } else if response.is_pointer_button_down_on() {
-                rail_ui.painter().rect_filled(
-                    rect,
-                    7.0,
-                    theme::ui_accent().gamma_multiply(0.15),
-                );
-            } else if response.hovered() {
-                rail_ui.painter().rect_filled(rect, 7.0, theme::card_fill_hover());
+                rail_ui.add_space(3.0);
             }
-            rail_ui.painter().text(
-                Pos2::new(rect.min.x + 10.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::proportional(12.0),
-                if selected { theme::text_primary() } else { theme::text_secondary() },
-            );
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, rail_ui.is_enabled(), label)
-            });
-            if response.clicked() {
-                picked = Some(section);
+            for (section, label) in items.iter().copied() {
+                let selected = section == current_section;
+                let (rect, response) = rail_ui.allocate_exact_size(
+                    Vec2::new(154.0, 27.0),
+                    egui::Sense::click(),
+                );
+                if selected {
+                    rail_ui.painter().rect_filled(
+                        rect,
+                        6.0,
+                        theme::ui_accent().gamma_multiply(0.22),
+                    );
+                    // Shape redundancy for selection: the accent spine remains
+                    // visible even for users who perceive the subtle fill poorly.
+                    rail_ui.painter().rect_filled(
+                        egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
+                        2.0,
+                        theme::ui_accent().gamma_multiply(1.2),
+                    );
+                } else if response.is_pointer_button_down_on() {
+                    rail_ui.painter().rect_filled(
+                        rect,
+                        6.0,
+                        theme::ui_accent().gamma_multiply(0.14),
+                    );
+                } else if response.hovered() {
+                    rail_ui.painter().rect_filled(rect, 6.0, theme::card_fill_hover());
+                }
+                rail_ui.painter().text(
+                    Pos2::new(rect.min.x + 11.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(12.0),
+                    if selected { theme::text_primary() } else { theme::text_secondary() },
+                );
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, rail_ui.is_enabled(), label)
+                });
+                if response.clicked() {
+                    picked = Some(section);
+                }
+                rail_ui.add_space(1.0);
             }
-            rail_ui.add_space(2.0);
         }
         if let Some(section) = picked {
             if let Some(state) = self.settings.as_mut() {
@@ -1847,7 +1882,10 @@ impl ToolkitApp {
                         theme::text_secondary()
                     }),
             );
-            if ui.button("↻").clicked() {
+            if ui
+                .small_button(strings.settings_hw_refresh)
+                .clicked()
+            {
                 self.settings_actions.push(SettingsAction::RequestHwSnapshot);
             }
         });
@@ -1945,6 +1983,36 @@ impl ToolkitApp {
         // --- fan control ----------------------------------------------------
         settings_card(ui, |ui| {
         subheading(ui, strings.settings_hw_fan_header);
+        // Live fan state first — the Tesla-service-mode ordering: what the
+        // hardware is doing now precedes what you can do about it. Rendered
+        // as the card's hero line rather than a footnote.
+        if let Some(snapshot) = &self.hw_snapshot {
+            let fan = &snapshot.fan;
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(duty) = fan.duty_raw {
+                parts.push(format!("{} {duty}/255", strings.panel_hw_fan_duty_label));
+            }
+            if let Some(rpm) = fan.rpm {
+                parts.push(format!("{rpm} {}", strings.unit_rpm));
+            }
+            if let Some(centic) = fan.temperature_centic {
+                parts.push(format!("{:.0}°C", centic as f32 / 100.0));
+            }
+            if !parts.is_empty() {
+                ui.label(
+                    egui::RichText::new(parts.join(" · "))
+                        .size(13.0)
+                        .strong()
+                        .color(theme::text_primary()),
+                );
+            }
+            ui.label(
+                egui::RichText::new(ellipsize_str(&fan.detail, 130))
+                    .size(10.0)
+                    .color(theme::text_secondary()),
+            );
+            ui.add_space(6.0);
+        }
         // Mandatory dossier warning: visible in the control surface itself,
         // never hidden in a EULA. Rendered whenever manual modes exist —
         // which is always, because the user can click one right here.
@@ -1972,43 +2040,75 @@ impl ToolkitApp {
                     Mode::Max => strings.mode_max,
                 };
                 let current = self.store.config.hardware.fan_for(power_mode);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        egui::RichText::new(mode_name)
-                            .size(11.0)
-                            .color(theme::text_secondary()),
-                    );
-                    for (fan_mode, label) in fan_modes {
-                        if ui
-                            .selectable_label(fan_mode_same_variant(current, fan_mode), label)
-                            .clicked()
-                            && !fan_mode_same_variant(current, fan_mode)
-                        {
-                            self.settings_actions.push(SettingsAction::SetFanMode(power_mode, fan_mode));
-                        }
+                // Round-14 redesign: one disciplined row per power mode —
+                // fixed-width label column, uniform dropdown — replaces the
+                // wrapped pill cloud that read as visual noise. The seeds
+                // for the advanced shapes are unchanged.
+                let custom_seed = crate::config::FanModeConfig::Custom {
+                    low_temp_c: 50,
+                    low_duty_raw: 38,
+                    high_temp_c: 75,
+                    high_duty_raw: 74,
+                };
+                let manual_seed = crate::config::FanModeConfig::Manual { duty_raw: 46 };
+                let label_for = |fan_mode: crate::config::FanModeConfig| -> &'static str {
+                    if fan_mode_same_variant(fan_mode, crate::config::FanModeConfig::Auto) {
+                        strings.fan_mode_auto
+                    } else if fan_mode_same_variant(fan_mode, crate::config::FanModeConfig::Quiet) {
+                        strings.fan_mode_quiet
+                    } else if fan_mode_same_variant(fan_mode, crate::config::FanModeConfig::Balanced) {
+                        strings.fan_mode_balanced
+                    } else if fan_mode_same_variant(fan_mode, crate::config::FanModeConfig::Performance) {
+                        strings.fan_mode_performance
+                    } else if matches!(fan_mode, crate::config::FanModeConfig::Custom { .. }) {
+                        strings.fan_mode_custom
+                    } else {
+                        strings.fan_mode_manual
                     }
-                    // Advanced shapes round out the row: seeded from the
-                    // balanced preset anchors so the first editor open is a
-                    // sensible curve rather than an arbitrary one.
-                    let custom_seed = crate::config::FanModeConfig::Custom {
-                        low_temp_c: 50,
-                        low_duty_raw: 38,
-                        high_temp_c: 75,
-                        high_duty_raw: 74,
-                    };
-                    let manual_seed = crate::config::FanModeConfig::Manual { duty_raw: 46 };
-                    for (seed, label) in [
-                        (custom_seed, strings.fan_mode_custom),
-                        (manual_seed, strings.fan_mode_manual),
-                    ] {
-                        if ui
-                            .selectable_label(fan_mode_same_variant(current, seed), label)
-                            .clicked()
-                            && !fan_mode_same_variant(current, seed)
-                        {
-                            self.settings_actions.push(SettingsAction::SetFanMode(power_mode, seed));
-                        }
+                };
+                ui.horizontal(|ui| {
+                    let (label_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(64.0, 22.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().text(
+                        label_rect.left_center(),
+                        Align2::LEFT_CENTER,
+                        mode_name,
+                        FontId::proportional(12.0),
+                        theme::text_primary(),
+                    );
+                    let mut chosen = None;
+                    egui::ComboBox::from_id_salt(("fan-mode", power_mode.slug()))
+                        .selected_text(
+                            egui::RichText::new(label_for(current)).size(12.0),
+                        )
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for (fan_mode, label) in fan_modes {
+                                if ui
+                                    .selectable_label(fan_mode_same_variant(current, fan_mode), label)
+                                    .clicked()
+                                    && !fan_mode_same_variant(current, fan_mode)
+                                {
+                                    chosen = Some(fan_mode);
+                                }
+                            }
+                            for (seed, label) in [
+                                (custom_seed, strings.fan_mode_custom),
+                                (manual_seed, strings.fan_mode_manual),
+                            ] {
+                                if ui
+                                    .selectable_label(fan_mode_same_variant(current, seed), label)
+                                    .clicked()
+                                    && !fan_mode_same_variant(current, seed)
+                                {
+                                    chosen = Some(seed);
+                                }
+                            }
+                        });
+                    if let Some(fan_mode) = chosen {
+                        self.settings_actions.push(SettingsAction::SetFanMode(power_mode, fan_mode));
                     }
                 });
                 // Inline editors: the curve graph for Custom, the hold
@@ -2095,32 +2195,9 @@ impl ToolkitApp {
             };
             ui.label(egui::RichText::new(ellipsize_str(&text, 110)).size(10.5).color(color));
         }
-        // Live fan state from the snapshot: duty, rpm, control state detail.
+        // Supervised recovery
         if let Some(snapshot) = &self.hw_snapshot {
             let fan = &snapshot.fan;
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(duty) = fan.duty_raw {
-                parts.push(format!("{} {duty}/255", strings.panel_hw_fan_duty_label));
-            }
-            if let Some(rpm) = fan.rpm {
-                parts.push(format!("{rpm} {}", strings.unit_rpm));
-            }
-            if let Some(centic) = fan.temperature_centic {
-                parts.push(format!("{:.0}°C", centic as f32 / 100.0));
-            }
-            if !parts.is_empty() {
-                ui.label(
-                    egui::RichText::new(parts.join(" · "))
-                        .size(11.0)
-                        .color(theme::text_primary()),
-                );
-            }
-            ui.label(
-                egui::RichText::new(ellipsize_str(&fan.detail, 130))
-                    .size(10.0)
-                    .color(theme::text_secondary()),
-            );
-
             // Supervised recovery: visible only when foreign/unknown manual
             // ownership actually exists — a permanent button for a rare
             // recovery path would be clutter that invites curiosity clicks.
@@ -3253,30 +3330,30 @@ fn caption(ui: &mut egui::Ui, text: &str) {
     );
 }
 
-/// Highlighted honesty/warning box — the product's way of making non-obvious
-/// truths visible rather than hiding them in a README.
+/// Quiet honesty note — round-14 redesign. The round-13 amber box made every
+/// piece of documentation compete with the controls for attention; stacked
+/// boxes turned sections into manual pages. Tesla-service-mode restraint:
+/// truths are stated as calm dimmed lines, present but never shouting. The
+/// hairline leading rule keeps the note visually anchored to its section.
 fn note_box(ui: &mut egui::Ui, text: &str) {
     let width = ui.available_width();
     let galley = ui.painter().layout(
         text.to_owned(),
-        FontId::proportional(11.0),
-        theme::text_secondary(),
-        width - 20.0,
+        FontId::proportional(10.5),
+        theme::text_faint(),
+        width - 14.0,
     );
-    let height = galley.size().y + 14.0;
+    let height = galley.size().y + 6.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-    ui.painter().rect_filled(
-        rect,
-        7.0,
-        Color32::from_rgba_unmultiplied(218, 182, 84, 20),
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.min.x + 1.0, rect.min.y + 5.0),
+            Pos2::new(rect.min.x + 1.0, rect.min.y + height - 5.0),
+        ],
+        egui::Stroke::new(1.5, theme::text_faint().gamma_multiply(0.6)),
     );
-    ui.painter().rect_stroke(
-        rect.shrink(0.5),
-        7.0,
-        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(218, 182, 84, 70)),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().galley(Pos2::new(rect.min.x + 10.0, rect.min.y + 7.0), galley, theme::text_secondary());
+    ui.painter().galley(Pos2::new(rect.min.x + 9.0, rect.min.y + 3.0), galley, theme::text_faint());
+    ui.add_space(3.0);
 }
 
 /// Custom dark-theme checkbox consistent with the rest of the visual
