@@ -1548,3 +1548,14 @@ What shipped:
 Validation: isolated scratch-config instances, RU locale reviewed visually (dashboard lives at 1 Hz — CPU/frequency/temp/rpm observed changing across screenshots). Sleep chart degradation verified honest on a machine with sparse session data. 403/403 tests pass; linux target compiles clean.
 
 Design rule recorded: visuals must be instrumentation, not decoration — every pixel shows measured machine truth or honest absence (em-dash), nothing invented.
+
+## Round 15 phase 3 — keycaps and the live widget preview (2026-12-26)
+
+User confirmed continuation. Two more instrument surfaces in settings:
+
+1. **Hotkey bindings render as physical keycaps** — each spec token its own cap with lit top edge and shaded bottom edge, adjacent without plus signs because clustering itself reads as "pressed together". Unbound/invalid states keep the quiet text chip honestly. Validated visually with seeded bindings in the isolated scratch config.
+2. **Live widget preview embedded in the Widget section** — the real `show_widget` render path in a child ui, fed by the round-15 1 Hz live cache, actions deliberately dropped (mirror, not a second control surface). The display-item toggles now re-shape the preview on the very next frame — validated live: the watts toggle removed watts from the preview in the same click. Configuration surfaces show the thing being configured rather than describing it.
+
+Validation note: machine antivirus interferes with freshly compiled unsigned binaries in temp paths (fresh rustc output in /tmp was unreadable even for copying) — diagnostic experiments should compile into the target tree instead.
+
+403/403 tests pass. Version 0.17.0.

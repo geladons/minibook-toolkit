@@ -1524,15 +1524,25 @@ impl ToolkitApp {
                         Color32::from_rgb(235, 120, 90)
                     }
                 };
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(150.0, 22.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 5.0, theme::card_fill());
-                ui.painter().text(
-                    Pos2::new(rect.min.x + 8.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    display,
-                    FontId::proportional(11.0),
-                    color,
-                );
+                // Valid bindings render as physical keycaps — the visual
+                // language of what the fingers actually do. Unbound/invalid
+                // states keep the quiet text chip: there are no keys to draw.
+                if let crate::hotkeys::BindingState::Valid(spec) = state {
+                    let spec_string = spec.to_spec_string();
+                    let width = keycap_row_width(ui.painter(), &spec_string);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(150.0), 22.0), egui::Sense::hover());
+                    paint_keycap_row(ui.painter(), rect.min, &spec_string);
+                } else {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(150.0, 22.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 5.0, theme::card_fill());
+                    ui.painter().text(
+                        Pos2::new(rect.min.x + 8.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        display,
+                        FontId::proportional(11.0),
+                        color,
+                    );
+                }
 
                 // Win toggle: flips the win bit of the stored binding in
                 // place. Disabled when unbound — a modifier alone is never
@@ -1871,6 +1881,46 @@ impl ToolkitApp {
     fn render_settings_widget(&mut self, ui: &mut egui::Ui) {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_widget);
+
+        // Round-15 live widget preview: the real `show_widget` render path
+        // embedded read-only, fed by the same 1 Hz live cache as the
+        // machine dashboard. Display-item toggles below re-shape this
+        // preview on the very next frame — configuration surfaces should
+        // show the thing being configured, not describe it. Actions the
+        // replica produces are deliberately dropped: this is a mirror of
+        // the widget, not a second control surface for mode switching.
+        {
+            let live = crate::widget::WidgetLive {
+                battery: self.settings.as_ref().and_then(|state| state.live_battery),
+                cpu_percent: self.settings.as_ref().and_then(|state| state.live_cpu_percent),
+                cpu_mhz: self.settings.as_ref().and_then(|state| state.live_cpu_mhz),
+            };
+            let effective_mode = self.effective_mode;
+            let agent = self.store.config.agent_mode;
+            let keep = self.store.config.keep_screen_on;
+            let opacity = self.store.config.widget_opacity;
+            let display = self.store.config.display;
+            settings_card(ui, |ui| {
+                caption(ui, strings.settings_widget_preview);
+                ui.add_space(4.0);
+                let size = Vec2::new(crate::widget::WIDGET_SIZE[0], crate::widget::WIDGET_SIZE[1]);
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let mut preview_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                let _dropped_actions = crate::widget::show_widget(
+                    &mut preview_ui,
+                    effective_mode,
+                    agent,
+                    keep,
+                    None,
+                    false,
+                    "",
+                    strings,
+                    opacity,
+                    &live,
+                    display,
+                );
+            });
+        }
 
         settings_card(ui, |ui| {
         let mut visible = self.widget.visible;
@@ -2760,6 +2810,57 @@ impl ToolkitApp {
                 .color(theme::text_faint()),
         );
         });
+    }
+}
+
+/// Round-15 keycap row: a hotkey binding rendered as physical keys, not as
+/// the storage string "ctrl+alt+1". Each token gets its own keycap — a
+/// rounded cap with a lit top edge and shaded bottom edge, the physical-key
+/// depth cue — and the caps sit adjacent without plus signs because the
+/// clustering itself reads as "pressed together". Returns the width drawn
+/// so the row can allocate exactly once.
+fn keycap_row_width(painter: &egui::Painter, spec: &str) -> f32 {
+    let mut width = 0.0;
+    for token in spec.split('+') {
+        let label = keycap_label(token);
+        let galley = painter.layout_no_wrap(label.clone(), FontId::proportional(10.5), theme::text_primary());
+        width += (galley.size().x + 14.0).max(26.0) + 3.0;
+    }
+    width - 3.0
+}
+
+fn keycap_label(token: &str) -> String {
+    match token {
+        "ctrl" => "Ctrl".to_owned(),
+        "alt" => "Alt".to_owned(),
+        "shift" => "Shift".to_owned(),
+        "win" => "Win".to_owned(),
+        other => other.to_uppercase(),
+    }
+}
+
+fn paint_keycap_row(painter: &egui::Painter, top_left: Pos2, spec: &str) {
+    let mut x = top_left.x;
+    for token in spec.split('+') {
+        let label = keycap_label(token);
+        let font = FontId::proportional(10.5);
+        let galley = painter.layout_no_wrap(label, font.clone(), theme::text_primary());
+        let width = (galley.size().x + 14.0).max(26.0);
+        let rect = egui::Rect::from_min_size(Pos2::new(x, top_left.y), Vec2::new(width, 22.0));
+        // Cap body, then the depth cue: lit top edge, shaded bottom edge.
+        painter.rect_filled(rect, 4.5, Color32::from_rgb(46, 50, 62));
+        painter.hline(
+            rect.min.x + 3.0..=rect.max.x - 3.0,
+            rect.min.y + 0.75,
+            egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+        );
+        painter.hline(
+            rect.min.x + 3.0..=rect.max.x - 3.0,
+            rect.max.y - 0.75,
+            egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 90)),
+        );
+        painter.galley(rect.center() - galley.size() / 2.0, galley, theme::text_primary());
+        x += width + 3.0;
     }
 }
 
