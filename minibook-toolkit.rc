@@ -32,12 +32,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "MiniBook Toolkit open source project"
             VALUE "FileDescription",  "MiniBook Toolkit — Eco/Normal/Max power switching"
-            VALUE "FileVersion",      "0.13.0"
+            VALUE "FileVersion",      "0.14.0"
             VALUE "InternalName",     "minibook-toolkit"
             VALUE "LegalCopyright",   "MIT License — clean-room implementation"
             VALUE "OriginalFilename", "minibook-toolkit.exe"
             VALUE "ProductName",      "MiniBook Toolkit"
-            VALUE "ProductVersion",   "0.13.0"
+            VALUE "ProductVersion",   "0.14.0"
         END
     END
     BLOCK "VarFileInfo"
