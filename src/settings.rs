@@ -2710,7 +2710,7 @@ impl ToolkitApp {
         let _ = std::fs::create_dir_all(&job_dir);
         let job_path = job_dir.join("job.txt");
         crate::displayunlock::cleanup_job(&job_path);
-        if let Err(err) = crate::displayunlock::write_job_file(&job_path, operation, family) {
+        if let Err(err) = crate::displayunlock::write_job_file(&job_path, operation, family, family.wire()) {
             if let Some(state) = self.settings.as_mut() {
                 state.display_op_error = Some(err);
             }

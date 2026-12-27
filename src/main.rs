@@ -48,11 +48,10 @@ fn main() -> eframe::Result<()> {
                 std::process::exit(2);
             }
         };
-        let family = args
-            .get(3)
-            .and_then(|f| minibook_toolkit::edidgen::TimingFamily::parse(f))
+        let family_wire = args.get(3).cloned().unwrap_or_else(|| "exact".to_owned());
+        let family = minibook_toolkit::edidgen::TimingFamily::parse(&family_wire)
             .unwrap_or(minibook_toolkit::edidgen::TimingFamily::Exact);
-        std::process::exit(minibook_toolkit::displayunlock::ceremony_cli(op, family));
+        std::process::exit(minibook_toolkit::displayunlock::ceremony_cli(op, family, &family_wire));
     }
 
     // Round-11 rebrand migration is the very first filesystem touch of the
@@ -68,6 +67,26 @@ fn main() -> eframe::Result<()> {
     ) {
         minibook_toolkit::logging::log_line(&format!("rebrand migration: {migration}"));
     }
+    // Panic-to-log hook BEFORE anything can panic: the application is a
+    // windows-subsystem binary, so stderr goes nowhere and a panic is a
+    // silent death — the round-20 validation instance died exactly that
+    // way during a display mode reconfiguration, leaving no evidence.
+    // Every panic now lands in the log with location and payload.
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string payload".to_owned());
+        minibook_toolkit::logging::log_line(&format!(
+            "PANIC at {location}: {payload}"
+        ));
+    }));
     #[cfg(windows)]
     minibook_toolkit::wintray::start_foreground_tracking();
     minibook_toolkit::logging::log_line("MiniBook Toolkit starting");

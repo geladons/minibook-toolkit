@@ -160,6 +160,61 @@ pub fn cvt_reduced_blanking(h_active: u32, v_active: u32, refresh_hz: u32, rb2: 
     }
 }
 
+/// Factory-geometry scaling — the deep-digging family born in round 21.
+///
+/// The live displayconfig dump of the stock 50 Hz scanout exposed what no
+/// forum geometry knew: the VBT drives this panel with hblank 72 and an
+/// enormous vblank of 254 lines (totals 1272x2174, 138.267 MHz) — about
+/// 2.3 ms of vertical blanking per frame, NINE times what exact-reduced
+/// gives (30 lines) and four times what even CVT-RB2 gives (55). The
+/// panel TCON is slow; every community geometry starved it. The artifact
+/// difference between winning and losing units is TCON margin, nothing
+/// else.
+///
+/// Strategy: keep the factory blanking geometry pixel-exact and scale only
+/// the pixel clock with the target rate. Blanking time per frame shrinks
+/// mildly as the clock rises (1.95 ms at 60 Hz) but stays an order of
+/// magnitude above anything the forum families ever offered. The sync
+/// split is not recoverable from displayconfig, so the split inside the
+/// blanking is a sane conventional choice — eDP panels care about totals,
+/// not the porch position.
+pub fn factory_scaled_vblank(h_active: u32, v_active: u32, refresh_hz: u32, vblank: u32) -> Timing {
+    // Factory geometry as measured on the production machine at stock 50 Hz
+    // (round-21 live capture): totals 1272x2174 for the 1200x1920 raster.
+    let h_blank = 72u32;
+    let v_blank = vblank;
+    let h_total = (h_active + h_blank) as u64;
+    let v_total = (v_active + v_blank) as u64;
+    // EDID stores the pixel clock in 10 kHz units — round to the nearest
+    // representable value at construction time so the serialized timing
+    // scans at exactly the rate the math intended (the naive double
+    // truncation cost 6 kHz and a measurable refresh error on the way).
+    let exact_hz = h_total * v_total * refresh_hz as u64;
+    let units = (exact_hz + 5_000) / 10_000;
+    let clock_khz = (units * 10) as u32;
+    Timing {
+        pixel_clock_khz: clock_khz,
+        h_active,
+        h_blank,
+        v_active,
+        v_blank,
+        h_front_porch: 16,
+        h_sync: 32,
+        v_front_porch: 10,
+        v_sync: 10,
+    }
+}
+
+
+/// The canonical factory geometry — full 254-line vertical blanking,
+/// byte-faithful to what the VBT scans at stock. Round-21 live validation:
+/// the FIRST geometry ever to scan this losing unit clean at 60 Hz —
+/// proving the TCON-starvation theory — with residual flicker tracing to
+/// pixel-clock margin, which the parameterized variant sweeps.
+pub fn factory_scaled(h_active: u32, v_active: u32, refresh_hz: u32) -> Timing {
+    factory_scaled_vblank(h_active, v_active, refresh_hz, 254)
+}
+
 /// Serialize one timing into the 18-byte EDID detailed timing descriptor.
 ///
 /// Byte layout per the EDID 1.3 spec, cross-checked against the artifact:
@@ -225,7 +280,7 @@ pub const DUMMY_DESCRIPTOR: [u8; 18] = {
 /// override blob at the same length. None when the input is structurally
 /// unusable or the ladder leaves no room for the relocated original.
 pub fn patch_detailed_timings(original: &[u8], timings: &[Timing]) -> Option<Vec<u8>> {
-    if original.len() < 128 || timings.is_empty() || timings.len() > 3 {
+    if original.len() < 128 || timings.is_empty() || timings.len() > 4 {
         return None;
     }
     const HEADER: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
@@ -297,6 +352,7 @@ pub fn ladder_timings() -> Vec<Timing> {
 pub enum TimingFamily {
     Exact,
     Cvt,
+    FactoryScaled,
 }
 
 impl TimingFamily {
@@ -304,10 +360,15 @@ impl TimingFamily {
         match self {
             TimingFamily::Exact => "exact",
             TimingFamily::Cvt => "cvt",
+            TimingFamily::FactoryScaled => "factory",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
+        // "factory" and the sweep-suffixed "factoryNNN" wire forms.
+        if value == "factory" || parse_vblank_depth(value).is_some() {
+            return Some(TimingFamily::FactoryScaled);
+        }
         match value {
             "exact" => Some(TimingFamily::Exact),
             "cvt" => Some(TimingFamily::Cvt),
@@ -319,22 +380,52 @@ impl TimingFamily {
     pub fn other(self) -> Self {
         match self {
             TimingFamily::Exact => TimingFamily::Cvt,
-            TimingFamily::Cvt => TimingFamily::Exact,
+            TimingFamily::Cvt => TimingFamily::FactoryScaled,
+            TimingFamily::FactoryScaled => TimingFamily::Exact,
         }
     }
 }
 
+
+/// Parse the sweep suffix: "factory128" -> Some(128). Bare "factory" and
+/// anything else yield None — the canonical depth applies.
+pub fn parse_vblank_depth(value: &str) -> Option<u32> {
+    value
+        .strip_prefix("factory")
+        .filter(|rest| !rest.is_empty())
+        .and_then(|rest| rest.parse::<u32>().ok())
+        .filter(|depth| (32..=512).contains(depth))
+}
+
 pub fn ladder_timings_for_family(family: TimingFamily) -> Vec<Timing> {
-    match family {
-        TimingFamily::Exact => [60u32, 90]
+    ladder_timings_for_family_depth(family, None)
+}
+
+/// Depth-aware ladder: the factory family's vertical-blanking depth is the
+/// clock-margin tradeoff knob the round-21 sweep explores — 254 lines is
+/// the byte-faithful factory clone, smaller depths trade TCON frame time
+/// for a lower pixel clock. Non-factory families ignore the depth.
+pub fn ladder_timings_for_family_depth(family: TimingFamily, depth: Option<u32>) -> Vec<Timing> {
+    let vb = depth.unwrap_or(254);
+    let stock50 = factory_scaled_vblank(1200, 1920, 50, 254);
+    let custom: Vec<Timing> = match family {
+        TimingFamily::Exact => [60u32, 75, 90]
             .iter()
             .map(|rate| cru_exact_reduced(1200, 1920, *rate))
             .collect(),
         TimingFamily::Cvt => vec![
             cvt_reduced_blanking(1200, 1920, 60, true),
+            cvt_reduced_blanking(1200, 1920, 75, true),
             cvt_reduced_blanking(1200, 1920, 90, false),
         ],
-    }
+        TimingFamily::FactoryScaled => [60u32, 75, 90]
+            .iter()
+            .map(|rate| factory_scaled_vblank(1200, 1920, *rate, vb))
+            .collect(),
+    };
+    let mut ladder = vec![stock50];
+    ladder.extend(custom);
+    ladder
 }
 
 #[cfg(test)]
@@ -454,23 +545,30 @@ mod tests {
             0x00, 0x00, 0x00, 0x1a,
         ];
         original[54..72].copy_from_slice(&vga);
-        let patched = patch_detailed_timings(&original, &ladder_timings()).unwrap();
+        // A short ladder leaves slot space; the full production ladder
+        // fills all four slots and displaces the VGA fallback deliberately.
+        let short = vec![
+            factory_scaled(1200, 1920, 50),
+            factory_scaled(1200, 1920, 60),
+        ];
+        let patched = patch_detailed_timings(&original, &short).unwrap();
         // two ladder entries occupy slots 0-1; VGA lands in slot 2
         assert_eq!(&patched[54 + 2 * 18..54 + 3 * 18], &vga, "VGA relocated verbatim");
     }
 
     #[test]
-    fn patch_leads_with_60_and_carries_no_50hz_custom() {
-        // Load-bearing layout invariant: the ladder must never contain a
-        // 50 Hz exact-reduced timing — the panel does not sync to it, and
-        // its presence in EDID hijacks every 50 Hz request away from the
-        // working VBT mode. Round-18 measured this live: with a 50 Hz
-        // custom slot present, the system physically could not stay at 50.
+    fn patch_leads_with_factory50_and_never_carries_reduced_50hz() {
+        // Load-bearing layout invariant, round-21 design: slot 0 — the
+        // EDID preferred timing — is the factory-geometry 50 Hz clone, so
+        // the post-install auto-switch lands on a timing that scans by
+        // construction. And no slot may ever carry a REDUCED-geometry
+        // 50 Hz: round-18 measured live that the panel does not sync to
+        // it, and its presence hijacks every 50 Hz request.
         let mut original = [0u8; 128];
         original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
         let patched = patch_detailed_timings(&original, &ladder_timings()).unwrap();
         let clock_units = patched[54] as u32 | ((patched[55] as u32) << 8);
-        assert_eq!(clock_units * 10, cvt_reduced_blanking(1200, 1920, 60, true).pixel_clock_khz);
+        assert_eq!(clock_units * 10, factory_scaled(1200, 1920, 50).pixel_clock_khz);
         for slot in 0..4 {
             let base = 54 + slot * 18;
             let units = patched[base] as u32 | ((patched[base + 1] as u32) << 8);
@@ -483,11 +581,24 @@ mod tests {
     }
 
     #[test]
+    fn ladder_is_factory50_plus_three_custom_rates() {
+        // The full user-facing ladder: safe preferred plus the testable
+        // trio — the exact four slots the EDID base block carries.
+        let ladder = ladder_timings();
+        assert_eq!(ladder.len(), 4);
+        assert!((ladder[0].refresh_millihz() as i32 - 50_000).abs() <= 10);
+        let rates: Vec<u32> = ladder[1..].iter().map(|t| (t.refresh_millihz() + 500) / 1000).collect();
+        assert_eq!(rates, vec![60, 75, 90]);
+    }
+
+        #[test]
     fn patch_fills_remainder_with_dummy_descriptors() {
         let mut original = [0u8; 128];
         original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
-        // original slot0 empty -> no relocation; slots 3 must be dummy
-        let patched = patch_detailed_timings(&original, &ladder_timings()).unwrap();
+        // original slot0 empty -> no relocation; the trailing slot of a
+        // short ladder must be dummy-filled
+        let short = vec![factory_scaled(1200, 1920, 60)];
+        let patched = patch_detailed_timings(&original, &short).unwrap();
         let slot3 = &patched[54 + 3 * 18..54 + 4 * 18];
         assert_eq!(slot3[3], 0x10, "dummy descriptor tag");
         assert!(slot3.iter().take(3).all(|b| *b == 0));
