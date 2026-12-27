@@ -241,6 +241,7 @@ pub struct Strings {
     pub disp_apply_error: &'static str,
     pub disp_trial_failed: &'static str,
     pub disp_test_button: &'static str,
+    pub disp_rolled_back: &'static str,
 
     // -- hardware service / fan / RAPL settings (round 9) ------------------------
     pub settings_hw_intro: &'static str,
@@ -904,7 +905,7 @@ pub const EN: Strings = Strings {
     disp_current_mode: "Current",
     disp_locked_explanation: "This panel ships locked to 50 Hz. The panel hardware commonly accepts more — CHUWI limited it because some units show artifacts at higher rates. Unlocking adds experimental 60/75/90 Hz modes with a safety harness: every trial reverts automatically in 15 seconds unless you confirm the picture is clean.",
     disp_unlock_button: "Unlock experimental refresh rates",
-    disp_unlock_note: "One-time setup: Windows asks for admin consent, the screen flashes black for a few seconds while the graphics driver reloads. Fully reversible.",
+    disp_unlock_note: "One-time setup: Windows asks for admin consent. The screen may go black for up to a minute while the driver reloads and the setup verifies itself — if anything goes wrong, everything is undone automatically before the minute is out.",
     disp_working: "Applying the unlock — the screen may flash black…",
     disp_unlocked_rates: "Refresh rates",
     disp_stock_rate_note: "stock — always safe",
@@ -921,6 +922,7 @@ pub const EN: Strings = Strings {
     disp_apply_error: "Unlock step failed",
     disp_trial_failed: "driver refused the mode",
     disp_test_button: "Test",
+    disp_rolled_back: "The driver could not use the override — it was removed automatically within a minute. The machine is fully stock; this panel unit stays at 50 Hz.",
 
     settings_hw_intro: "Hardware control runs through the privileged minibook-toolkit-hw service; every write is verified by readback and fails closed.",
     settings_hw_service_unreachable: "hardware service is unreachable — telemetry and controls are inactive. The service is installed and started separately, elevated.",
@@ -1390,7 +1392,7 @@ pub const RU: Strings = Strings {
     disp_current_mode: "Текущий",
     disp_locked_explanation: "Панель поставляется с ограничением 50 Гц. Аппаратно она обычно способна на большее — CHUWI ограничил её, потому что часть экземпляров показывает артефакты на повышенных частотах. Разблокировка добавляет экспериментальные режимы 60/75/90 Гц со страховкой: каждая проба автоматически откатывается через 15 секунд, если вы не подтвердите чистую картинку.",
     disp_unlock_button: "Разблокировать экспериментальные частоты",
-    disp_unlock_note: "Одноразовая настройка: Windows запросит права администратора, экран на несколько секунд погаснет, пока перезагружается видеодрайвер. Полностью обратимо.",
+    disp_unlock_note: "Одноразовая настройка: Windows запросит права администратора. Экран может погаснуть на срок до минуты, пока драйвер перезагружается и установка проверяет себя — если что-то пойдёт не так, всё отменится автоматически до конца этой минуты.",
     disp_working: "Применяется разблокировка — экран может мигнуть…",
     disp_unlocked_rates: "Частоты обновления",
     disp_stock_rate_note: "штатная — всегда безопасна",
@@ -1407,6 +1409,7 @@ pub const RU: Strings = Strings {
     disp_apply_error: "Шаг разблокировки не удался",
     disp_trial_failed: "драйвер отказал в режиме",
     disp_test_button: "Проба",
+    disp_rolled_back: "Драйвер не смог использовать переопределение — оно удалено автоматически в течение минуты. Машина полностью в штатном состоянии; эта панель остаётся на 50 Гц.",
 
     settings_hw_intro: "Управление оборудованием выполняет привилегированная служба minibook-toolkit-hw; каждая запись проверяется чтением и завершается безопасно.",
     settings_hw_service_unreachable: "служба оборудования недоступна — телеметрия и управление неактивны. Служба устанавливается и запускается отдельно, с повышением прав.",

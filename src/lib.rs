@@ -10,6 +10,7 @@ pub mod edidgen;
 pub mod displayctl;
 pub mod refreshguard;
 pub mod displayunlock;
+pub mod displayguard;
 pub mod ecproto;
 pub mod ecrecon;
 pub mod energysaver;

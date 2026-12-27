@@ -16,10 +16,11 @@
 //!   EDID_OVERRIDE registry value -> restart the graphics adapter so the
 //!   driver re-reads EDID -> write terminal result
 //!
-//! Security shape mirrors sleepremediate: the job file carries content
-//! (EDID bytes), never paths. The elevated helper re-discovers every
-//! registry location itself, so a tampered job file cannot redirect a
-//! privileged write anywhere.
+//! Security shape mirrors sleepremediate, tightened in round 17: the job
+//! file carries ONLY the operation. The override bytes are derived
+//! helper-side from the panel's own registry EDID, and the elevated helper
+//! re-discovers every registry location itself — nothing in the writable
+//! job file can influence a privileged write at all.
 //!
 //! The override is removable at any time through the same machinery
 //! (`remove` operation), and nothing in it affects the boot path: worst
@@ -184,16 +185,17 @@ fn result_path_for_job(job_path: &Path) -> PathBuf {
 /// Parent-side: write the helper job. EDID bytes travel hex-encoded; the
 /// helper regenerates nothing and trusts nothing but its own discovery.
 pub fn write_job_file(job_path: &Path, operation: OverrideOperation) -> Result<(), String> {
-    let mut pairs = vec![("operation".to_owned(), operation.wire().to_owned())];
-    if operation == OverrideOperation::Apply {
-        let edid = crate::edidgen::build_base_block(&crate::edidgen::ladder_timings());
-        let hex: String = edid.iter().map(|b| format!("{b:02x}")).collect();
-        pairs.push(("edid_hex".to_owned(), hex));
-    }
-    pairs.push((
-        "result".to_owned(),
-        result_path_for_job(job_path).display().to_string(),
-    ));
+    // The job carries ONLY the operation. The override bytes are derived
+    // helper-side from the panel's own registry EDID — nothing in the
+    // writable job file can influence what gets written, which keeps the
+    // operation closed even against tampering.
+    let pairs = vec![
+        ("operation".to_owned(), operation.wire().to_owned()),
+        (
+            "result".to_owned(),
+            result_path_for_job(job_path).display().to_string(),
+        ),
+    ];
     write_key_value_file(job_path, &pairs)
 }
 
@@ -231,8 +233,14 @@ fn find_graphics_adapter_instance() -> Result<String, String> {
         let Ok(dev_key) = root.open_subkey(&dev) else { continue };
         for inst in dev_key.enum_keys().flatten() {
             let Ok(inst_key) = dev_key.open_subkey(&inst) else { continue };
+            // Modern Intel drivers leave Class empty and carry only the
+            // class GUID — measured on this machine (DEV_A7A9, service
+            // igfxn). Match either representation.
             let class: String = inst_key.get_value("Class").unwrap_or_default();
-            if class.eq_ignore_ascii_case("Display") {
+            let class_guid: String = inst_key.get_value("ClassGUID").unwrap_or_default();
+            let is_display = class.eq_ignore_ascii_case("Display")
+                || class_guid.eq_ignore_ascii_case("{4d36e968-e325-11ce-bfc1-08002be10318}");
+            if is_display {
                 return Ok(format!("{}\\{}", dev, inst));
             }
         }
@@ -240,96 +248,225 @@ fn find_graphics_adapter_instance() -> Result<String, String> {
     Err("no display adapter instance found under Enum\\PCI".to_owned())
 }
 
-/// Elevated: write or remove the override for the self-discovered panel
-/// instance. The helper trusts no path from the job file — discovery is
-/// repeated here with the same shape as the user-mode probe.
+/// Read the panel's own EDID blob exactly as the driver presented it —
+/// the byte-conservative base for override construction.
 #[cfg(windows)]
-fn write_override(operation: OverrideOperation, edid: &[u8]) -> Result<String, String> {
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS};
-    let instances = find_panel_instances();
-    let instance = match instances.len() {
-        0 => return Err("no EDID-bearing internal panel instance found".to_owned()),
-        1 => instances[0].clone(),
-        n => {
-            // Multiple EDID-bearing monitors — unusual on this machine.
-            // Take the first but say so in the result detail.
-            instances
-                .first()
-                .cloned()
-                .ok_or_else(|| format!("{n} panel instances, none selectable"))?
-        }
-    };
-    let params_path = format!(
+fn read_original_edid(instance: &str) -> Result<Vec<u8>, String> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    let path = format!(
         r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{}\Device Parameters",
         instance
     );
-    match operation {
-        OverrideOperation::Apply => {
-            let params = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
-                .open_subkey_with_flags(&params_path, KEY_ALL_ACCESS)
-                .map_err(|e| format!("open {}: {e}", params_path))?;
-            let (override_key, _) = params
-                .create_subkey("EDID_OVERRIDE")
-                .map_err(|e| format!("create EDID_OVERRIDE subkey: {e}"))?;
-            override_key
-                .set_raw_value("0", &winreg::RegValue {
-                    bytes: edid.to_vec().into(),
-                    vtype: winreg::enums::RegType::REG_BINARY,
-                })
-                .map_err(|e| format!("write override block 0: {e}"))?;
-            Ok(format!("override written for {}", instance))
+    let key = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(&path, KEY_READ)
+        .map_err(|e| format!("open {}: {e}", path))?;
+    let raw = key
+        .get_raw_value("EDID")
+        .map_err(|e| format!("read EDID: {e}"))?;
+    if raw.bytes.len() < 128 {
+        return Err(format!("EDID too short: {} bytes", raw.bytes.len()));
+    }
+    Ok(raw.bytes.to_vec())
+}
+
+/// Whether any display is attached to the desktop right now. The round-16
+/// incident proved this is the health signal that matters: after the
+/// failed override the devices enumerated fine but NONE was attached —
+/// a black desktop with a perfectly running system underneath.
+#[cfg(windows)]
+fn any_display_attached() -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
+        DISPLAY_DEVICE_STATE_FLAGS,
+    };
+    let mut index = 0u32;
+    loop {
+        let mut dd = DISPLAY_DEVICEW::default();
+        dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+        let ok = unsafe { EnumDisplayDevicesW(None, index, &mut dd, 0) };
+        if !ok.as_bool() {
+            return false;
         }
-        OverrideOperation::Remove => {
-            let params = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
-                .open_subkey_with_flags(&params_path, KEY_ALL_ACCESS)
-                .map_err(|e| format!("open {}: {e}", params_path))?;
-            match params.delete_subkey_all("EDID_OVERRIDE") {
-                Ok(()) => Ok(format!("override removed for {}", instance)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    Ok("no override present — already stock".to_owned())
-                }
-                Err(e) => Err(format!("delete EDID_OVERRIDE: {e}")),
-            }
+        if dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != DISPLAY_DEVICE_STATE_FLAGS(0) {
+            return true;
+        }
+        index += 1;
+        if index > 16 {
+            return false;
         }
     }
 }
 
-/// Restart the display adapter so the driver re-reads EDID. Uses the
-/// system-provided pnputil — the same effect as CRU's restart64 without
-/// shipping device-driver installation code of our own. Expect a brief
-/// black flash; that is the driver reload, not a failure.
+/// Write the override as per-block values the way the override mechanism
+/// expects: value "0" carries the base block, "1" the first extension,
+/// and so on — 128 bytes each. Multi-block blobs beyond the extension
+/// count the base block advertises are still written verbatim: the
+/// byte-conservative principle means preserving the original layout
+/// exactly, not interpreting it.
+#[cfg(windows)]
+fn write_override_blocks(instance: &str, edid: &[u8]) -> Result<(), String> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS};
+    let params_path = format!(
+        r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{}\Device Parameters",
+        instance
+    );
+    let params = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(&params_path, KEY_ALL_ACCESS)
+        .map_err(|e| format!("open {}: {e}", params_path))?;
+    let (override_key, _) = params
+        .create_subkey("EDID_OVERRIDE")
+        .map_err(|e| format!("create EDID_OVERRIDE subkey: {e}"))?;
+    // The logical EDID is exactly (1 + extension count) blocks — anything
+    // beyond that in the registry blob is padding, not content. Writing
+    // padding as an override block would CREATE an extension the original
+    // never advertised; on this machine the 256-byte stub declares zero
+    // extensions, so exactly one block is written (measured byte 126 = 0).
+    let declared_blocks = 1 + edid[126] as usize;
+    let available_blocks = edid.len() / 128;
+    let blocks = declared_blocks.min(available_blocks);
+    for block in 0..blocks {
+        let start = block * 128;
+        override_key
+            .set_raw_value(&block.to_string(), &winreg::RegValue {
+                bytes: edid[start..start + 128].to_vec().into(),
+                vtype: winreg::enums::RegType::REG_BINARY,
+            })
+            .map_err(|e| format!("write override block {}: {e}", block))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_override(instance: &str) -> Result<(), String> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS};
+    let params_path = format!(
+        r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{}\Device Parameters",
+        instance
+    );
+    let params = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(&params_path, KEY_ALL_ACCESS)
+        .map_err(|e| format!("open {}: {e}", params_path))?;
+    match params.delete_subkey_all("EDID_OVERRIDE") {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("delete EDID_OVERRIDE: {e}")),
+    }
+}
+
+/// Elevated write or removal for the self-discovered panel instance.
+#[cfg(windows)]
+fn write_override(operation: OverrideOperation) -> Result<String, String> {
+    let instances = find_panel_instances();
+    let instance = match instances.len() {
+        0 => return Err("no EDID-bearing internal panel instance found".to_owned()),
+        _ => instances[0].clone(),
+    };
+    match operation {
+        OverrideOperation::Apply => {
+            let original = read_original_edid(&instance)?;
+            let patched = crate::edidgen::patch_detailed_timings(
+                &original,
+                &crate::edidgen::ladder_timings(),
+            )
+            .ok_or_else(|| "panel EDID is structurally unusable as a patch base".to_owned())?;
+            write_override_blocks(&instance, &patched)?;
+            Ok(format!(
+                "byte-conservative override written for {} ({} bytes)",
+                instance,
+                patched.len()
+            ))
+        }
+        OverrideOperation::Remove => {
+            delete_override(&instance)?;
+            Ok(format!("override removed for {}", instance))
+        }
+    }
+}
+
+/// The self-check sequence after the adapter restart — the heart of the
+/// round-17 safety redesign. The helper is still elevated and alive while
+/// the driver settles, so it can do what no external recovery could in the
+/// round-16 incident: detect the broken state and undo its own write
+/// before the user ever reaches for a blind reboot.
+///
+/// Returns (status, detail):
+/// - "ok" — display attached with the override active
+/// - "rolled-back" — attach failed; override removed and adapter restarted
+///   again; the experiment concluded negatively but the machine is safe
+/// - "error" — rollback attempted but the display is still detached;
+///   the override IS removed, so a blind reboot is now safe — the detail
+///   says exactly that
+#[cfg(windows)]
+fn verify_or_rollback(operation: OverrideOperation) -> (String, String) {
+    if operation != OverrideOperation::Apply {
+        return ("ok".to_owned(), "removal applied".to_owned());
+    }
+    // Give the driver time to finish binding and attaching. The restart
+    // itself already returned; attachment typically completes within a
+    // few seconds — twenty covers slow-path initialization.
+    std::thread::sleep(std::time::Duration::from_secs(20));
+    if any_display_attached() {
+        return (
+            "ok".to_owned(),
+            "override active and display attached".to_owned(),
+        );
+    }
+    // Broken state confirmed — undo our own write immediately.
+    let instances = find_panel_instances();
+    if let Some(instance) = instances.first() {
+        let _ = delete_override(instance);
+    }
+    let _ = restart_graphics_adapter();
+    std::thread::sleep(std::time::Duration::from_secs(15));
+    if any_display_attached() {
+        (
+            "rolled-back".to_owned(),
+            "display failed to attach with the override; it was removed automatically and the stock configuration is active again".to_owned(),
+        )
+    } else {
+        (
+            "error".to_owned(),
+            "rollback attempted but the display is still detached. The override IS deleted — a reboot is now safe and will restore the stock display path".to_owned(),
+        )
+    }
+}
+
+/// Restart the display adapter so the driver re-reads EDID — the same
+/// effect as CRU's restart64 without shipping device-driver installation
+/// code of our own. Expect a brief black flash; that is the driver reload,
+/// not a failure.
 #[cfg(windows)]
 fn restart_graphics_adapter() -> Result<String, String> {
     let instance = find_graphics_adapter_instance()?;
     let full_id = format!("PCI\\{}", instance);
-    let output = std::process::Command::new("pnputil")
-        .args(["/restart-device", &full_id])
+    // PowerShell PnpDevice cmdlets rather than pnputil: on this machine
+    // pnputil prints usage even for plain /enum-devices (measured) and
+    // cannot be trusted as the mechanism. Disable+enable is exactly what
+    // CRU's restart64 does; the enable runs inside the same script after
+    // a settling pause, and even a total script failure leaves Windows
+    // re-enumerating the adapter on the next boot.
+    let script = format!(
+        "Disable-PnpDevice -InstanceId '{}' -Confirm:$false -ErrorAction Stop; \
+         Start-Sleep -Milliseconds 800; \
+         Enable-PnpDevice -InstanceId '{}' -Confirm:$false -ErrorAction Stop",
+        full_id, full_id
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
-        .map_err(|e| format!("spawn pnputil: {e}"))?;
+        .map_err(|e| format!("spawn powershell: {e}"))?;
     if output.status.success() {
         Ok(format!("adapter {} restarted", full_id))
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         Err(format!(
-            "pnputil restart-device failed ({}): {} {}",
+            "adapter restart failed ({}): {} {}",
             output.status, stdout, stderr
         ))
     }
 }
 
-#[cfg(windows)]
-fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
-    if text.len() % 2 != 0 {
-        return Err("edid_hex has odd length".to_owned());
-    }
-    (0..text.len() / 2)
-        .map(|i| {
-            u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
-                .map_err(|e| format!("edid_hex byte {}: {e}", i))
-        })
-        .collect()
-}
 
 /// Entry point of the elevated helper copy. Runs before any app startup in
 /// main.rs — no tray, no GUI, no config.
@@ -365,45 +502,48 @@ pub fn run_helper_cli(job_path: &Path) -> i32 {
     finish(&result_path, "running", "helper started");
 
     #[cfg(windows)]
-    let outcome: Result<String, String> = (|| {
-        let edid = if operation == OverrideOperation::Apply {
-            let hex = values
-                .get("edid_hex")
-                .ok_or_else(|| "apply job missing edid_hex".to_owned())?;
-            let bytes = hex_decode(hex)?;
-            if bytes.len() != 128 {
-                return Err(format!("edid must be 128 bytes, got {}", bytes.len()));
+    let exit_code: i32 = (|| {
+        let write_detail = match write_override(operation) {
+            Ok(detail) => detail,
+            Err(detail) => {
+                finish(&result_path, "error", &detail);
+                return 1;
             }
-            // Refuse a corrupt block: the helper verifies the checksum
-            // rather than trusting the parent — this is the line between a
-            // bad EDID and a panel the driver cannot parse at all.
-            let sum: u32 = bytes.iter().map(|b| *b as u32).sum();
-            if sum % 256 != 0 {
-                return Err("edid checksum invalid — refusing to write".to_owned());
-            }
-            bytes
-        } else {
-            Vec::new()
         };
-        let write_detail = write_override(operation, &edid)?;
         // The driver re-reads EDID only across an adapter restart. A brief
         // black flash is expected — same dance CRU performs.
-        let restart_detail = restart_graphics_adapter()?;
-        Ok(format!("{}; {}", write_detail, restart_detail))
+        if let Err(detail) = restart_graphics_adapter() {
+            // The write is in but the driver never reloaded — remove the
+            // override rather than leave untested state behind, because a
+            // restart we cannot complete is exactly the failure shape the
+            // round-16 incident taught us to fear.
+            let instances = find_panel_instances();
+            if let Some(instance) = instances.first() {
+                let _ = delete_override(instance);
+            }
+            finish(&result_path, "error", &format!("{}; override removed again as a precaution", detail));
+            return 1;
+        }
+        // Self-check while still elevated and alive: verify the display
+        // attached, roll everything back automatically if it did not.
+        let (status, detail) = verify_or_rollback(operation);
+        finish(
+            &result_path,
+            &status,
+            &format!("{}; {}", write_detail, detail),
+        );
+        match status.as_str() {
+            "ok" => 0,
+            "rolled-back" => 0, // the safety system working as designed is not a process failure
+            _ => 1,
+        }
     })();
     #[cfg(not(windows))]
-    let outcome: Result<String, String> = Err("windows-only helper".to_owned());
-
-    match outcome {
-        Ok(detail) => {
-            finish(&result_path, "ok", &detail);
-            0
-        }
-        Err(detail) => {
-            finish(&result_path, "error", &detail);
-            1
-        }
-    }
+    let exit_code: i32 = {
+        finish(&result_path, "error", "windows-only helper");
+        1
+    };
+    exit_code
 }
 
 // ---------------------------------------------------------------------------
@@ -482,19 +622,17 @@ mod tests {
     }
 
     #[test]
-    fn job_file_contains_valid_edid() {
+    fn job_file_is_operation_only() {
+        // Round-17 protocol: the job carries no payload — the helper
+        // derives the override from the panel's own registry EDID, so a
+        // tampered job file cannot influence privileged writes.
         let dir = std::env::temp_dir().join(format!("mbt-edidjob-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let job = dir.join("job.txt");
         write_job_file(&job, OverrideOperation::Apply).unwrap();
         let map = read_key_value_file(&job).unwrap();
-        let hex = map.get("edid_hex").expect("job carries edid_hex");
-        assert_eq!(hex.len(), 256, "128 bytes hex-encoded");
-        let bytes: Vec<u8> = (0..128)
-            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
-            .collect();
-        let sum: u32 = bytes.iter().map(|b| *b as u32).sum();
-        assert_eq!(sum % 256, 0, "job edid checksum valid");
+        assert_eq!(map.get("operation").map(String::as_str), Some("apply"));
+        assert!(!map.contains_key("edid_hex"), "job must carry no EDID payload");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

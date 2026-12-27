@@ -169,6 +169,50 @@ pub fn build_base_block(timings: &[Timing]) -> [u8; 128] {
     edid
 }
 
+/// Byte-conservative override construction — the lesson of round 16's
+/// black-screen incident. The synthetic base block parsed correctly yet the
+/// Intel driver could not attach the panel across a driver restart or boot:
+/// EDID overrides are read at every driver init, and the driver's panel
+/// integration depends on bytes a synthetic block does not carry.
+///
+/// The proven-working method (what CRU does) is the opposite: take the
+/// monitor's own EDID bytes verbatim and rewrite ONLY the detailed timing
+/// descriptor slots. Everything else — header, vendor fields, chromaticity,
+/// feature bits, extension bytes — stays byte-identical, so whatever the
+/// driver depends on is preserved whether or not we understand it.
+///
+/// `original` is the registry EDID blob exactly as read (128 or 256 bytes
+/// on this machine). Returns the full override blob at the same length.
+/// Returns None when the input is structurally unusable.
+pub fn patch_detailed_timings(original: &[u8], timings: &[Timing]) -> Option<Vec<u8>> {
+    if original.len() < 128 || timings.is_empty() || timings.len() > 4 {
+        return None;
+    }
+    // Verify the original is an EDID at all: fixed 8-byte header.
+    const HEADER: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+    if original[..8] != HEADER {
+        return None;
+    }
+    let mut out = original.to_vec();
+    // Rewrite the detailed timing slots at bytes 54..126 — four 18-byte
+    // descriptors. Slots beyond the ladder are zeroed (a zeroed slot is
+    // defined as unused by the standard, never as a phantom mode).
+    for slot in 0..4 {
+        let base = 54 + slot * 18;
+        if let Some(timing) = timings.get(slot) {
+            write_dtd(timing, &mut out[base..base + 18]);
+        } else {
+            out[base..base + 18].fill(0);
+        }
+    }
+    // Recompute the base-block checksum; extension bytes are untouched, so
+    // their checksums remain valid by construction.
+    out[127] = 0;
+    let sum: u32 = out[..127].iter().map(|b| *b as u32).sum();
+    out[127] = ((256 - (sum % 256)) % 256) as u8;
+    Some(out)
+}
+
 /// The canonical ladder for this panel: stock 50 plus experimental
 /// 60/75/90, all at native portrait geometry.
 pub fn ladder_timings() -> Vec<Timing> {
@@ -225,6 +269,39 @@ mod tests {
         let clock_units = edid[54] as u32 | ((edid[55] as u32) << 8);
         let khz = clock_units * 10;
         assert_eq!(khz, timings[0].pixel_clock_khz);
+    }
+
+    #[test]
+    fn patch_preserves_everything_except_timing_slots() {
+        // Construct a fake original with distinctive bytes everywhere, then
+        // verify only bytes 54..126 changed and the checksum is valid.
+        let mut original = [0xABu8; 256];
+        original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        let patched = patch_detailed_timings(&original, &ladder_timings()).unwrap();
+        assert_eq!(patched.len(), 256);
+        for i in 0..54 {
+            assert_eq!(patched[i], original[i], "byte {} must be preserved", i);
+        }
+        for i in 128..256 {
+            assert_eq!(patched[i], original[i], "extension byte {} preserved", i);
+        }
+        let sum: u32 = patched[..128].iter().map(|b| *b as u32).sum();
+        assert_eq!(sum % 256, 0, "patched base checksum valid");
+    }
+
+    #[test]
+    fn patch_first_slot_is_stock_50() {
+        let mut original = [0u8; 128];
+        original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        let patched = patch_detailed_timings(&original, &ladder_timings()).unwrap();
+        let clock_units = patched[54] as u32 | ((patched[55] as u32) << 8);
+        assert_eq!(clock_units * 10, exact_reduced(1200, 1920, 50).pixel_clock_khz);
+    }
+
+    #[test]
+    fn patch_rejects_non_edid_input() {
+        assert!(patch_detailed_timings(&[0u8; 128], &ladder_timings()).is_none());
+        assert!(patch_detailed_timings(&[0u8; 64], &ladder_timings()).is_none());
     }
 
     #[test]

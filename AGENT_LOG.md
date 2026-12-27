@@ -1594,3 +1594,63 @@ User request: unlock the internal panel's 50 Hz cap with optional 60/75/90 Hz mo
 - Bug class not present but worth noting: trial confirmation writes the registry ONLY in `keep_display_trial`; there is no other persist call in the feature.
 
 Status: 411/411 tests pass. Everything validatable without visual panel contact is validated. Remaining — the live ceremony with the user present: elevated override apply (one UAC, screen flash) then the 60/75/90 trial ladder. NOT done autonomously by design: the user's fear scenario is a non-recoverable visual state, and the validation itself is the dangerous moment.
+
+---
+
+## Round 16 postmortem and round 17 redesign — the black-screen incident
+
+**What happened (round 16, validation ceremony).** The first live EDID-override
+test wrote a fully synthetic 128-byte EDID (built from scratch per spec) and
+restarted the Intel graphics adapter. The driver read the override — the
+timings decoded exactly as computed — but failed to attach any display to the
+desktop. The machine went black and STAYED black across reboots, because an
+EDID override is persistent state the driver consumes at every boot. Recovery
+took hours and required Safe Mode: deleting the override plus the stale
+topology keys under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`.
+
+**Root causes, honestly assessed.**
+1. The advertised safety guarantee ("a reboot always restores stock") was
+   false by construction: it held for the volatile mode-trial layer but was
+   carelessly extended to the persistent override layer.
+2. The rollback mechanism depended on the very display path the override can
+   break — a circular dependency.
+3. The EDID was synthesized from scratch rather than byte-conservatively
+   patched from the panel's own registry EDID. Vendor/product identity,
+   extension layout and every untouched byte differ from what the driver's
+   integration expects. (The override format detail: the stock registry blob
+   is 256 bytes but declares zero extension blocks at byte 126 — the second
+   half is padding, and writing it as an override block would CREATE an
+   extension the original never advertised.)
+
+**Round 17 redesign — three layers.**
+1. **Byte-conservative patching** (`edidgen::patch_detailed_timings`): copy
+   the original EDID verbatim, replace only the four detailed-timing slots
+   with the ladder (50/60/75/90 Hz, CVT-RB, totals 1360x1950), fix the
+   checksum. The elevated helper derives the bytes itself from the panel's
+   registry EDID — the job file carries only the operation, so nothing
+   user-writable influences the privileged write.
+2. **Self-verifying elevated helper** (`displayunlock::verify_or_rollback`):
+   the helper is still elevated and alive after the adapter restart. It waits
+   for the driver to settle, checks the incident-proven health signal (any
+   display ATTACHED to the desktop, not merely enumerated), and on failure
+   deletes its own override and restarts the adapter again — within the same
+   minute, no user action, no working screen required. Terminal states:
+   ok / rolled-back / error; rolled-back is reported as the negative
+   experiment outcome it is, not a failure.
+3. **Boot-layer dead-man's switch** (`displayguard`, wired into the hardware
+   service): after a settling delay at every boot, if an override exists AND
+   no display is attached, the service (SYSTEM, no GUI dependency) removes
+   the override and restarts the adapter. The rule needs no confirmation
+   flags: there is no legitimate reason to keep an override under whose
+   presence the machine cannot show anything. A false positive costs one
+   re-apply; a false negative costs the user's Safe Mode nightmare. The
+   asymmetry is intentional.
+
+**CRU evaluation.** CRU has no CLI (author-confirmed), so driving CRU.exe is
+impossible; its recovery model is pressing F8 blindly within 15 seconds, and
+even CRU users resort to scheduled tasks against boot-time black screens. The
+byte-conservative method is adopted; the safety net is built strictly better.
+
+**Status:** implementation complete, 414/414 tests green, linux target clean.
+Validation ceremony pending — requires the production hardware service to
+carry displayguard before any reboot-adjacent test.

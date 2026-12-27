@@ -2743,17 +2743,21 @@ impl ToolkitApp {
             return false;
         };
         let terminal = crate::displayunlock::read_result(&job_path)
-            .filter(|r| r.status == "ok" || r.status == "error");
+            .filter(|r| r.status == "ok" || r.status == "error" || r.status == "rolled-back");
         if let Some(result) = terminal {
-            let failed = result.status != "ok";
             let apply_error_label = crate::i18n::strings(self.lang).disp_apply_error;
+            let rolled_back_label = crate::i18n::strings(self.lang).disp_rolled_back;
             if let Some(state) = self.settings.as_mut() {
                 state.display_op = None;
-                if failed {
-                    state.display_op_error =
-                        Some(format!("{}: {}", apply_error_label, result.detail));
-                } else {
-                    state.display_op_error = None;
+                match result.status.as_str() {
+                    "ok" => state.display_op_error = None,
+                    // The safety system concluding the experiment negatively
+                    // is information, not failure — shown as its own message.
+                    "rolled-back" => state.display_op_error = Some(rolled_back_label.to_owned()),
+                    _ => {
+                        state.display_op_error =
+                            Some(format!("{}: {}", apply_error_label, result.detail))
+                    }
                 }
             }
             crate::displayunlock::cleanup_job(&job_path);
