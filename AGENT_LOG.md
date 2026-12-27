@@ -1782,3 +1782,53 @@ likely recovers on its own by morning.
 4. Cleanup big items still pending user approval: powermode-r11 9.5GB,
    downloads 2.9GB, gta5-hang.dmp 3GB.
 5. Validation instance needs relaunch if UI trials continue.
+
+## Round 22 (2026-12-27) — MIPI-DSI discovery pivot + driver confounder + gfxhealth feature
+
+### Hardware truth established (was: assumed eDP panel)
+- U300 internal panel is firmware-driven MIPI-DSI class: synthetic placeholder EDID
+  (MS_0000, year 2002, no real detailed timings), outputTech generic-internal.
+  Stock timings come from VBT/driver, not EDID.
+- ishad0w/minibookx-ctl independently confirms: same panel on their U300, stock
+  timing byte-identical (138267 kHz, totals 1272x2174, 50 Hz), their working
+  60 Hz IS our factory-scaled geometry (165920 kHz same totals). Their verdict:
+  70+ Hz corrupts physical output. Matches our measured pixel-clock ceiling
+  ~165-170 MHz exactly (60 clean-ish, 75 artifacts+doubling, 90 severe).
+- DSI link readiness race documented (2500us LINK_READY window) — failed init
+  persists until panel reinitialization. Mechanism for startup corruption even
+  on stock machines.
+
+### THE DRIVER CONFOUNDER — critical investigation fact
+setupapi.dev.log archaeology: graphics driver 32.0.101.6987 (machine's working
+version) was UNSTAGED 2026-12-26 17:02 when Windows Update installed
+32.0.101.7095 — HOURS before the experiment session began. The persistent
+flicker may be driver-caused (CHUWI forum documents exactly this: generic WU
+drivers break the customized panel init) rather than panel damage. Morning
+clean state on the same driver nuances but does not refute: the driver may
+mishandle recovery from marginal panel states specifically.
+CHUWI forum, verbatim: the ODM customized the Intel driver to work around a
+hardware compatibility issue with this screen; generic drivers break the display.
+Intel's own download page warns: generic drivers overwrite handpicked OEM
+customizations.
+
+### Protective actions executed (dev machine)
+- Driver backup exported: driver-backup\oem98.inf (pnputil)
+- Windows Update driver replacement blocked: ExcludeWUDriversInQualityUpdate=1
+- swap harness + runbook prepared (driver-candidates\RUNBOOK.md)
+- 6987 download hunt: intel downloadmirror now signed-url only (403);
+  MS Update Catalog has the exact entry (update id b9a00ef1-b376-4287-9c5c-
+  3d3bf429a8d9) but download dialog needs a browser session — user-side step.
+
+### Product feature — gfxhealth (committed)
+New module src/gfxhealth.rs + first card on the devices settings page:
+driver facts/build age, WU-replacement protection state, panel risk class
+(MS_0000 detection reuses displayunlock::active_panel_instance), hedged risk
+verdict, education + guidance in en/ru. 12 unit tests, cached per scan arrival.
+DEFFERED deliberately: one-click WU-block toggle through the remediation
+pipeline (mechanical but ~2h security-sensitive integration; machine already
+protected) and driver-backup/export automation.
+
+### Open experiment agenda (user-dependent, zero-risk-first)
+1. BIOS-phase observation: flicker before Windows loads? (driver vs panel split)
+2. Driver swap test 6987 per RUNBOOK.md when stationary
+3. Overnight power-off — latch vs permanent final discriminator
