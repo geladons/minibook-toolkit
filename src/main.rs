@@ -49,9 +49,11 @@ fn main() -> eframe::Result<()> {
             }
         };
         let family_wire = args.get(3).cloned().unwrap_or_else(|| "exact".to_owned());
-        let family = minibook_toolkit::edidgen::TimingFamily::parse(&family_wire)
-            .unwrap_or(minibook_toolkit::edidgen::TimingFamily::Exact);
-        std::process::exit(minibook_toolkit::displayunlock::ceremony_cli(op, family, &family_wire));
+        // Parsing here is validation-only: unknown family spellings fall back
+        // to exact rather than failing the ceremony, matching pre-round-21
+        // behavior; the helper re-parses the wire string itself.
+        let _ = minibook_toolkit::edidgen::TimingFamily::parse(&family_wire);
+        std::process::exit(minibook_toolkit::displayunlock::ceremony_cli(op, &family_wire));
     }
 
     // Round-11 rebrand migration is the very first filesystem touch of the

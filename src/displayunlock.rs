@@ -301,7 +301,6 @@ fn result_path_for_job(job_path: &Path) -> PathBuf {
 pub fn write_job_file(
     job_path: &Path,
     operation: OverrideOperation,
-    family: crate::edidgen::TimingFamily,
     family_wire: &str,
 ) -> Result<(), String> {
     // The job carries ONLY the operation and the timing family — both
@@ -774,11 +773,11 @@ pub fn launch_elevated_helper(job_path: &Path) -> Result<(), String> {
 /// launch the elevated helper, poll and print the terminal result. Lives
 /// here rather than in an example because the launch uses current_exe —
 /// correctness by construction, no hand-replicated protocol details.
-pub fn ceremony_cli(operation: OverrideOperation, family: crate::edidgen::TimingFamily, family_wire: &str) -> i32 {
+pub fn ceremony_cli(operation: OverrideOperation, family_wire: &str) -> i32 {
     let job_path = std::env::temp_dir().join("mbt-unlock-job.txt");
     cleanup_job(&job_path);
     let _ = std::fs::remove_file(job_path.with_extension("log"));
-    if let Err(e) = write_job_file(&job_path, operation, family, family_wire) {
+    if let Err(e) = write_job_file(&job_path, operation, family_wire) {
         eprintln!("write job: {e}");
         return 1;
     }
@@ -863,7 +862,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mbt-edidjob-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let job = dir.join("job.txt");
-        write_job_file(&job, OverrideOperation::Apply, crate::edidgen::TimingFamily::Exact).unwrap();
+        write_job_file(&job, OverrideOperation::Apply, crate::edidgen::TimingFamily::Exact.wire()).unwrap();
         let map = read_key_value_file(&job).unwrap();
         assert_eq!(map.get("operation").map(String::as_str), Some("apply"));
         assert!(!map.contains_key("edid_hex"), "job must carry no EDID payload");

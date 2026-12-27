@@ -388,6 +388,10 @@ pub struct ToolkitApp {
     // -- round-10 driver hub state ----------------------------------------------
     /// Immutable device scan snapshot; replaced wholesale on rescan/enrich.
     pub(crate) device_scan: Option<crate::devhealth::DeviceScan>,
+    /// Graphics-driver/panel health verdict derived from the scan. Computed
+    /// once per scan arrival — the analysis touches the registry and must
+    /// never run per-frame.
+    pub(crate) gfx_report: Option<crate::gfxhealth::GfxHealthReport>,
     pub(crate) device_scan_error: Option<String>,
     pub(crate) device_scan_loading: bool,
     pub(crate) device_export_in_progress: bool,
@@ -711,6 +715,7 @@ impl ToolkitApp {
             hw_recovery_result: None,
             hw_recovery_armed_until: None,
             device_scan: None,
+            gfx_report: None,
             device_scan_error: None,
             device_scan_loading: false,
             device_export_in_progress: false,
@@ -2490,6 +2495,7 @@ impl ToolkitApp {
             BackendEvent::DeviceScanFinished { result } => {
                 match result {
                     Ok(scan) => {
+                        self.gfx_report = Some(crate::gfxhealth::analyze_live(&scan));
                         self.device_scan = Some(scan);
                         self.device_scan_error = None;
                     }
@@ -2502,6 +2508,7 @@ impl ToolkitApp {
             }
             BackendEvent::DeviceEnrichFinished { scan } => {
                 self.device_scan_loading = false;
+                self.gfx_report = Some(crate::gfxhealth::analyze_live(&scan));
                 self.device_scan = Some(scan);
             }
             BackendEvent::DeviceReportFinished { result } => {

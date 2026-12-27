@@ -486,6 +486,21 @@ pub struct Strings {
     pub settings_devices_order_header: &'static str,
     pub settings_devices_order_body: &'static str,
 
+    // -- graphics driver & panel health (round 12) -----------------------------
+    pub settings_gfx_header: &'static str,
+    pub settings_gfx_risk_baseline: &'static str,
+    pub settings_gfx_risk_caution: &'static str,
+    pub settings_gfx_risk_elevated: &'static str,
+    /// Parameterized: {days}.
+    pub settings_gfx_age_line: &'static str,
+    pub settings_gfx_note_panel_sensitive: &'static str,
+    pub settings_gfx_note_wu_open: &'static str,
+    pub settings_gfx_note_wu_blocked: &'static str,
+    pub settings_gfx_note_driver_fresh: &'static str,
+    pub settings_gfx_note_driver_mature: &'static str,
+    pub settings_gfx_note_facts_missing: &'static str,
+    pub settings_gfx_guidance: &'static str,
+
     // -- global hotkeys settings/status (round 10 phase 2) ----------------------
     pub settings_section_hotkeys: &'static str,
     pub settings_hotkeys_intro: &'static str,
@@ -1162,6 +1177,19 @@ pub const EN: Strings = Strings {
     settings_devices_order_header: "Install order for a clean setup",
     settings_devices_order_body: "If you already downloaded official driver packages yourself, install in this order — dependencies flow downward: 1. Intel Chipset INF → 2. Intel Serial IO (touchpad/touchscreen/sensors live behind it) → 3. Intel graphics → 4. Intel SST audio bus, then Realtek codec → 5. Intel Wi-Fi + Bluetooth → 6. G-sensor (MEMSIC/Bosch) → 7. Dynamic Tuning (DTT). Reboot between steps when asked. Never install unsigned repacks from file hosters: touchscreen revisions differ and wrong packs have caused irreversible damage.",
 
+    settings_gfx_header: "Graphics driver & display panel",
+    settings_gfx_risk_baseline: "no elevated risk detected",
+    settings_gfx_risk_caution: "sensitive panel — stay careful",
+    settings_gfx_risk_elevated: "elevated risk — read below",
+    settings_gfx_age_line: "driver build age: {days} days",
+    settings_gfx_note_panel_sensitive: "This machine's internal panel is firmware-driven (no real EDID — MIPI-DSI class). Its initialization is a driver handshake with a documented readiness race, and the MiniBook X community has repeatedly hit display corruption/flicker after generic graphics drivers arrived through Windows Update.",
+    settings_gfx_note_wu_open: "Windows Update is allowed to replace drivers silently — this is exactly how the documented display regressions arrived. Blocking it (a standard Windows policy) is the single most protective step for this machine.",
+    settings_gfx_note_wu_blocked: "Windows Update driver replacement is blocked — the graphics stack cannot silently change underneath you.",
+    settings_gfx_note_driver_fresh: "The installed driver is very fresh. Freshly released drivers are precisely the population the documented regressions came from — if display problems started recently, check the driver install timeline first (Device Manager → display adapter → Driver tab) before blaming hardware.",
+    settings_gfx_note_driver_mature: "The installed driver is past the early-regression window — the age profile the community evidence considers safer.",
+    settings_gfx_note_facts_missing: "Graphics driver facts are not available yet — the scan may still be enriching, or the adapter is degraded.",
+    settings_gfx_guidance: "If the display is misbehaving: prefer drivers from the machine vendor or versions the community runs stable; back up the current driver before any change; never uninstall the graphics driver without a downloaded replacement ready.",
+
     settings_section_hotkeys: "Hotkeys",
     settings_hotkeys_intro: "Global keyboard shortcuts working in any application. Conflicts are shown honestly.",
     settings_hotkeys_enabled: "Enable global hotkeys",
@@ -1654,6 +1682,19 @@ pub const RU: Strings = Strings {
     settings_devices_exporting: "экспорт…",
     settings_devices_order_header: "Порядок установки после чистой системы",
     settings_devices_order_body: "Если вы уже сами скачали официальные пакеты драйверов, устанавливайте в этом порядке — зависимости идут сверху вниз: 1. Intel Chipset INF → 2. Intel Serial IO (тачпад/тачскрин/сенсоры живут за ним) → 3. Графика Intel → 4. Аудиошина Intel SST, затем кодек Realtek → 5. Intel Wi-Fi + Bluetooth → 6. G-сенсор (MEMSIC/Bosch) → 7. Dynamic Tuning (DTT). Перезагружайтесь между шагами, когда просят. Никогда не ставьте неподписанные перепаковки с файлохостингов: ревизии тачскринов различаются, и чужие пакеты уже наносили необратимый урон.",
+
+    settings_gfx_header: "Графический драйвер и панель",
+    settings_gfx_risk_baseline: "повышенного риска не видно",
+    settings_gfx_risk_caution: "чувствительная панель — будьте осторожны",
+    settings_gfx_risk_elevated: "повышенный риск — читайте ниже",
+    settings_gfx_age_line: "возраст сборки драйвера: {days} дн.",
+    settings_gfx_note_panel_sensitive: "Внутренняя панель этой машины управляется прошивкой (настоящего EDID нет — класс MIPI-DSI). Её инициализация — рукопожатие с драйвером с задокументированной гонкой готовности, и сообщество MiniBook X неоднократно ловило порчу картинки и мерцание после прилёта генерических драйверов через Windows Update.",
+    settings_gfx_note_wu_open: "Windows Update разрешено молча заменять драйверы — именно так приходили задокументированные регрессии экрана. Блокировка (штатная политика Windows) — самый защитный шаг для этой машины.",
+    settings_gfx_note_wu_blocked: "Замена драйверов через Windows Update заблокирована — графический стек не сможет молча поменяться под вами.",
+    settings_gfx_note_driver_fresh: "Установленный драйвер совсем свежий. Свежевыпущенные драйверы — ровно та популяция, откуда приходили задокументированные регрессии — если проблемы с экраном начались недавно, сначала проверьте хронологию установки драйвера (Диспетчер устройств → видеоадаптер → вкладка Драйвер), а уже потом подозревайте железо.",
+    settings_gfx_note_driver_mature: "Установленный драйвер вышел из окна ранних регрессий — профиль возраста, который свидетельства сообщества считают более безопасным.",
+    settings_gfx_note_facts_missing: "Сведения о графическом драйвере пока недоступны — сканирование ещё обогащается, либо адаптер деградирован.",
+    settings_gfx_guidance: "Если экран ведёт себя плохо: предпочитайте драйверы от вендора машины или версии, которые сообщество гоняет стабильно; перед любой заменой сделайте бэкап текущего драйвера; никогда не удаляйте графический драйвер, не имея под рукой скачанной замены.",
 
     settings_section_hotkeys: "Горячие клавиши",
     settings_hotkeys_intro: "Глобальные сочетания клавиш, работающие в любом приложении. Конфликты показываются честно.",

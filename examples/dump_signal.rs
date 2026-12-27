@@ -44,8 +44,8 @@ fn main() {
                 gname = String::from_utf16_lossy(&src.viewGdiDeviceName[..end]);
             }
             println!(
-                "path{i}: {gname} rotation={} scaling={}",
-                p.targetInfo.rotation.0, p.targetInfo.scaling.0
+                "path{i}: {gname} rotation={} scaling={} outputTech={:#x}",
+                p.targetInfo.rotation.0, p.targetInfo.scaling.0, p.targetInfo.outputTechnology.0
             );
         }
         for (i, m) in modes.iter().enumerate().take(nmodes as usize) {

@@ -2710,7 +2710,7 @@ impl ToolkitApp {
         let _ = std::fs::create_dir_all(&job_dir);
         let job_path = job_dir.join("job.txt");
         crate::displayunlock::cleanup_job(&job_path);
-        if let Err(err) = crate::displayunlock::write_job_file(&job_path, operation, family, family.wire()) {
+        if let Err(err) = crate::displayunlock::write_job_file(&job_path, operation, family.wire()) {
             if let Some(state) = self.settings.as_mut() {
                 state.display_op_error = Some(err);
             }
@@ -3177,6 +3177,20 @@ impl ToolkitApp {
         let Some(scan) = &self.device_scan else {
             return;
         };
+
+        // --- graphics driver & panel health ----------------------------------
+        // The single most important health signal on this machine family:
+        // the firmware-driven panel makes the graphics driver load-bearing
+        // for display correctness (round-12 probe evidence + community
+        // documentation). Rendered first deliberately.
+        settings_card(ui, |ui| {
+        if let Some(report) = &self.gfx_report {
+            render_gfx_health_card(ui, report, self.lang);
+        } else {
+            caption(ui, strings.settings_devices_enriching);
+        }
+        });
+        ui.add_space(4.0);
 
         // --- problem devices -------------------------------------------------
         settings_card(ui, |ui| {
@@ -4367,6 +4381,79 @@ fn paint_role_status_glyph(ui: &mut egui::Ui, glyph: RoleStatusGlyph, color: Col
 }
 
 /// One curated-role checklist row: status icon, localized role name, the
+/// Round-12 graphics-driver health card — the panel-critical driver signal
+/// rendered at the top of the devices page. Pure presentation over
+/// `gfxhealth::analyze_live`; all analysis logic lives in the module.
+pub(crate) fn render_gfx_health_card(ui: &mut egui::Ui, report: &crate::gfxhealth::GfxHealthReport, lang: crate::i18n::Lang) {
+    let strings = crate::i18n::strings(lang);
+
+    subheading(ui, strings.settings_gfx_header);
+
+    // Driver facts line — same shape the role rows use so the page reads
+    // uniformly.
+    if let Some(facts) = &report.facts {
+        let line = strings
+            .settings_devices_driver_line
+            .replace("{ver}", &facts.version)
+            .replace("{date}", &facts.date_raw)
+            .replace("{provider}", &facts.provider);
+        ui.label(egui::RichText::new(line).size(10.5).color(theme::text_secondary()));
+        if let Some(age) = report.driver_age_days {
+            ui.label(
+                egui::RichText::new(strings.settings_gfx_age_line.replace("{days}", &age.to_string()))
+                    .size(9.5)
+                    .color(theme::text_faint()),
+            );
+        }
+    }
+
+    // Risk verdict — color-coded like the role statuses.
+    let (risk_text, risk_color) = match report.risk {
+        crate::gfxhealth::RiskLevel::Baseline => (
+            strings.settings_gfx_risk_baseline,
+            Color32::from_rgb(126, 200, 132),
+        ),
+        crate::gfxhealth::RiskLevel::Caution => (
+            strings.settings_gfx_risk_caution,
+            Color32::from_rgb(235, 175, 90),
+        ),
+        crate::gfxhealth::RiskLevel::Elevated => (
+            strings.settings_gfx_risk_elevated,
+            Color32::from_rgb(235, 120, 90),
+        ),
+    };
+    ui.label(egui::RichText::new(risk_text).size(10.5).color(risk_color));
+    ui.add_space(2.0);
+
+    // Notes in priority order — the education first, then the machine state.
+    for note in &report.notes {
+        let text = match note {
+            crate::gfxhealth::NoteKey::PanelSensitiveEducation => strings.settings_gfx_note_panel_sensitive,
+            crate::gfxhealth::NoteKey::WuNotBlocked => strings.settings_gfx_note_wu_open,
+            crate::gfxhealth::NoteKey::WuBlockedOk => strings.settings_gfx_note_wu_blocked,
+            crate::gfxhealth::NoteKey::DriverVeryFresh => strings.settings_gfx_note_driver_fresh,
+            crate::gfxhealth::NoteKey::DriverMatureOk => strings.settings_gfx_note_driver_mature,
+            crate::gfxhealth::NoteKey::FactsMissing => strings.settings_gfx_note_facts_missing,
+        };
+        let color = match note {
+            crate::gfxhealth::NoteKey::WuNotBlocked | crate::gfxhealth::NoteKey::DriverVeryFresh => {
+                Color32::from_rgb(235, 175, 90)
+            }
+            crate::gfxhealth::NoteKey::WuBlockedOk | crate::gfxhealth::NoteKey::DriverMatureOk => {
+                theme::text_secondary()
+            }
+            _ => theme::text_faint(),
+        };
+        ui.label(egui::RichText::new(format!("• {text}")).size(9.5).color(color));
+    }
+    ui.add_space(2.0);
+    ui.label(
+        egui::RichText::new(strings.settings_gfx_guidance)
+            .size(9.5)
+            .color(theme::text_faint()),
+    );
+}
+
 /// device that resolved it, advice plus official source for non-OK states.
 pub(crate) fn render_role_row(ui: &mut egui::Ui, verdict: &crate::driverdb::RoleVerdict, lang: crate::i18n::Lang) {
     let strings = crate::i18n::strings(lang);
