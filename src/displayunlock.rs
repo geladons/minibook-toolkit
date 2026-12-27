@@ -137,6 +137,24 @@ pub fn active_panel_instance() -> Option<String> {
     None
 }
 
+/// Pure selection logic, extracted for testing: prefer the active panel
+/// matched case-insensitively against the scan list; fall back to scan
+/// order. Case-insensitive matching is load-bearing, not cosmetic: WMI
+/// reports the instance id uppercased (`4&370263ED&...`) while registry
+/// scan keys are lowercase (`4&370263ed&...`). Round-18's first live run
+/// fell through this exact crack — a case-sensitive filter rejected the
+/// correct instance and the fallback wrote to the ghost again.
+fn select_target(instances: &[String], active: Option<String>) -> String {
+    active
+        .and_then(|a| {
+            instances
+                .iter()
+                .find(|i| i.eq_ignore_ascii_case(&a))
+                .cloned()
+        })
+        .unwrap_or_else(|| instances[0].clone())
+}
+
 /// The single correct target instance for override writes AND removals:
 /// the active panel when identifiable and EDID-bearing, scan order only
 /// as a last resort. Every override mutation must go through here — the
@@ -147,9 +165,7 @@ fn target_instance() -> Result<String, String> {
     if instances.is_empty() {
         return Err("no EDID-bearing internal panel instance found".to_owned());
     }
-    Ok(active_panel_instance()
-        .filter(|a| instances.iter().any(|i| i == a))
-        .unwrap_or_else(|| instances[0].clone()))
+    Ok(select_target(&instances, active_panel_instance()))
 }
 
 /// Find internal-panel monitor instances: subkeys of Enum\DISPLAY whose
@@ -206,7 +222,12 @@ pub fn status() -> OverrideStatus {
     // about overrides concerns the active panel, not a ghost instance
     // that happens to sort first.
     let panel_instance = active_panel_instance()
-        .filter(|a| instances.iter().any(|i| i == a))
+        .and_then(|active| {
+            instances
+                .iter()
+                .find(|i| i.eq_ignore_ascii_case(&active))
+                .cloned()
+        })
         .or_else(|| instances.first().cloned());
     let present = panel_instance
         .as_deref()
@@ -437,10 +458,28 @@ fn write_override(operation: OverrideOperation) -> Result<String, String> {
             )
             .ok_or_else(|| "panel EDID is structurally unusable as a patch base".to_owned())?;
             write_override_blocks(&instance, &patched)?;
+            // Hygiene: an override on any OTHER instance is either a ghost
+            // write from a mistargeted run (rounds 17/18 both produced one)
+            // or meaningless clutter — overrides only act on the instance
+            // they sit under, and the active panel is the only legitimate
+            // bearer. Remove them so the machine carries exactly one.
+            let mut strays = 0usize;
+            for other in find_panel_instances() {
+                if !other.eq_ignore_ascii_case(&instance) && override_present(&other) {
+                    if delete_override(&other).is_ok() {
+                        strays += 1;
+                    }
+                }
+            }
             Ok(format!(
-                "byte-conservative override written for {} ({} bytes)",
+                "byte-conservative override written for {} ({} bytes){}",
                 instance,
-                patched.len()
+                patched.len(),
+                if strays > 0 {
+                    format!("; {} stray override(s) cleaned", strays)
+                } else {
+                    String::new()
+                }
             ))
         }
         OverrideOperation::Remove => {
@@ -681,6 +720,32 @@ pub fn launch_elevated_helper(_job_path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_target_matches_active_case_insensitively() {
+        // The exact round-18 failure shape: scan order puts the ghost
+        // first, WMI reports the real panel uppercased.
+        let instances = vec![
+            "MS_0000\\1&8713bca&0&UID0".to_owned(),
+            "MS_0000\\4&370263ed&0&UID8388713".to_owned(),
+        ];
+        let active = Some("MS_0000\\4&370263ED&0&UID8388713".to_owned());
+        assert_eq!(
+            select_target(&instances, active),
+            "MS_0000\\4&370263ed&0&UID8388713"
+        );
+    }
+
+    #[test]
+    fn select_target_falls_back_to_scan_order() {
+        let instances = vec!["MS_0000\\1&x".to_owned(), "MS_0000\\4&y".to_owned()];
+        assert_eq!(select_target(&instances, None), "MS_0000\\1&x");
+        // an active instance that is not EDID-bearing must not win either
+        assert_eq!(
+            select_target(&instances, Some("MS_0000\\9&zzz".to_owned())),
+            "MS_0000\\1&x"
+        );
+    }
 
     #[test]
     fn operation_wire_roundtrip() {
