@@ -66,6 +66,40 @@ fn rapl_apply_task(mode: Mode, hardware: &crate::config::HardwareConfig) -> Opti
 /// Thin worker-side wrapper for the driver-hub report export, factored so
 /// the spawn closure stays a one-liner and the implemention lives with the
 /// curated knowledge base.
+/// Round-23 worker body: search the catalog for the curated stable version,
+/// pick the display-classified row, resolve and download the payload with
+/// hash verification. Every stage reports through progress events so the UI
+/// never looks dead during the multi-hundred-MB transfer.
+fn fetch_stable_gfx_driver_impl(
+    tx: &std::sync::mpsc::Sender<BackendEvent>,
+    egui_ctx: &egui::Context,
+) -> Result<String, String> {
+    let client = crate::driverfetch::CatalogClient::new()?;
+    let query = format!("\"{}\"", crate::driverfetch::STABLE_GFX_VERSION);
+    let entries = client.search(&query)?;
+    let picked = crate::driverfetch::pick_display_entry(&entries, crate::driverfetch::STABLE_GFX_VERSION)
+        .ok_or_else(|| format!("no display-classified row for {} among {} entries", crate::driverfetch::STABLE_GFX_VERSION, entries.len()))?;
+    let infos = client.resolve_download(&picked.guid)?;
+    let info = infos
+        .first()
+        .ok_or_else(|| "download dialog resolved to zero payloads".to_owned())?;
+    let dir = dirs::download_dir()
+        .or_else(dirs::document_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    let dest = dir.join(&info.file_name);
+    // Progress events throttled to one per second — the transfer is hundreds
+    // of megabytes and per-chunk events would flood the event queue.
+    let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    client.download_verified(info, &dest, |done, total| {
+        if last_emit.elapsed() >= std::time::Duration::from_secs(1) {
+            last_emit = std::time::Instant::now();
+            let _ = tx.send(BackendEvent::GfxDriverFetchProgress { done, total });
+            egui_ctx.request_repaint();
+        }
+    })?;
+    Ok(dest.display().to_string())
+}
+
 fn export_device_report_impl(scan: &crate::devhealth::DeviceScan) -> Result<String, String> {
     crate::driverdb::export_report(scan)
 }
@@ -261,6 +295,17 @@ enum BackendEvent {
     DeviceReportFinished {
         result: Result<String, String>,
     },
+    /// Round-23 driver-fetch progress: bytes done, total when the server
+    /// declared one. Throttled by the worker to roughly one event per second.
+    GfxDriverFetchProgress {
+        done: u64,
+        total: Option<u64>,
+    },
+    /// Round-23 driver-fetch terminal state; payload is the verified file
+    /// path or the honest failure string.
+    GfxDriverFetchFinished {
+        result: Result<String, String>,
+    },
     /// Hotkey fan-override cycle worker completed: the queried-then-applied
     /// fan preset or the honest failure (service absent/refusing). Separate
     /// from the settings-triggered fan apply because the trigger differs.
@@ -392,6 +437,11 @@ pub struct ToolkitApp {
     /// once per scan arrival — the analysis touches the registry and must
     /// never run per-frame.
     pub(crate) gfx_report: Option<crate::gfxhealth::GfxHealthReport>,
+    /// Round-23 catalog driver fetch: in-flight guard, last progress event
+    /// and terminal result for the devices-page rendering.
+    pub(crate) gfx_fetch_in_progress: bool,
+    pub(crate) gfx_fetch_progress: Option<(u64, Option<u64>)>,
+    pub(crate) gfx_fetch_result: Option<Result<String, String>>,
     pub(crate) device_scan_error: Option<String>,
     pub(crate) device_scan_loading: bool,
     pub(crate) device_export_in_progress: bool,
@@ -716,6 +766,9 @@ impl ToolkitApp {
             hw_recovery_armed_until: None,
             device_scan: None,
             gfx_report: None,
+            gfx_fetch_in_progress: false,
+            gfx_fetch_progress: None,
+            gfx_fetch_result: None,
             device_scan_error: None,
             device_scan_loading: false,
             device_export_in_progress: false,
@@ -1275,6 +1328,33 @@ impl ToolkitApp {
         if let Err(err) = spawn_result {
             self.device_scan_loading = false;
             crate::logging::log_line(&format!("device scan worker spawn failed: {err}"));
+        }
+    }
+
+    /// Round-23: fetch the curated known-stable graphics driver from the
+    /// Microsoft Update Catalog, SHA-256-verified, into the user's Downloads
+    /// folder. Runs on a worker; progress rides backend events. Nothing here
+    /// installs anything — the artifact lands for the explicitly consented
+    /// install step.
+    pub(crate) fn fetch_stable_gfx_driver(&mut self) {
+        if self.gfx_fetch_in_progress {
+            return;
+        }
+        self.gfx_fetch_in_progress = true;
+        self.gfx_fetch_result = None;
+        self.gfx_fetch_progress = None;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("minibook-toolkit-gfx-fetch".to_owned())
+            .spawn(move || {
+                let result = fetch_stable_gfx_driver_impl(&tx, &egui_ctx);
+                let _ = tx.send(BackendEvent::GfxDriverFetchFinished { result });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.gfx_fetch_in_progress = false;
+            crate::logging::log_line(&format!("gfx fetch worker spawn failed: {err}"));
         }
     }
 
@@ -2510,6 +2590,17 @@ impl ToolkitApp {
                 self.device_scan_loading = false;
                 self.gfx_report = Some(crate::gfxhealth::analyze_live(&scan));
                 self.device_scan = Some(scan);
+            }
+            BackendEvent::GfxDriverFetchProgress { done, total } => {
+                self.gfx_fetch_progress = Some((done, total));
+            }
+            BackendEvent::GfxDriverFetchFinished { result } => {
+                self.gfx_fetch_in_progress = false;
+                match &result {
+                    Ok(path) => crate::logging::log_line(&format!("gfx driver fetch verified: {path}")),
+                    Err(e) => crate::logging::log_line(&format!("gfx driver fetch failed: {e}")),
+                }
+                self.gfx_fetch_result = Some(result);
             }
             BackendEvent::DeviceReportFinished { result } => {
                 self.device_export_in_progress = false;
@@ -4120,6 +4211,9 @@ impl ToolkitApp {
             }
             SettingsAction::ExportDeviceReport => {
                 self.export_device_report();
+            }
+            SettingsAction::FetchStableGfxDriver => {
+                self.fetch_stable_gfx_driver();
             }
             SettingsAction::RunOnboardingWizard => {
                 self.open_onboarding();

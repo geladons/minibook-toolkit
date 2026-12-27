@@ -6,6 +6,7 @@ pub mod backend;
 pub mod config;
 pub mod devhealth;
 pub mod driverdb;
+pub mod driverfetch;
 pub mod gfxhealth;
 pub mod edidgen;
 pub mod displayctl;

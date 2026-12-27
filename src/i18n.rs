@@ -500,6 +500,16 @@ pub struct Strings {
     pub settings_gfx_note_driver_mature: &'static str,
     pub settings_gfx_note_facts_missing: &'static str,
     pub settings_gfx_guidance: &'static str,
+    pub settings_gfx_fetch_button: &'static str,
+    pub settings_gfx_fetch_starting: &'static str,
+    /// Parameterized: {pct} {mb}.
+    pub settings_gfx_fetch_progress_known: &'static str,
+    /// Parameterized: {mb}.
+    pub settings_gfx_fetch_progress_unknown: &'static str,
+    /// Parameterized: {path}.
+    pub settings_gfx_fetch_done: &'static str,
+    /// Parameterized: {error}.
+    pub settings_gfx_fetch_failed: &'static str,
 
     // -- global hotkeys settings/status (round 10 phase 2) ----------------------
     pub settings_section_hotkeys: &'static str,
@@ -1189,6 +1199,12 @@ pub const EN: Strings = Strings {
     settings_gfx_note_driver_mature: "The installed driver is past the early-regression window — the age profile the community evidence considers safer.",
     settings_gfx_note_facts_missing: "Graphics driver facts are not available yet — the scan may still be enriching, or the adapter is degraded.",
     settings_gfx_guidance: "If the display is misbehaving: prefer drivers from the machine vendor or versions the community runs stable; back up the current driver before any change; never uninstall the graphics driver without a downloaded replacement ready.",
+    settings_gfx_fetch_button: "Fetch known-stable graphics driver",
+    settings_gfx_fetch_starting: "contacting the catalog…",
+    settings_gfx_fetch_progress_known: "downloading {pct}% ({mb} MB, SHA-256 verified)",
+    settings_gfx_fetch_progress_unknown: "downloaded {mb} MB…",
+    settings_gfx_fetch_done: "Verified driver package: {path}",
+    settings_gfx_fetch_failed: "Fetch failed: {error}",
 
     settings_section_hotkeys: "Hotkeys",
     settings_hotkeys_intro: "Global keyboard shortcuts working in any application. Conflicts are shown honestly.",
@@ -1694,7 +1710,13 @@ pub const RU: Strings = Strings {
     settings_gfx_note_driver_fresh: "Установленный драйвер совсем свежий. Свежевыпущенные драйверы — ровно та популяция, откуда приходили задокументированные регрессии — если проблемы с экраном начались недавно, сначала проверьте хронологию установки драйвера (Диспетчер устройств → видеоадаптер → вкладка Драйвер), а уже потом подозревайте железо.",
     settings_gfx_note_driver_mature: "Установленный драйвер вышел из окна ранних регрессий — профиль возраста, который свидетельства сообщества считают более безопасным.",
     settings_gfx_note_facts_missing: "Сведения о графическом драйвере пока недоступны — сканирование ещё обогащается, либо адаптер деградирован.",
-    settings_gfx_guidance: "Если экран ведёт себя плохо: предпочитайте драйверы от вендора машины или версии, которые сообщество гоняет стабильно; перед любой заменой сделайте бэкап текущего драйвера; никогда не удаляйте графический драйвер, не имея под рукой скачанной замены.",
+    settings_gfx_guidance: "Если экран ведёт себя плохо: предпочитайте драйверы от вендора машины или версии, которые сообщество гоняют стабильно; перед любой заменой сделайте бэкап текущего драйвера; никогда не удаляйте графический драйвер, не имея под рукой скачанной замены.",
+    settings_gfx_fetch_button: "Скачать стабильный графический драйвер",
+    settings_gfx_fetch_starting: "соединяемся с каталогом…",
+    settings_gfx_fetch_progress_known: "загружено {pct}% ({mb} МБ, SHA-256 проверен)",
+    settings_gfx_fetch_progress_unknown: "загружено {mb} МБ…",
+    settings_gfx_fetch_done: "Проверенный пакет драйвера: {path}",
+    settings_gfx_fetch_failed: "Загрузка не удалась: {error}",
 
     settings_section_hotkeys: "Горячие клавиши",
     settings_hotkeys_intro: "Глобальные сочетания клавиш, работающие в любом приложении. Конфликты показываются честно.",
