@@ -274,15 +274,67 @@ pub fn patch_detailed_timings(original: &[u8], timings: &[Timing]) -> Option<Vec
 /// 75 is likewise absent: its pixel clock sits in the worst part of the
 /// eDP link-cap uncertainty band without buying anything 90 doesn't.
 pub fn ladder_timings() -> Vec<Timing> {
-    // Round-18 live finding: exact-reduced scanout artifacts on this panel
-    // even at 60 Hz — picture present but corrupt. The documented fix
-    // (CHUWI forum, thread 41613): canonical CVT geometry — RB2 at 60,
-    // RB1 at 90. Exact-reduced remains available above as the reference
-    // implementation matching the exported community artifact.
-    vec![
-        cvt_reduced_blanking(1200, 1920, 60, true),
-        cvt_reduced_blanking(1200, 1920, 90, false),
-    ]
+    ladder_timings_for_family(TimingFamily::Cvt)
+}
+
+/// The two timing geometry families the refresh lab offers, distilled
+/// from everything community validation established about this panel:
+///
+///   Exact — CRU "Exact reduced" geometry, byte-identical to the override
+///     a MiniBook X owner exported and runs daily at 90 Hz (CHUWI forum
+///     thread 41613). The community-standard first attempt.
+///   Cvt — canonical VESA CVT geometry: RB2 at 60 Hz, RB1 at 90 Hz. The
+///     documented fallback for units where Exact artifacts (same thread:
+///     "60 Hz timings in CVT-RB2 and 90 Hz in CVT-RB1"), carrying roughly
+///     double the vertical blanking time the panel TCON gets per frame.
+///
+/// Round-19 validation on one losing unit: neither family scanned clean —
+/// the panel-revision lottery is real and some units simply cannot — but
+/// the corruption pattern differed per family, proving the geometry reach
+/// and matter. Offering both is exactly how a user finds their unit's
+/// answer with at most two installation rounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimingFamily {
+    Exact,
+    Cvt,
+}
+
+impl TimingFamily {
+    pub fn wire(self) -> &'static str {
+        match self {
+            TimingFamily::Exact => "exact",
+            TimingFamily::Cvt => "cvt",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "exact" => Some(TimingFamily::Exact),
+            "cvt" => Some(TimingFamily::Cvt),
+            _ => None,
+        }
+    }
+
+    /// The other family — the iteration step when one artifacts.
+    pub fn other(self) -> Self {
+        match self {
+            TimingFamily::Exact => TimingFamily::Cvt,
+            TimingFamily::Cvt => TimingFamily::Exact,
+        }
+    }
+}
+
+pub fn ladder_timings_for_family(family: TimingFamily) -> Vec<Timing> {
+    match family {
+        TimingFamily::Exact => [60u32, 90]
+            .iter()
+            .map(|rate| cru_exact_reduced(1200, 1920, *rate))
+            .collect(),
+        TimingFamily::Cvt => vec![
+            cvt_reduced_blanking(1200, 1920, 60, true),
+            cvt_reduced_blanking(1200, 1920, 90, false),
+        ],
+    }
 }
 
 #[cfg(test)]

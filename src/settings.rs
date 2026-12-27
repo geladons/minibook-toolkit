@@ -112,6 +112,7 @@ pub struct SettingsState {
 pub struct DisplayOpState {
     pub job_path: std::path::PathBuf,
     pub operation: crate::displayunlock::OverrideOperation,
+    pub family: crate::edidgen::TimingFamily,
     pub started: std::time::Instant,
 }
 
@@ -2700,12 +2701,16 @@ impl ToolkitApp {
 
     /// Launch the elevated override operation (one UAC consent), then poll
     /// its result file once per frame inside the section render.
-    fn start_display_op(&mut self, operation: crate::displayunlock::OverrideOperation) {
+    fn start_display_op(
+        &mut self,
+        operation: crate::displayunlock::OverrideOperation,
+        family: crate::edidgen::TimingFamily,
+    ) {
         let job_dir = std::env::temp_dir().join(format!("mbt-edidop-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&job_dir);
         let job_path = job_dir.join("job.txt");
         crate::displayunlock::cleanup_job(&job_path);
-        if let Err(err) = crate::displayunlock::write_job_file(&job_path, operation) {
+        if let Err(err) = crate::displayunlock::write_job_file(&job_path, operation, family) {
             if let Some(state) = self.settings.as_mut() {
                 state.display_op_error = Some(err);
             }
@@ -2717,6 +2722,7 @@ impl ToolkitApp {
                     state.display_op = Some(DisplayOpState {
                         job_path,
                         operation,
+                        family,
                         started: std::time::Instant::now(),
                     });
                     state.display_op_error = None;
@@ -2734,23 +2740,29 @@ impl ToolkitApp {
     /// Frame-driven polling of the elevated helper's terminal result.
     /// Returns true while an operation is still in flight.
     fn poll_display_op(&mut self) -> bool {
-        let Some((job_path, started)) = self
+        let Some((job_path, started, operation, family)) = self
             .settings
             .as_ref()
             .and_then(|s| s.display_op.as_ref())
-            .map(|o| (o.job_path.clone(), o.started))
+            .map(|o| (o.job_path.clone(), o.started, o.operation, o.family))
         else {
             return false;
         };
         let terminal = crate::displayunlock::read_result(&job_path)
             .filter(|r| r.status == "ok" || r.status == "error" || r.status == "rolled-back");
+        let mut note_install_family: Option<crate::edidgen::TimingFamily> = None;
         if let Some(result) = terminal {
             let apply_error_label = crate::i18n::strings(self.lang).disp_apply_error;
             let rolled_back_label = crate::i18n::strings(self.lang).disp_rolled_back;
             if let Some(state) = self.settings.as_mut() {
                 state.display_op = None;
                 match result.status.as_str() {
-                    "ok" => state.display_op_error = None,
+                    "ok" => {
+                        state.display_op_error = None;
+                        if matches!(operation, crate::displayunlock::OverrideOperation::Apply) {
+                            note_install_family = Some(family);
+                        }
+                    }
                     // The safety system concluding the experiment negatively
                     // is information, not failure — shown as its own message.
                     "rolled-back" => state.display_op_error = Some(rolled_back_label.to_owned()),
@@ -2761,6 +2773,13 @@ impl ToolkitApp {
                 }
             }
             crate::displayunlock::cleanup_job(&job_path);
+            if let Some(family) = note_install_family {
+                self.store
+                    .config
+                    .display_unlock
+                    .note_installation(family.wire());
+                self.save_config();
+            }
             self.refresh_display_status();
             return false;
         }
@@ -2909,20 +2928,55 @@ impl ToolkitApp {
             }
 
             if !status.override_present {
-                // Stock state: the unlock offer.
+                // Stock state: the unlock offer, with the geometry choice
+                // that decides which timing family the ladder is generated
+                // from. The choice is sticky in config — the lab workflow
+                // is: try exact first, reinstall with cvt if it artifacts.
                 ui.label(
                     egui::RichText::new(strings.disp_locked_explanation)
                         .color(theme::text_secondary())
                         .small(),
                 );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(strings.disp_family_label)
+                        .color(theme::text_primary())
+                        .small(),
+                );
+                let mut family = if self.store.config.display_unlock.preferred_family == "cvt" {
+                    crate::edidgen::TimingFamily::Cvt
+                } else {
+                    crate::edidgen::TimingFamily::Exact
+                };
+                let mut family_changed = false;
+                ui.horizontal(|ui| {
+                    family_changed |= ui
+                        .radio_value(&mut family, crate::edidgen::TimingFamily::Exact, strings.disp_family_exact)
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    family_changed |= ui
+                        .radio_value(&mut family, crate::edidgen::TimingFamily::Cvt, strings.disp_family_cvt)
+                        .changed();
+                });
+                if family_changed {
+                    self.store.config.display_unlock.preferred_family = family.wire().to_owned();
+                    self.save_config();
+                }
                 ui.add_space(8.0);
                 if ui
                     .add_enabled(!trial_active, egui::Button::new(strings.disp_unlock_button))
                     .clicked()
                 {
-                    self.start_display_op(crate::displayunlock::OverrideOperation::Apply);
+                    self.start_display_op(crate::displayunlock::OverrideOperation::Apply, family);
                 }
                 caption(ui, strings.disp_unlock_note);
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(strings.disp_latch_note)
+                        .color(Color32::from_rgb(235, 170, 90))
+                        .small(),
+                );
             } else {
                 // Unlocked state: the ladder.
                 ui.label(egui::RichText::new(strings.disp_unlocked_rates).color(theme::text_primary()));
@@ -3002,13 +3056,52 @@ impl ToolkitApp {
                 ui.add_space(6.0);
                 caption(ui, strings.disp_lottery_note);
                 ui.add_space(6.0);
+                // Geometry badge + iteration path: if the rates tested so
+                // far artifacted, the other family is the documented next
+                // step — reinstalling regenerates the override in place.
+                let installed = self.store.config.display_unlock.installed_family.clone();
+                let installed_family = crate::edidgen::TimingFamily::parse(&installed)
+                    .unwrap_or(crate::edidgen::TimingFamily::Exact);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            strings
+                                .disp_family_installed
+                                .replace("{family}", installed_family.wire()),
+                        )
+                        .color(theme::text_secondary())
+                        .small(),
+                    );
+                    if ui
+                        .add_enabled(
+                            !trial_active,
+                            egui::Button::new(strings.disp_family_switch).small(),
+                        )
+                        .clicked()
+                    {
+                        self.start_display_op(
+                            crate::displayunlock::OverrideOperation::Apply,
+                            installed_family.other(),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(strings.disp_latch_note)
+                        .color(Color32::from_rgb(235, 170, 90))
+                        .small(),
+                );
+                ui.add_space(6.0);
                 if ui
                     .add(egui::Button::new(
                         egui::RichText::new(strings.disp_remove_unlock).small(),
                     ))
                     .clicked()
                 {
-                    self.start_display_op(crate::displayunlock::OverrideOperation::Remove);
+                    self.start_display_op(
+                        crate::displayunlock::OverrideOperation::Remove,
+                        installed_family,
+                    );
                 }
             }
         });

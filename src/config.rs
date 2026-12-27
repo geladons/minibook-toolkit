@@ -449,6 +449,18 @@ pub struct DisplayUnlockConfig {
     /// Rates the user reverted from manually — the panel showed artifacts
     /// or the user disliked the result; do not suggest re-testing these.
     pub rejected_rates: Vec<u32>,
+    /// The timing family the installed override was generated with
+    /// ("exact" / "cvt"), empty before the first installation. Tracked
+    /// because trial outcomes are family-scoped knowledge: a rate that
+    /// artifacted under one geometry may scan clean under the other —
+    /// switching families resets the outcome memory so the ladder stops
+    /// prejudging rates that were never tried in the new geometry.
+    pub installed_family: String,
+    /// The family the user should try first on the next installation —
+    /// starts at exact (the community-proven geometry) and flips to the
+    /// other family whenever an installation round ends without a single
+    /// confirmed rate, so the UI keeps pointing at untried geometry.
+    pub preferred_family: String,
 }
 
 impl Default for DisplayUnlockConfig {
@@ -456,6 +468,8 @@ impl Default for DisplayUnlockConfig {
         Self {
             confirmed_rates: Vec::new(),
             rejected_rates: Vec::new(),
+            installed_family: String::new(),
+            preferred_family: "exact".to_owned(),
         }
     }
 }
@@ -481,6 +495,17 @@ impl DisplayUnlockConfig {
 
     pub fn is_rejected(&self, hz: u32) -> bool {
         self.rejected_rates.contains(&hz)
+    }
+
+    /// Record an installation round for a family: resets outcome memory
+    /// when the family actually changes, since prior verdicts belonged to
+    /// different geometry.
+    pub fn note_installation(&mut self, family: &str) {
+        if self.installed_family != family {
+            self.installed_family = family.to_owned();
+            self.confirmed_rates.clear();
+            self.rejected_rates.clear();
+        }
     }
 }
 
@@ -1138,14 +1163,16 @@ impl ConfigStore {
 /// Debug-only validation safe mode. When enabled, startup must not perform
 /// machine-global power/autostart writes; the backend selection honors the
 /// same flag. This exists so documentation screenshots and UI validation can
-/// run beside a production installation without touching it. It compiles out
-/// of release binaries entirely and is never a user configuration surface.
-#[cfg(debug_assertions)]
+/// run beside a production installation without touching it. Round 20 lifted
+/// the debug-only gate deliberately: the variable is explicit opt-in
+/// isolation, and validating release binaries is exactly what the
+/// production-shaped flow requires. The round-20 incident proved the cost of
+/// the gate — a release dev instance launched without isolation rewrote the
+/// production Run key to its own path.
 pub fn validation_safe_mode() -> bool {
     std::env::var_os("MINIBOOK_TOOLKIT_VALIDATION_SAFE_MODE").is_some_and(|value| value == "1")
 }
 
-#[cfg(debug_assertions)]
 pub(crate) fn config_dir_override() -> Option<PathBuf> {
     for var in ["MINIBOOK_TOOLKIT_CONFIG_DIR", "POWER_MODE_CONFIG_DIR"] {
         if let Some(value) = std::env::var_os(var) {
@@ -1159,14 +1186,12 @@ pub(crate) fn config_dir_override() -> Option<PathBuf> {
 }
 
 pub fn default_config_dir() -> PathBuf {
-    // Debug-only validation escape hatch. Release binaries always use the
-    // platform config directory; this hook lets a development instance run
-    // beside an installed production instance without sharing its live config.
-    #[cfg(debug_assertions)]
-    {
-        if let Some(path) = config_dir_override() {
-            return path;
-        }
+    // Validation isolation escape hatch — honored in every build flavor
+    // since round 20 (see validation_safe_mode for the reasoning). Without
+    // it a validating release instance would share the production config,
+    // trial verdicts and all, with the installed instance.
+    if let Some(path) = config_dir_override() {
+        return path;
     }
     dirs::config_dir()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))

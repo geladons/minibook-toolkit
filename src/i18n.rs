@@ -242,6 +242,12 @@ pub struct Strings {
     pub disp_trial_failed: &'static str,
     pub disp_test_button: &'static str,
     pub disp_rolled_back: &'static str,
+    pub disp_family_label: &'static str,
+    pub disp_family_exact: &'static str,
+    pub disp_family_cvt: &'static str,
+    pub disp_family_installed: &'static str,
+    pub disp_family_switch: &'static str,
+    pub disp_latch_note: &'static str,
 
     // -- hardware service / fan / RAPL settings (round 9) ------------------------
     pub settings_hw_intro: &'static str,
@@ -923,6 +929,12 @@ pub const EN: Strings = Strings {
     disp_trial_failed: "driver refused the mode",
     disp_test_button: "Test",
     disp_rolled_back: "The driver could not use the override — it was removed automatically within a minute. The machine is fully stock; this panel unit stays at 50 Hz.",
+    disp_family_label: "Timing geometry",
+    disp_family_exact: "Exact reduced — community standard, try first",
+    disp_family_cvt: "Canonical CVT — try this if Exact shows artifacts",
+    disp_family_installed: "Installed geometry: {family}",
+    disp_family_switch: "Reinstall with the other geometry",
+    disp_latch_note: "If a test ever leaves the picture corrupted even after reverting, power the machine fully off and back on: panel electronics reset completely on power loss and recover. Some units need a real power-off — sleep or reboot alone is not always enough.",
 
     settings_hw_intro: "Hardware control runs through the privileged minibook-toolkit-hw service; every write is verified by readback and fails closed.",
     settings_hw_service_unreachable: "hardware service is unreachable — telemetry and controls are inactive. The service is installed and started separately, elevated.",
@@ -1410,6 +1422,12 @@ pub const RU: Strings = Strings {
     disp_trial_failed: "драйвер отказал в режиме",
     disp_test_button: "Проба",
     disp_rolled_back: "Драйвер не смог использовать переопределение — оно удалено автоматически в течение минуты. Машина полностью в штатном состоянии; эта панель остаётся на 50 Гц.",
+    disp_family_label: "Геометрия таймингов",
+    disp_family_exact: "Exact reduced — стандарт комьюнити, пробовать первым",
+    disp_family_cvt: "Канонический CVT — пробовать, если Exact даёт полосы",
+    disp_family_installed: "Установленная геометрия: {family}",
+    disp_family_switch: "Переустановить с другой геометрией",
+    disp_latch_note: "Если после пробы картинка осталась испорченной даже после отката — полностью выключи машину и включи снова: электроника панели полностью сбрасывается при потере питания и восстанавливается. Некоторым экземплярам недостаточно сна или перезагрузки — помогает только полное выключение.",
 
     settings_hw_intro: "Управление оборудованием выполняет привилегированная служба minibook-toolkit-hw; каждая запись проверяется чтением и завершается безопасно.",
     settings_hw_service_unreachable: "служба оборудования недоступна — телеметрия и управление неактивны. Служба устанавливается и запускается отдельно, с повышением прав.",

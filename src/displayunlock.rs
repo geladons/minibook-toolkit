@@ -298,13 +298,19 @@ fn result_path_for_job(job_path: &Path) -> PathBuf {
 
 /// Parent-side: write the helper job. EDID bytes travel hex-encoded; the
 /// helper regenerates nothing and trusts nothing but its own discovery.
-pub fn write_job_file(job_path: &Path, operation: OverrideOperation) -> Result<(), String> {
-    // The job carries ONLY the operation. The override bytes are derived
-    // helper-side from the panel's own registry EDID — nothing in the
-    // writable job file can influence what gets written, which keeps the
-    // operation closed even against tampering.
+pub fn write_job_file(
+    job_path: &Path,
+    operation: OverrideOperation,
+    family: crate::edidgen::TimingFamily,
+) -> Result<(), String> {
+    // The job carries ONLY the operation and the timing family — both
+    // closed enums. The override bytes are derived helper-side from the
+    // panel's own registry EDID — nothing in the writable job file can
+    // influence what gets written beyond picking a closed generation
+    // recipe, which keeps the operation closed even against tampering.
     let pairs = vec![
         ("operation".to_owned(), operation.wire().to_owned()),
+        ("family".to_owned(), family.wire().to_owned()),
         (
             "result".to_owned(),
             result_path_for_job(job_path).display().to_string(),
@@ -469,14 +475,17 @@ fn delete_override(instance: &str) -> Result<(), String> {
 
 /// Elevated write or removal for the self-discovered panel instance.
 #[cfg(windows)]
-fn write_override(operation: OverrideOperation) -> Result<String, String> {
+fn write_override(
+    operation: OverrideOperation,
+    family: crate::edidgen::TimingFamily,
+) -> Result<String, String> {
     let instance = target_instance()?;
     match operation {
         OverrideOperation::Apply => {
             let original = read_original_edid(&instance)?;
             let patched = crate::edidgen::patch_detailed_timings(
                 &original,
-                &crate::edidgen::ladder_timings(),
+                &crate::edidgen::ladder_timings_for_family(family),
             )
             .ok_or_else(|| "panel EDID is structurally unusable as a patch base".to_owned())?;
             write_override_blocks(&instance, &patched)?;
@@ -494,7 +503,8 @@ fn write_override(operation: OverrideOperation) -> Result<String, String> {
                 }
             }
             Ok(format!(
-                "byte-conservative override written for {} ({} bytes){}",
+                "byte-conservative override ({} family) written for {} ({} bytes){}",
+                family.wire(),
                 instance,
                 patched.len(),
                 if strays > 0 {
@@ -640,12 +650,18 @@ pub fn run_helper_cli(job_path: &Path) -> i32 {
         eprintln!("display edid helper: unknown operation");
         return 2;
     };
+    // Family absent means a job written by an older build — the exact
+    // reduced geometry was the only one then, so it is the honest default.
+    let family = values
+        .get("family")
+        .and_then(|f| crate::edidgen::TimingFamily::parse(f))
+        .unwrap_or(crate::edidgen::TimingFamily::Exact);
     finish(&result_path, "running", "helper started");
 
     #[cfg(windows)]
     let exit_code: i32 = (|| {
         stage("write_override starting");
-        let write_detail = match write_override(operation) {
+        let write_detail = match write_override(operation, family) {
             Ok(detail) => detail,
             Err(detail) => {
                 stage(&format!("write_override error: {detail}"));
@@ -756,11 +772,11 @@ pub fn launch_elevated_helper(job_path: &Path) -> Result<(), String> {
 /// launch the elevated helper, poll and print the terminal result. Lives
 /// here rather than in an example because the launch uses current_exe —
 /// correctness by construction, no hand-replicated protocol details.
-pub fn ceremony_cli(operation: OverrideOperation) -> i32 {
+pub fn ceremony_cli(operation: OverrideOperation, family: crate::edidgen::TimingFamily) -> i32 {
     let job_path = std::env::temp_dir().join("mbt-unlock-job.txt");
     cleanup_job(&job_path);
     let _ = std::fs::remove_file(job_path.with_extension("log"));
-    if let Err(e) = write_job_file(&job_path, operation) {
+    if let Err(e) = write_job_file(&job_path, operation, family) {
         eprintln!("write job: {e}");
         return 1;
     }
@@ -845,7 +861,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mbt-edidjob-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let job = dir.join("job.txt");
-        write_job_file(&job, OverrideOperation::Apply).unwrap();
+        write_job_file(&job, OverrideOperation::Apply, crate::edidgen::TimingFamily::Exact).unwrap();
         let map = read_key_value_file(&job).unwrap();
         assert_eq!(map.get("operation").map(String::as_str), Some("apply"));
         assert!(!map.contains_key("edid_hex"), "job must carry no EDID payload");

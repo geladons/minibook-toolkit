@@ -39,16 +39,20 @@ fn main() -> eframe::Result<()> {
 
     // Validation-ceremony driver: write job + launch + poll in-process so
     // the elevated helper path resolves to this binary by construction.
-    if args.len() == 3 && args[1] == "--display-unlock-ceremony" {
+    if args.len() >= 3 && args[1] == "--display-unlock-ceremony" {
         let op = match args[2].as_str() {
             "apply" => minibook_toolkit::displayunlock::OverrideOperation::Apply,
             "remove" => minibook_toolkit::displayunlock::OverrideOperation::Remove,
             _ => {
-                eprintln!("usage: --display-unlock-ceremony apply|remove");
+                eprintln!("usage: --display-unlock-ceremony apply|remove [exact|cvt]");
                 std::process::exit(2);
             }
         };
-        std::process::exit(minibook_toolkit::displayunlock::ceremony_cli(op));
+        let family = args
+            .get(3)
+            .and_then(|f| minibook_toolkit::edidgen::TimingFamily::parse(f))
+            .unwrap_or(minibook_toolkit::edidgen::TimingFamily::Exact);
+        std::process::exit(minibook_toolkit::displayunlock::ceremony_cli(op, family));
     }
 
     // Round-11 rebrand migration is the very first filesystem touch of the
@@ -69,10 +73,12 @@ fn main() -> eframe::Result<()> {
     minibook_toolkit::logging::log_line("MiniBook Toolkit starting");
 
     let mut store = ConfigStore::load();
-    #[cfg(debug_assertions)]
+    // Validation safe mode is honored in every build flavor, not just
+    // debug: the variable is explicit opt-in isolation, and validating the
+    // release binary is precisely what the production-shaped flow needs.
+    // Round-20 incident proving the point: a release dev instance launched
+    // without isolation rewrote the production Run key to the dev path.
     let validation_safe_mode = minibook_toolkit::config::validation_safe_mode();
-    #[cfg(not(debug_assertions))]
-    let validation_safe_mode = false;
     if !validation_safe_mode {
         if store.config.autostart {
             if let Err(err) = minibook_toolkit::autostart::set_enabled(true) {
