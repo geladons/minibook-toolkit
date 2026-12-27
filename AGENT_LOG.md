@@ -1695,3 +1695,45 @@ even the pessimistic 180 MHz budget; 90 needs the 240 MHz budget — the
 documented uncertainty, now explicit in tests.
 
 416/416 tests green, linux target clean. Ceremony pending.
+
+---
+
+## Round 18 live validation — the breakthrough and the 50 Hz trap
+
+**The override works.** Byte-conservative patch built from the artifact-corrected
+generator, targeted at the active panel instance (WMI-discovered), written by
+the self-verifying helper: the Intel driver accepted it, the display attached
+cleanly, and enumeration at 1920x1200 went from `[50]` to `[50, 60, 90]` —
+measured. The stray ghost override from the mistargeted round-17 write was
+cleaned automatically by the new hygiene path.
+
+**The case-sensitivity crack.** First targeted run still hit the ghost: WMI
+reports instance ids uppercased (`4&370263ED`) while registry scan keys are
+lowercase; the case-sensitive match rejected the correct target and silently
+fell back to scan order. Fixed, extracted as pure `select_target`, covered by
+tests reproducing the exact failure shape.
+
+**The 50 Hz trap — the most important measurement of the round.** The first
+override layout (50/60/90 exact-reduced in slots 0-2) left the machine unable
+to stay at 50 Hz: volatile AND persistent applies of 50 reported success,
+read back as 50 for about a second, then the system returned to 60 on its
+own. Explanation, consistent with all community evidence: the stock 50 Hz
+mode is a VBT native timing, and the panel does not sync to 50 Hz in
+exact-reduced geometry. With an exact-reduced 50 in EDID, every 50 Hz request
+is routed to a timing that cannot scan out, and Windows falls back to the
+last working mode. This is why the community-proven override carries only the
+custom rates. The ladder is corrected to 60/90 with no 50 Hz slot; stock 50
+keeps flowing from VBT. A test asserts no slot ever carries exact-reduced 50.
+
+**Watchdog lesson.** The guard mechanism itself is sound (launched directly
+from bash it completes its cycle correctly), but PowerShell `Start-Process`
+with an argument array did not produce a working guard process — the trial
+choreography must verify the guard is alive before applying. Also measured:
+revert-by-watchdog only works when the restore rate itself syncs — a guard
+restoring to exact-reduced 50 would have reverted into a dead mode.
+
+**Boot-safety mitigation applied.** Because a persistent 50 Hz write had
+landed in the mode database during revert testing, the boot path briefly
+pointed at the unsyncable timing. Corrected user-mode (no elevation needed):
+persistent 60 Hz written — the scanout-proven mode is what a boot lands on
+while the corrected override layout is prepared.

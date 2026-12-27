@@ -189,14 +189,19 @@ pub fn patch_detailed_timings(original: &[u8], timings: &[Timing]) -> Option<Vec
     Some(out)
 }
 
-/// The canonical ladder for this panel. 50 leads so the preferred timing
-/// stays closest to stock; 60 is the realistic target (159-150 MHz fits
-/// even a 180 MHz eDP link budget), 90 the stretch goal documented working
-/// on multiple units. 75 is deliberately absent: its pixel clock lands in
-/// the worst part of the link-cap uncertainty range without buying
-/// anything 90 doesn't do better.
+/// The canonical ladder for this panel: 60 then 90 — and deliberately NO
+/// 50 Hz custom timing. Round-18 live validation established why: the
+/// stock 50 Hz mode is a VBT native timing, and the panel does not sync to
+/// the same rate in exact-reduced geometry — an override carrying a 50 Hz
+/// exact-reduced slot leaves the machine with NO working fallback rate,
+/// because Windows now routes every 50 Hz request through the EDID timing
+/// that cannot scan out. This is exactly why the community-proven override
+/// contains only the custom rates: stock 50 keeps flowing from the driver
+/// VBT untouched, and the ladder adds what does not exist stock.
+/// 75 is likewise absent: its pixel clock sits in the worst part of the
+/// eDP link-cap uncertainty band without buying anything 90 doesn't.
 pub fn ladder_timings() -> Vec<Timing> {
-    [50u32, 60, 90]
+    [60u32, 90]
         .iter()
         .map(|rate| cru_exact_reduced(1200, 1920, *rate))
         .collect()
@@ -234,7 +239,7 @@ mod tests {
 
     #[test]
     fn ladder_rates_decode_back_to_integer_refresh() {
-        for rate in [50u32, 60, 90] {
+        for rate in [60u32, 90] {
             let t = cru_exact_reduced(1200, 1920, rate);
             assert_eq!(t.refresh_millihz(), rate * 1000, "rate {rate}");
         }
@@ -277,17 +282,31 @@ mod tests {
         ];
         original[54..72].copy_from_slice(&vga);
         let patched = patch_detailed_timings(&original, &ladder_timings()).unwrap();
-        // three ladder entries occupy slots 0-2; VGA lands in slot 3
-        assert_eq!(&patched[54 + 3 * 18..54 + 4 * 18], &vga, "VGA relocated verbatim");
+        // two ladder entries occupy slots 0-1; VGA lands in slot 2
+        assert_eq!(&patched[54 + 2 * 18..54 + 3 * 18], &vga, "VGA relocated verbatim");
     }
 
     #[test]
-    fn patch_first_slot_is_stock_50() {
+    fn patch_leads_with_60_and_carries_no_50hz_custom() {
+        // Load-bearing layout invariant: the ladder must never contain a
+        // 50 Hz exact-reduced timing — the panel does not sync to it, and
+        // its presence in EDID hijacks every 50 Hz request away from the
+        // working VBT mode. Round-18 measured this live: with a 50 Hz
+        // custom slot present, the system physically could not stay at 50.
         let mut original = [0u8; 128];
         original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
         let patched = patch_detailed_timings(&original, &ladder_timings()).unwrap();
         let clock_units = patched[54] as u32 | ((patched[55] as u32) << 8);
-        assert_eq!(clock_units * 10, cru_exact_reduced(1200, 1920, 50).pixel_clock_khz);
+        assert_eq!(clock_units * 10, cru_exact_reduced(1200, 1920, 60).pixel_clock_khz);
+        for slot in 0..4 {
+            let base = 54 + slot * 18;
+            let units = patched[base] as u32 | ((patched[base + 1] as u32) << 8);
+            assert_ne!(
+                units * 10,
+                cru_exact_reduced(1200, 1920, 50).pixel_clock_khz,
+                "slot {slot} must not carry exact-reduced 50 Hz"
+            );
+        }
     }
 
     #[test]
