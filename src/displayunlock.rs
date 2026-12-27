@@ -86,6 +86,72 @@ fn display_enum_root() -> winreg::RegKey {
     ).expect("DISPLAY enum root must be readable by any user")
 }
 
+/// Instance path of the panel backing the ATTACHED desktop display.
+/// Round-17 live validation caught the fatal flaw of scan-order discovery:
+/// this machine carries a second EDID-bearing instance (`1&8713bca&0&UID0`)
+/// that sorts before the real panel (`4&370263ed&0&UID8388713`). An
+/// override written to the wrong instance is inert — and worse, it passes
+/// the attach self-check because it never affects anything, reporting a
+/// vacuous "ok". The only correct target is the instance the driver
+/// actually attached.
+///
+/// Round-18 pre-flight then killed the first implementation idea: the
+/// display device's DeviceKey points into Control\Video, not the enum
+/// tree — the instance cannot be parsed from it. What does carry the
+/// truth is WMI's Win32_DesktopMonitor.PNPDeviceID, verified on this
+/// machine to report exactly the active panel's instance. Queried through
+/// PowerShell, consistent with how this module already drives adapter
+/// restarts; the string is pure ASCII, so console encoding cannot
+/// corrupt it.
+#[cfg(windows)]
+pub fn active_panel_instance() -> Option<String> {
+    let output = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-CimInstance Win32_DesktopMonitor -ErrorAction SilentlyContinue | Select-Object -First 1).PNPDeviceID",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.trim();
+    // shape: DISPLAY\MS_0000\4&370263ED&0&UID8388713
+    let upper = line.to_ascii_uppercase();
+    let pos = upper.find("DISPLAY\\")?;
+    let tail = &line[pos + "DISPLAY\\".len()..];
+    let mut parts = tail.split('\\');
+    let mfr = parts.next()?;
+    let inst = parts.next()?;
+    if mfr.is_empty() || inst.is_empty() {
+        return None;
+    }
+    Some(format!("{}\\{}", mfr, inst))
+}
+
+#[cfg(not(windows))]
+pub fn active_panel_instance() -> Option<String> {
+    None
+}
+
+/// The single correct target instance for override writes AND removals:
+/// the active panel when identifiable and EDID-bearing, scan order only
+/// as a last resort. Every override mutation must go through here — the
+/// round-17 ghost instance is what any other selection risks hitting.
+#[cfg(windows)]
+fn target_instance() -> Result<String, String> {
+    let instances = find_panel_instances();
+    if instances.is_empty() {
+        return Err("no EDID-bearing internal panel instance found".to_owned());
+    }
+    Ok(active_panel_instance()
+        .filter(|a| instances.iter().any(|i| i == a))
+        .unwrap_or_else(|| instances[0].clone()))
+}
+
 /// Find internal-panel monitor instances: subkeys of Enum\DISPLAY whose
 /// `Device Parameters` carry an EDID value. On the MiniBook X exactly one
 /// exists — the Intel driver's synthetic panel representation.
@@ -136,7 +202,12 @@ pub fn override_present(_instance: &str) -> bool {
 /// Full user-mode status snapshot for the settings UI.
 pub fn status() -> OverrideStatus {
     let instances = find_panel_instances();
-    let panel_instance = instances.first().cloned();
+    // Same targeting discipline as the write path: the user-facing truth
+    // about overrides concerns the active panel, not a ghost instance
+    // that happens to sort first.
+    let panel_instance = active_panel_instance()
+        .filter(|a| instances.iter().any(|i| i == a))
+        .or_else(|| instances.first().cloned());
     let present = panel_instance
         .as_deref()
         .map(override_present)
@@ -356,11 +427,7 @@ fn delete_override(instance: &str) -> Result<(), String> {
 /// Elevated write or removal for the self-discovered panel instance.
 #[cfg(windows)]
 fn write_override(operation: OverrideOperation) -> Result<String, String> {
-    let instances = find_panel_instances();
-    let instance = match instances.len() {
-        0 => return Err("no EDID-bearing internal panel instance found".to_owned()),
-        _ => instances[0].clone(),
-    };
+    let instance = target_instance()?;
     match operation {
         OverrideOperation::Apply => {
             let original = read_original_edid(&instance)?;
@@ -411,10 +478,12 @@ fn verify_or_rollback(operation: OverrideOperation) -> (String, String) {
             "override active and display attached".to_owned(),
         );
     }
-    // Broken state confirmed — undo our own write immediately.
-    let instances = find_panel_instances();
-    if let Some(instance) = instances.first() {
-        let _ = delete_override(instance);
+    // Broken state confirmed — undo our own write immediately. Same
+    // targeting discipline as the write path: deleting the ghost's empty
+    // key while the poison sits on the real instance would be a rollback
+    // that reports success and changes nothing.
+    if let Ok(instance) = target_instance() {
+        let _ = delete_override(&instance);
     }
     let _ = restart_graphics_adapter();
     std::thread::sleep(std::time::Duration::from_secs(15));
@@ -517,9 +586,8 @@ pub fn run_helper_cli(job_path: &Path) -> i32 {
             // override rather than leave untested state behind, because a
             // restart we cannot complete is exactly the failure shape the
             // round-16 incident taught us to fear.
-            let instances = find_panel_instances();
-            if let Some(instance) = instances.first() {
-                let _ = delete_override(instance);
+            if let Ok(instance) = target_instance() {
+                let _ = delete_override(&instance);
             }
             finish(&result_path, "error", &format!("{}; override removed again as a precaution", detail));
             return 1;

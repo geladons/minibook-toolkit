@@ -2940,7 +2940,7 @@ impl ToolkitApp {
                 }
 
                 let unlock = self.store.config.display_unlock.clone();
-                for rate in [50u32, 60, 75, 90] {
+                for rate in [50u32, 60, 90] {
                     if !status.enumerated_rates.contains(&rate) {
                         continue;
                     }

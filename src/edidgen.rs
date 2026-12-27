@@ -1,25 +1,38 @@
-//! EDID construction for the refresh-unlock ladder (round 16).
+//! EDID detailed-timing construction for the refresh-unlock ladder.
 //!
-//! The MiniBook X internal panel is physically a portrait 1200x1920 DSI
-//! panel; the Intel driver rotates the desktop to landscape 1920x1200 and
-//! exposes the panel to Windows as a generic MS_0000 monitor whose registry
-//! EDID is a nearly-empty synthetic stub. The stock enumeration therefore
-//! offers exactly one refresh rate — 50 Hz — even though community evidence
-//! (linux-minibook-x, muxup's MiniBook X notes) shows the panel hardware
-//! accepts 60 and in some units up to 90 Hz: CHUWI locked 50 because a
-//! fraction of panels show white-line artifacts at 60, so whether a given
-//! unit tolerates more is a manufacturing lottery.
+//! Round-18 rewrite driven by a byte-level artifact instead of spec
+//! reading: the proven-working `90hz.bin` that a MiniBook X owner exported
+//! from CRU and shared on the CHUWI forum (thread 41613, post 19 — the
+//! machine runs that override daily at 90 Hz). Decoding it taught four
+//! things spec reading had not:
 //!
-//! This module builds a complete, checksummed EDID base block whose four
-//! detailed timing descriptors are the ladder 50/60/75/90 at the panel's
-//! native portrait geometry, timed per CVT reduced blanking — the exact
-//! timing family CRU's "Exact reduced" produced in the documented working
-//! case (1200x1920 @ 60 Hz → 159.12 MHz pixel clock, 1360x1950 totals —
-//! reproduced by unit test below). Everything here is pure math: no I/O,
-//! no registry, no hardware contact — the write path lives elsewhere.
+//! 1. CRU's "Exact reduced" for this panel is NOT the CVT-RB geometry the
+//!    round-16/17 math produced. The working timing uses horizontal blank
+//!    80 (front porch 24, sync 32, back porch 24) and vertical blank 30
+//!    (front porch 3, sync 10, back porch 17) — totals 1280x1950 — with the
+//!    pixel clock the exact rate multiple: 90 Hz = 224.64 MHz, not the
+//!    238.68 MHz the earlier math generated.
+//! 2. Custom resolutions occupy the FIRST detailed slots (slot 0 is the
+//!    preferred timing); the original VGA timing is relocated, not erased.
+//! 3. Unused slots carry dummy descriptors (tag 0x10), not zero bytes.
+//! 4. The stock 50 Hz mode needs no slot at all: it comes from the driver
+//!    VBT, not from EDID — the proven override contains no 50 Hz timing
+//!    yet the mode obviously remained available. We still include one:
+//!    slot 0 at 50 Hz keeps the preferred timing closest to stock, so a
+//!    driver restart never lands the machine on an experimental rate by
+//!    default.
+//!
+//! A third bug the artifact exposed in the round-16/17 serializer: DTD
+//! bytes 10/11 were written with swapped semantics. Per the EDID spec,
+//! byte 10 carries the LOW nibbles of vertical sync offset/width and byte
+//! 11 the high bits of all four sync quantities — the artifact has
+//! byte10=0x3a (offset 3, width 10) and byte11=0x00, which the old code
+//! produced inverted, silently corrupting every timing it wrote.
+//!
+//! Everything here is pure math: no I/O, no registry, no hardware contact.
 
 /// One detailed timing in the quantities EDID stores: active pixels/lines,
-/// blanking totals and sync placement. Pixels are panel-native orientation.
+/// blanking and sync placement. Pixels are panel-native orientation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
     pub pixel_clock_khz: u32,
@@ -49,55 +62,46 @@ impl Timing {
     }
 }
 
-/// CVT reduced-blanking timing for an exact integer refresh rate.
+/// CRU "Exact reduced" as decoded from the proven-working artifact:
+/// fixed blanking geometry, pixel clock exactly rate x totals.
 ///
-/// Horizontal geometry is fixed by the standard: front porch 48, sync 32,
-/// back porch 80 — blank 160. Vertical uses front porch 3 and sync 5 with
-/// the back porch taking the remainder of the smallest blank that still
-/// yields the exact rate, mirroring what CRU's "Exact reduced" computes.
-/// The minimal vertical blank is 30 lines, the value the documented working
-/// MiniBook X 60 Hz mode used (vtotal 1950 for 1920 active).
-pub fn exact_reduced(h_active: u32, v_active: u32, refresh_hz: u32) -> Timing {
-    let h_blank = 160u32;
-    let h_total = h_active + h_blank;
-    // Smallest vertical blank that keeps timing legal; then nudge upward
-    // until the resulting pixel clock reproduces the requested rate after
-    // the 10 kHz quantization EDID detailed timings are stored in —
-    // otherwise the stored clock decodes to a slightly off-integer refresh,
-    // which is exactly what "Exact reduced" exists to avoid.
-    let mut v_blank = 30u32;
-    let clock_khz = loop {
-        let v_total = v_active + v_blank;
-        let exact = h_total as u64 * v_total as u64 * refresh_hz as u64;
-        // exact is pixels per second; kHz is /1000
-        let khz = exact / 1000;
-        let rounded = ((khz + 9) / 10) * 10;
-        let decoded_millihz =
-            (rounded as u64 * 1_000_000) / (h_total as u64 * v_total as u64);
-        let target_millihz = refresh_hz as u64 * 1000;
-        let error = decoded_millihz.abs_diff(target_millihz);
-        if error <= 20 {
-            break rounded as u32;
-        }
-        v_blank += 1;
-        if v_blank > 400 {
-            break rounded as u32;
-        }
-    };
+/// The blanking is resolution-fixed rather than rate-dependent, so one
+/// formula serves the whole ladder; the 90 Hz instance is byte-identical
+/// to the community-proven override (unit test below).
+pub fn cru_exact_reduced(h_active: u32, v_active: u32, refresh_hz: u32) -> Timing {
+    let h_blank = 80u32;
+    let v_blank = 30u32;
+    let h_total = (h_active + h_blank) as u64;
+    let v_total = (v_active + v_blank) as u64;
+    let clock_khz = (h_total * v_total * refresh_hz as u64 / 1000) as u32;
     Timing {
         pixel_clock_khz: clock_khz,
         h_active,
         h_blank,
         v_active,
         v_blank,
-        h_front_porch: 48,
+        h_front_porch: 24,
         h_sync: 32,
         v_front_porch: 3,
-        v_sync: 5,
+        v_sync: 10,
     }
 }
 
 /// Serialize one timing into the 18-byte EDID detailed timing descriptor.
+///
+/// Byte layout per the EDID 1.3 spec, cross-checked against the artifact:
+///   0-1  pixel clock in 10 kHz units, little-endian
+///   2-4  horizontal active/blank with high nibbles packed in byte 4
+///   5-7  vertical active/blank with high nibbles packed in byte 7
+///   8    horizontal sync offset (front porch) low bits
+///   9    horizontal sync pulse width low bits
+///   10   vertical sync offset low nibble in bits 7-4, width low in 3-0
+///   11   high bits of all four sync quantities (zero for sane values)
+///   12-14 image size in mm (copied from the artifact: 300x480, the
+///        panel's aspect ratio scaled — cosmetically odd, practically
+///        irrelevant, and byte-proven)
+///   15-16 border pixels: zero
+///   17   flags: 0x1a — digital separate sync, the artifact's value
 pub fn write_dtd(t: &Timing, out: &mut [u8]) {
     debug_assert_eq!(out.len(), 18);
     out[0] = ((t.pixel_clock_khz / 10) & 0xff) as u8;
@@ -110,100 +114,72 @@ pub fn write_dtd(t: &Timing, out: &mut [u8]) {
     out[7] = ((((t.v_active >> 8) & 0xf) << 4) | ((t.v_blank >> 8) & 0xf)) as u8;
     out[8] = (t.h_front_porch & 0xff) as u8;
     out[9] = (t.h_sync & 0xff) as u8;
-    out[10] = ((((t.h_front_porch >> 8) & 0xf) << 4) | ((t.h_sync >> 8) & 0xf)) as u8;
-    out[11] = (((t.v_front_porch & 0xf) << 4) | (t.v_sync & 0xf)) as u8;
-    // physical size in mm — 150x240 mm portrait panel, matches the stock stub
-    out[12] = 150u8;
-    out[13] = 240u8;
-    out[14] = 0;
+    out[10] = (((t.v_front_porch & 0xf) << 4) | (t.v_sync & 0xf)) as u8;
+    out[11] = ((((t.h_front_porch >> 8) & 0x3) << 6)
+        | (((t.h_sync >> 8) & 0x3) << 4)
+        | (((t.v_front_porch >> 8) & 0x3) << 2)
+        | ((t.v_sync >> 8) & 0x3)) as u8;
+    out[12] = 44; // 300 mm horizontal image size, low byte (0x12c)
+    out[13] = 224; // 480 mm vertical, low byte (0x1e0)
+    out[14] = 0x11; // high nibbles: h=1, v=1
     out[15] = 0;
     out[16] = 0;
-    // separate digital sync, positive polarities — the eDP/DSI norm
-    out[17] = 0x18;
+    out[17] = 0x1a;
 }
 
-/// Build the complete 128-byte EDID base block for the refresh ladder.
-/// `timings` must lead with the stock 50 Hz mode so the override never
-/// removes the only mode known to work on every unit.
-pub fn build_base_block(timings: &[Timing]) -> [u8; 128] {
-    let mut edid = [0u8; 128];
-    edid[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
-    // manufacturer: copy the stock stub's 0x367F — the synthetic ID Windows
-    // already associates with this panel; keeping it avoids confusing any
-    // driver-side matching while the content changes underneath.
-    edid[8] = 0x36;
-    edid[9] = 0x7f;
-    edid[10] = 0x00; // product code
-    edid[11] = 0x00;
-    // serial 1, week unset, year 2002 — mirror the stub's vintage so the
-    // override reads as the same monitor generation, not a new device.
-    edid[12] = 0x01;
-    edid[16] = 0x00;
-    edid[17] = 0x0c;
-    edid[18] = 0x01; // EDID version 1.3
-    edid[19] = 0x03;
-    edid[20] = 0xa5; // digital input, as the stock stub
-    edid[21] = 0x0f; // 15 cm wide (portrait panel)
-    edid[22] = 0x18; // 24 cm tall
-    edid[23] = 0x78; // gamma 2.2
-    edid[24] = 0x2f; // preferred timing in first detailed slot
-    // chromaticity coordinates — copy the stub's plausible values verbatim
-    edid[25..35].copy_from_slice(&[0x00, 0x00, 0xa0, 0x57, 0x49, 0x9b, 0x26, 0x10, 0x48, 0x4f]);
-    // established timings: none claimed (the ladder is detailed-only)
-    edid[35] = 0x00;
-    edid[36] = 0x00;
-    edid[37] = 0x00;
-    // standard timings: all unused (0x01 filler)
-    for byte in &mut edid[38..54] {
-        *byte = 0x01;
-    }
-    // detailed timing descriptors: up to four ladder entries
-    for (index, timing) in timings.iter().take(4).enumerate() {
-        let base = 54 + index * 18;
-        write_dtd(timing, &mut edid[base..base + 18]);
-    }
-    edid[126] = 0x00; // no extension blocks
-    edid[127] = 0x00; // checksum placeholder
-    let sum: u32 = edid[..127].iter().map(|b| *b as u32).sum();
-    edid[127] = ((256 - (sum % 256)) % 256) as u8;
-    edid
-}
+/// The 18-byte dummy descriptor CRU writes into unused slots: tag 0x10.
+pub const DUMMY_DESCRIPTOR: [u8; 18] = {
+    let mut d = [0u8; 18];
+    d[3] = 0x10;
+    d
+};
 
-/// Byte-conservative override construction — the lesson of round 16's
-/// black-screen incident. The synthetic base block parsed correctly yet the
-/// Intel driver could not attach the panel across a driver restart or boot:
-/// EDID overrides are read at every driver init, and the driver's panel
-/// integration depends on bytes a synthetic block does not carry.
+/// Byte-conservative override construction with additive slot semantics —
+/// what CRU actually does, established by decoding its proven output:
 ///
-/// The proven-working method (what CRU does) is the opposite: take the
-/// monitor's own EDID bytes verbatim and rewrite ONLY the detailed timing
-/// descriptor slots. Everything else — header, vendor fields, chromaticity,
-/// feature bits, extension bytes — stays byte-identical, so whatever the
-/// driver depends on is preserved whether or not we understand it.
+///   slots 0..n-1   the custom ladder timings, first one preferred
+///   slot n         the original first detailed timing, relocated verbatim
+///                  (on this machine the legacy VGA fallback; erasing
+///                  original content is what byte-conservatism forbids)
+///   remaining      dummy descriptors, tag 0x10
 ///
-/// `original` is the registry EDID blob exactly as read (128 or 256 bytes
-/// on this machine). Returns the full override blob at the same length.
-/// Returns None when the input is structurally unusable.
+/// Everything outside bytes 54..126 — header, vendor fields, chromaticity,
+/// feature bits, extension bytes — stays byte-identical to the panel's own
+/// EDID, so whatever the driver's panel integration depends on survives
+/// whether or not we understand it.
+///
+/// `original` is the registry EDID blob exactly as read. Returns the full
+/// override blob at the same length. None when the input is structurally
+/// unusable or the ladder leaves no room for the relocated original.
 pub fn patch_detailed_timings(original: &[u8], timings: &[Timing]) -> Option<Vec<u8>> {
-    if original.len() < 128 || timings.is_empty() || timings.len() > 4 {
+    if original.len() < 128 || timings.is_empty() || timings.len() > 3 {
         return None;
     }
-    // Verify the original is an EDID at all: fixed 8-byte header.
     const HEADER: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
     if original[..8] != HEADER {
         return None;
     }
     let mut out = original.to_vec();
-    // Rewrite the detailed timing slots at bytes 54..126 — four 18-byte
-    // descriptors. Slots beyond the ladder are zeroed (a zeroed slot is
-    // defined as unused by the standard, never as a phantom mode).
-    for slot in 0..4 {
+    // Capture the original first detailed timing before overwriting: if it
+    // is a real timing (nonzero pixel clock) it earns relocation; empty or
+    // descriptor slots are not worth preserving as timings.
+    let original_slot0: [u8; 18] = original[54..72].try_into().ok()?;
+    let original_is_timing = original_slot0[0] != 0 || original_slot0[1] != 0;
+    let mut slot = 0usize;
+    for timing in timings {
         let base = 54 + slot * 18;
-        if let Some(timing) = timings.get(slot) {
-            write_dtd(timing, &mut out[base..base + 18]);
-        } else {
-            out[base..base + 18].fill(0);
-        }
+        write_dtd(timing, &mut out[base..base + 18]);
+        slot += 1;
+    }
+    if original_is_timing && slot < 4 {
+        let base = 54 + slot * 18;
+        out[base..base + 18].copy_from_slice(&original_slot0);
+        slot += 1;
+    }
+    while slot < 4 {
+        let base = 54 + slot * 18;
+        out[base..base + 18].copy_from_slice(&DUMMY_DESCRIPTOR);
+        slot += 1;
     }
     // Recompute the base-block checksum; extension bytes are untouched, so
     // their checksums remain valid by construction.
@@ -213,12 +189,16 @@ pub fn patch_detailed_timings(original: &[u8], timings: &[Timing]) -> Option<Vec
     Some(out)
 }
 
-/// The canonical ladder for this panel: stock 50 plus experimental
-/// 60/75/90, all at native portrait geometry.
+/// The canonical ladder for this panel. 50 leads so the preferred timing
+/// stays closest to stock; 60 is the realistic target (159-150 MHz fits
+/// even a 180 MHz eDP link budget), 90 the stretch goal documented working
+/// on multiple units. 75 is deliberately absent: its pixel clock lands in
+/// the worst part of the link-cap uncertainty range without buying
+/// anything 90 doesn't do better.
 pub fn ladder_timings() -> Vec<Timing> {
-    [50u32, 60, 75, 90]
+    [50u32, 60, 90]
         .iter()
-        .map(|rate| exact_reduced(1200, 1920, *rate))
+        .map(|rate| cru_exact_reduced(1200, 1920, *rate))
         .collect()
 }
 
@@ -226,55 +206,52 @@ pub fn ladder_timings() -> Vec<Timing> {
 mod tests {
     use super::*;
 
+    /// The killer test: our generated 90 Hz timing must be byte-identical
+    /// to the community-proven working override's slot 0, exported from CRU
+    /// on a real MiniBook X and shared on the CHUWI forum. If this passes,
+    /// the generator produces the exact bytes demonstrably accepted by this
+    /// panel/driver combination — no spec interpretation involved.
     #[test]
-    fn exact_reduced_reproduces_documented_working_case() {
-        // muxup's MiniBook X notes document CRU "Exact reduced" for
-        // 1200x1920 @ 60 Hz producing pixel clock 159.12 MHz and horizontal
-        // 117 kHz — i.e. totals 1360x1950. Our math must reproduce that
-        // exactly, or we are not generating the same timing family that was
-        // proven on real hardware.
-        let t = exact_reduced(1200, 1920, 60);
-        assert_eq!(t.h_total(), 1360);
+    fn generated_90hz_matches_proven_artifact_byte_for_byte() {
+        const ARTIFACT_SLOT0: [u8; 18] = [
+            0xc0, 0x57, 0xb0, 0x50, 0x40, 0x80, 0x1e, 0x70, 0x18, 0x20, 0x3a, 0x00, 0x2c, 0xe0,
+            0x11, 0x00, 0x00, 0x1a,
+        ];
+        let t = cru_exact_reduced(1200, 1920, 90);
+        let mut bytes = [0u8; 18];
+        write_dtd(&t, &mut bytes);
+        assert_eq!(bytes, ARTIFACT_SLOT0);
+    }
+
+    #[test]
+    fn artifact_geometry_decodes_as_expected() {
+        let t = cru_exact_reduced(1200, 1920, 90);
+        assert_eq!(t.h_total(), 1280);
         assert_eq!(t.v_total(), 1950);
-        assert_eq!(t.pixel_clock_khz, 159_120);
-        assert_eq!(t.refresh_millihz(), 60_000);
+        assert_eq!(t.pixel_clock_khz, 224_640);
+        assert_eq!(t.refresh_millihz(), 90_000);
     }
 
     #[test]
     fn ladder_rates_decode_back_to_integer_refresh() {
-        for rate in [50u32, 60, 75, 90] {
-            let t = exact_reduced(1200, 1920, rate);
-            let decoded = t.refresh_millihz();
-            let error = decoded.abs_diff(rate * 1000);
-            assert!(
-                error <= 20,
-                "rate {rate}: decoded {decoded} millihz, error {error}"
-            );
+        for rate in [50u32, 60, 90] {
+            let t = cru_exact_reduced(1200, 1920, rate);
+            assert_eq!(t.refresh_millihz(), rate * 1000, "rate {rate}");
         }
     }
 
     #[test]
-    fn edid_checksum_is_valid() {
-        let edid = build_base_block(&ladder_timings());
-        let sum: u32 = edid.iter().map(|b| *b as u32).sum();
-        assert_eq!(sum % 256, 0, "EDID checksum byte must zero the sum");
-    }
-
-    #[test]
-    fn first_slot_is_stock_50hz() {
-        let timings = ladder_timings();
-        assert_eq!(timings[0].refresh_millihz(), 50_000);
-        let edid = build_base_block(&timings);
-        // slot 0 pixel clock bytes reproduce the 50 Hz clock
-        let clock_units = edid[54] as u32 | ((edid[55] as u32) << 8);
-        let khz = clock_units * 10;
-        assert_eq!(khz, timings[0].pixel_clock_khz);
+    fn ladder_pixel_clocks_fit_link_budget() {
+        // 60 Hz must fit even the pessimistic 180 MHz eDP 8bpc budget;
+        // 90 Hz requires the 240 MHz budget — the documented uncertainty.
+        let t60 = cru_exact_reduced(1200, 1920, 60);
+        let t90 = cru_exact_reduced(1200, 1920, 90);
+        assert!(t60.pixel_clock_khz < 180_000, "60 Hz clock {}", t60.pixel_clock_khz);
+        assert!(t90.pixel_clock_khz < 240_000, "90 Hz clock {}", t90.pixel_clock_khz);
     }
 
     #[test]
     fn patch_preserves_everything_except_timing_slots() {
-        // Construct a fake original with distinctive bytes everywhere, then
-        // verify only bytes 54..126 changed and the checksum is valid.
         let mut original = [0xABu8; 256];
         original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
         let patched = patch_detailed_timings(&original, &ladder_timings()).unwrap();
@@ -290,12 +267,38 @@ mod tests {
     }
 
     #[test]
+    fn patch_relocates_original_first_timing() {
+        // Stock-shaped original: VGA timing in slot 0, empty slots after.
+        let mut original = [0u8; 128];
+        original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        let vga: [u8; 18] = [
+            0xc4, 0x09, 0xe0, 0xa0, 0x10, 0x80, 0x13, 0x20, 0x30, 0x20, 0x3a, 0x00, 0x78, 0xa0,
+            0x00, 0x00, 0x00, 0x1a,
+        ];
+        original[54..72].copy_from_slice(&vga);
+        let patched = patch_detailed_timings(&original, &ladder_timings()).unwrap();
+        // three ladder entries occupy slots 0-2; VGA lands in slot 3
+        assert_eq!(&patched[54 + 3 * 18..54 + 4 * 18], &vga, "VGA relocated verbatim");
+    }
+
+    #[test]
     fn patch_first_slot_is_stock_50() {
         let mut original = [0u8; 128];
         original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
         let patched = patch_detailed_timings(&original, &ladder_timings()).unwrap();
         let clock_units = patched[54] as u32 | ((patched[55] as u32) << 8);
-        assert_eq!(clock_units * 10, exact_reduced(1200, 1920, 50).pixel_clock_khz);
+        assert_eq!(clock_units * 10, cru_exact_reduced(1200, 1920, 50).pixel_clock_khz);
+    }
+
+    #[test]
+    fn patch_fills_remainder_with_dummy_descriptors() {
+        let mut original = [0u8; 128];
+        original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        // original slot0 empty -> no relocation; slots 3 must be dummy
+        let patched = patch_detailed_timings(&original, &ladder_timings()).unwrap();
+        let slot3 = &patched[54 + 3 * 18..54 + 4 * 18];
+        assert_eq!(slot3[3], 0x10, "dummy descriptor tag");
+        assert!(slot3.iter().take(3).all(|b| *b == 0));
     }
 
     #[test]
@@ -305,17 +308,14 @@ mod tests {
     }
 
     #[test]
-    fn dtd_round_trips_horizontal_geometry() {
-        let t = exact_reduced(1200, 1920, 75);
+    fn dtd_byte10_carries_vertical_sync_low_nibbles() {
+        // Regression test for the round-16/17 serializer bug: byte 10 must
+        // hold vertical sync offset/width low nibbles (0x3a for 3/10),
+        // byte 11 the high bits — zero for every sane timing.
+        let t = cru_exact_reduced(1200, 1920, 60);
         let mut bytes = [0u8; 18];
         write_dtd(&t, &mut bytes);
-        let h_active = bytes[2] as u32 + (((bytes[4] as u32) >> 4) & 0xf) * 256;
-        let h_blank = bytes[3] as u32 + ((bytes[4] as u32) & 0xf) * 256;
-        assert_eq!(h_active, 1200);
-        assert_eq!(h_blank, 160);
-        let v_active = bytes[5] as u32 + (((bytes[7] as u32) >> 4) & 0xf) * 256;
-        let v_blank = bytes[6] as u32 + ((bytes[7] as u32) & 0xf) * 256;
-        assert_eq!(v_active, 1920);
-        assert_eq!(v_blank, t.v_blank);
+        assert_eq!(bytes[10], 0x3a);
+        assert_eq!(bytes[11], 0x00);
     }
 }
