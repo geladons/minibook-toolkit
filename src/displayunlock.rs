@@ -105,31 +105,53 @@ fn display_enum_root() -> winreg::RegKey {
 /// corrupt it.
 #[cfg(windows)]
 pub fn active_panel_instance() -> Option<String> {
-    let output = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "(Get-CimInstance Win32_DesktopMonitor -ErrorAction SilentlyContinue | Select-Object -First 1).PNPDeviceID",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.trim();
-    // shape: DISPLAY\MS_0000\4&370263ED&0&UID8388713
-    let upper = line.to_ascii_uppercase();
-    let pos = upper.find("DISPLAY\\")?;
-    let tail = &line[pos + "DISPLAY\\".len()..];
-    let mut parts = tail.split('\\');
-    let mfr = parts.next()?;
-    let inst = parts.next()?;
-    if mfr.is_empty() || inst.is_empty() {
-        return None;
-    }
-    Some(format!("{}\\{}", mfr, inst))
+    // Presence-filtered scan — the only discriminator that survived
+    // empirical testing. Round-19 measured the alternatives dead:
+    // the powershell/WMI subprocess hangs in the elevated hidden-window
+    // ceremony context; EnumDisplayDevices second-stage DeviceID carries
+    // a class GUID rather than instance coordinates under the Intel
+    // driver; QueryDisplayConfig refuses ERROR_INVALID_PARAMETER here.
+    // What works: CM_Locate_DevNode presence per EDID-bearing registry
+    // instance — the ghost fails it with CR_NO_SUCH_DEVINST, measured.
+    // External monitors are present but carry their real manufacturer,
+    // so the Intel synthetic MS_0000 preference excludes them.
+    let instances = find_panel_instances();
+    let present: Vec<&String> = instances
+        .iter()
+        .filter(|inst| device_instance_present(inst))
+        .collect();
+    let pool: Vec<&String> = if present.is_empty() {
+        instances.iter().collect()
+    } else {
+        present
+    };
+    pool.iter()
+        .find(|i| i.to_ascii_uppercase().starts_with("MS_0000\\"))
+        .map(|i| (*i).clone())
+        .or_else(|| pool.first().map(|i| (*i).clone()))
+}
+
+/// Whether a monitor instance id currently exists in the device tree.
+/// CR_SUCCESS means present; anything else — most often
+/// CR_NO_SUCH_DEVINST for stale phantom entries — means it is not.
+#[cfg(windows)]
+fn device_instance_present(instance: &str) -> bool {
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_FLAGS, CONFIGRET,
+    };
+    let full: Vec<u16> = format!("DISPLAY\\{}", instance)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut devinst: u32 = 0;
+    let cr = unsafe {
+        CM_Locate_DevNodeW(
+            &mut devinst,
+            windows::core::PCWSTR(full.as_ptr()),
+            CM_LOCATE_DEVNODE_FLAGS(0),
+        )
+    };
+    cr == CONFIGRET(0)
 }
 
 #[cfg(not(windows))]
@@ -579,6 +601,17 @@ fn restart_graphics_adapter() -> Result<String, String> {
 /// Entry point of the elevated helper copy. Runs before any app startup in
 /// main.rs — no tray, no GUI, no config.
 pub fn run_helper_cli(job_path: &Path) -> i32 {
+    // Stage logging: the helper is a GUI-subsystem process — stdout and
+    // stderr go nowhere. Round-19 burned three ceremonies diagnosing
+    // silence, so every stage now appends one line to <job>.log.
+    let log_path = job_path.with_extension("log");
+    let stage = |line: &str| {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(f, "{}", line);
+        }
+    };
+    stage("helper entered");
     let finish = |result_path: &Path, status: &str, detail: &str| {
         let pairs = [
             ("status".to_owned(), status.to_owned()),
@@ -611,16 +644,21 @@ pub fn run_helper_cli(job_path: &Path) -> i32 {
 
     #[cfg(windows)]
     let exit_code: i32 = (|| {
+        stage("write_override starting");
         let write_detail = match write_override(operation) {
             Ok(detail) => detail,
             Err(detail) => {
+                stage(&format!("write_override error: {detail}"));
                 finish(&result_path, "error", &detail);
                 return 1;
             }
         };
+        stage("write_override ok");
         // The driver re-reads EDID only across an adapter restart. A brief
         // black flash is expected — same dance CRU performs.
+        stage("adapter restart starting");
         if let Err(detail) = restart_graphics_adapter() {
+            stage(&format!("adapter restart error: {detail}"));
             // The write is in but the driver never reloaded — remove the
             // override rather than leave untested state behind, because a
             // restart we cannot complete is exactly the failure shape the
@@ -633,7 +671,9 @@ pub fn run_helper_cli(job_path: &Path) -> i32 {
         }
         // Self-check while still elevated and alive: verify the display
         // attached, roll everything back automatically if it did not.
+        stage("restart done; verify starting");
         let (status, detail) = verify_or_rollback(operation);
+        stage(&format!("verify finished: {status}"));
         finish(
             &result_path,
             &status,
@@ -710,6 +750,49 @@ pub fn launch_elevated_helper(job_path: &Path) -> Result<(), String> {
     } else {
         Err(shell_execute_error_message(result))
     }
+}
+
+/// Validation-ceremony driver living inside the main binary: write job,
+/// launch the elevated helper, poll and print the terminal result. Lives
+/// here rather than in an example because the launch uses current_exe —
+/// correctness by construction, no hand-replicated protocol details.
+pub fn ceremony_cli(operation: OverrideOperation) -> i32 {
+    let job_path = std::env::temp_dir().join("mbt-unlock-job.txt");
+    cleanup_job(&job_path);
+    let _ = std::fs::remove_file(job_path.with_extension("log"));
+    if let Err(e) = write_job_file(&job_path, operation) {
+        eprintln!("write job: {e}");
+        return 1;
+    }
+    println!("job written; launching elevated helper — accept the UAC prompt");
+    if let Err(e) = launch_elevated_helper(&job_path) {
+        eprintln!("launch: {e}");
+        return 1;
+    }
+    println!("launched; polling result");
+    for tick in 0..90u32 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if let Some(result) = read_result(&job_path) {
+            if result.status != "running" {
+                println!("STATUS: {}", result.status);
+                println!("DETAIL: {}", result.detail);
+                if let Ok(log) = std::fs::read_to_string(job_path.with_extension("log")) {
+                    println!("--- helper stage log ---
+{log}");
+                }
+                return if result.status == "error" { 1 } else { 0 };
+            }
+        }
+        if tick % 10 == 9 {
+            println!("...{}s", tick + 1);
+        }
+    }
+    eprintln!("timeout waiting for helper result");
+    if let Ok(log) = std::fs::read_to_string(job_path.with_extension("log")) {
+        eprintln!("--- helper stage log at timeout ---
+{log}");
+    }
+    1
 }
 
 #[cfg(not(windows))]

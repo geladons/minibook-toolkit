@@ -37,6 +37,20 @@ fn main() -> eframe::Result<()> {
         ));
     }
 
+    // Validation-ceremony driver: write job + launch + poll in-process so
+    // the elevated helper path resolves to this binary by construction.
+    if args.len() == 3 && args[1] == "--display-unlock-ceremony" {
+        let op = match args[2].as_str() {
+            "apply" => minibook_toolkit::displayunlock::OverrideOperation::Apply,
+            "remove" => minibook_toolkit::displayunlock::OverrideOperation::Remove,
+            _ => {
+                eprintln!("usage: --display-unlock-ceremony apply|remove");
+                std::process::exit(2);
+            }
+        };
+        std::process::exit(minibook_toolkit::displayunlock::ceremony_cli(op));
+    }
+
     // Round-11 rebrand migration is the very first filesystem touch of the
     // configuration directory: the wholesale move is only possible while
     // nothing (logging included) has created the new directory yet. The
