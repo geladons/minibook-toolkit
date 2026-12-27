@@ -1737,3 +1737,48 @@ landed in the mode database during revert testing, the boot path briefly
 pointed at the unsyncable timing. Corrected user-mode (no elevation needed):
 persistent 60 Hz written — the scanout-proven mode is what a boot lands on
 while the corrected override layout is prepared.
+
+## Round 19 — CVT timing matrix trial: negative result, panel latch incident (2026-12-26 late)
+
+### Verdict evidence accumulated
+- exact-reduced 60 Hz: artifacts (stripes) — matches user's own prior CRU tests
+- exact-reduced 50 Hz: no sync at all (measured round 18)
+- CVT-RB2 60 Hz (canonical, spec-math validated against reference implementations):
+  artifacts again, but a DIFFERENT corruption pattern — proves timings reach the
+  panel and matter, but the panel cannot scan them cleanly
+- Combined with the documented panel lottery (recent N150 production units carry
+  a different panel — Korean reviews March 2025), evidence converges: this unit
+  carries the losing panel revision. Overclock almost certainly impossible here.
+
+### Infrastructure wins (committed 4cbba97)
+- discovery: pure Win32 CM presence check, no subprocess — validated live with
+  external monitor attached; ghost instances fail CR_NO_SUCH_DEVINST
+- helper stage logging to file — GUI-subsystem silence never again
+- --display-unlock-ceremony in-binary driver — correct protocol by construction
+- dlltool found in rustup self-contained dir (needed on PATH for new windows-crate
+  features): /c/Users/MiniBook/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained
+
+### POST-EXPERIMENT INCIDENT — panel latch + botched modeset recovery
+After the CVT override removal the internal panel kept showing corruption
+(heavy flicker + horizontally cropped image). Diagnosis: TCON latch — marginal
+panels hold corrupt state across mode switches; only a real power cycle clears.
+COMPLICATION: a hand-rolled python modeset-cycle recovery attempt used a
+printer-layout DEVMODE struct and scrambled topology state — the EXTERNAL
+monitor ended up rotated/flipped. Adapter-disable powercycle UAC never got
+accepted (user afk). Sleep/wake S3 power cycle executed (~00:25) — did NOT
+clear the corruption (user report). User shut down for the night — a full
+overnight power-off is the deepest possible panel power cycle; panel very
+likely recovers on its own by morning.
+
+### Tomorrow's open items (priority order)
+1. FIRST: verify internal panel state after overnight power-off. If still
+   corrupt — deeper escalation needed (driver reinstall? contact? — assess then).
+2. Fix external monitor rotation in topology DB — use CORRECT windows-crate
+   DEVMODE (examples/display_state_probe.rs reads state properly now).
+   NEVER hand-roll DEVMODE in python again — the printer-layout trap.
+3. Decide feature endgame: evidence says panel lottery lost — likely document
+   as impossible on this unit, keep the validated unlock infrastructure for
+   what it is.
+4. Cleanup big items still pending user approval: powermode-r11 9.5GB,
+   downloads 2.9GB, gta5-hang.dmp 3GB.
+5. Validation instance needs relaunch if UI trials continue.
