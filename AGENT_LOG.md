@@ -1987,3 +1987,37 @@ to rgb(36,40,53) with a 13/255 white hairline — the rail(21)->surface(26)
 settings text on wide windows was the second structural weakness. Both
 fixes live in the shared primitives, so every settings page benefits at once.
 Deployed; user visual verdict pending.
+
+### Installer chain empirically validated (round 25, same evening)
+User directive: validate on this machine, no sacrificial environment — the
+production deployment is itself replaceable test material. Built Inno
+installer 0.17.1 (4,269,530 bytes, both payloads confirmed in the
+compression log; SHA-256 05D506BFE32D9B876C577B90AE8B7650109FB384568EE9FB
+2985D82F00D91597) and ran the mechanical matrix:
+
+- fresh silent install to scratch: exit 0, both executables + LICENSE +
+  uninstaller in place, per-user uninstall registration correct, Start Menu
+  group with both links — and the already-running production tray process at
+  a foreign path SURVIVED untouched, empirically confirming the exact-path
+  termination filter protects second copies.
+- update-over-running (the test shape that caught the 0.7.0 release
+  blocker): foreign-content binary (payload + 7 overlay bytes, still a valid
+  PE) launched at the exact install path, silent re-install exit 0, foreign
+  process terminated, payload hash restored bit-perfect.
+- silent uninstall: exit 0, install dir fully removed, uninstall registry
+  key gone, Start Menu group gone, %APPDATA% config untouched (correct —
+  silent uninstall never deletes configuration).
+- final state: machine converted from the file-copy deployment to a proper
+  registered installation at the default %LOCALAPPDATA%\Programs path;
+  tray restarted, HKCU Run key correct.
+
+NOT covered here: interactive wizard-page UX (cosmetic), the legacy
+power-mode migration path (no legacy Inno registration exists on this
+machine — migration cannot fire; would need a staged 0.10 install), and the
+hardware-service deploy/remove cycle (explicitly interactive-UAC by design,
+validated pre-rebrand per docs/HW_VALIDATION_VERDICT.md).
+
+Linux cross-compile gate repaired the same round: the round-23/24 download
+workers referenced cfg(windows)-gated catalog/portal clients unconditionally;
+windows impls now gated, non-windows builds get honest "Windows-only feature"
+stubs. Full release matrix green: 447/447 tests, release build, linux check.
