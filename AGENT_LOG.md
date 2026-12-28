@@ -2046,5 +2046,5 @@ GetLogicalDrives/GetDiskFreeSpaceExW. Zero WMI dependency — the card renders
 instantly even when WMI is broken. Rendered as the first card of the
 hardware page (the machine introduces itself before the controls that act
 on it), Russian pluralization for thread counts handled by a Slavic-rules
-helper. About page gained the author card: NarihitoM with the GitHub
+helper. About page gained the author card: geladons with the GitHub
 profile link. 452/452 tests green, linux cross-compile gate green.

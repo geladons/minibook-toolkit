@@ -3637,13 +3637,13 @@ impl ToolkitApp {
         subheading(ui, strings.settings_about_author_header);
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("NarihitoM")
+                egui::RichText::new("geladons")
                     .size(12.0)
                     .color(theme::text_primary()),
             );
             ui.hyperlink_to(
-                egui::RichText::new("github.com/NarihitoM").size(11.0),
-                "https://github.com/NarihitoM",
+                egui::RichText::new("github.com/geladons").size(11.0),
+                "https://github.com/geladons",
             );
         });
         ui.label(
