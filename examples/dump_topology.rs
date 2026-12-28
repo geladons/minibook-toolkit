@@ -24,7 +24,7 @@ fn main() {
             mode_vec.as_mut_ptr(),
             None,
         );
-        println!("query db: {r} paths={paths}");
+        println!("query db: {:?} paths={paths}", r.0);
         for (i, p) in path_vec.iter().enumerate().take(paths as usize) {
             let rotation = p.targetInfo.rotation;
             let output = p.targetInfo.outputTechnology;

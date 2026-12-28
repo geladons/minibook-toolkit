@@ -1931,3 +1931,26 @@ observation on next reboot, WU re-offer surveillance.
 - direct thread confirms the "Intel graphics update -> flicker" regression
 - U300 panel is 50Hz native; CRU overclock does not apply (unlike N150)
 - serial-based driver packages confirmed working by other owners
+
+### Round-24 trailing: sysgate root cause + factory channel in product
+
+**Sysgate silent deaths solved.** Four unexplained server deaths in one day,
+no crash evidence anywhere — because there was no crash. The scheduled task
+carried schtasks defaults `StopIfGoingOnBatteries=true` +
+`DisallowStartIfOnBatteries=true`: every battery transition (car power flaps
+constantly) made Task Scheduler kill the server, by design, silently. Fixed
+live (Set-ScheduledTaskSettingsSet) and in sg.rs install — new installs strip
+the power conditions. Bonus latent-crash hardening: String::truncate at
+MAX_CAPTURE could panic mid-codepoint on large multibyte output, killing the
+server invisibly — now cuts back to the nearest char boundary. New server
+binary deployed and verified live.
+
+**Factory channel shipped in the app.** The devices-page gfx card gained a
+second action: fetch the factory driver package straight from the CHUWI
+support portal. Chain: machine_serial() (CIM Win32_BIOS through powershell —
+wmic is being removed from Windows) -> PortalClient::factory_downloads ->
+pick the Drivers entry -> pCloud direct payload -> download_verified with
+sha256=None (pCloud publishes no hash; the truncation check is the integrity
+floor and zip crc32 verifies members at install time). Separate event/state
+lane so both channels can never tear each other's progress. en/ru strings.
+447/447 lib tests green, release built and deployed user-level.

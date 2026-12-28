@@ -104,6 +104,52 @@ fn export_device_report_impl(scan: &crate::devhealth::DeviceScan) -> Result<Stri
     crate::driverdb::export_report(scan)
 }
 
+/// Round-24 worker body: the factory channel. Resolve the machine's own
+/// serial against the CHUWI support portal, pick the Drivers entry, resolve
+/// the pCloud publink to its direct payload and stream it down. pCloud
+/// publishes no hash — the truncation check of download_verified is the
+/// integrity floor, and the zip's own crc32 verifies every member at
+/// install time.
+fn fetch_factory_package_impl(
+    tx: &std::sync::mpsc::Sender<BackendEvent>,
+    egui_ctx: &egui::Context,
+) -> Result<String, String> {
+    let serial = crate::chuwiportal::machine_serial()?;
+    let client = crate::chuwiportal::live::PortalClient::new()?;
+    let downloads = client.factory_downloads(&serial)?;
+    let (_entry, file) = downloads
+        .iter()
+        .find(|(e, _f)| e.name.eq_ignore_ascii_case("drivers"))
+        .or_else(|| downloads.first())
+        .ok_or_else(|| "portal resolved zero download entries".to_owned())?;
+    let url = file.url();
+    let name = url
+        .rsplit('/')
+        .next()
+        .filter(|n| n.ends_with(".zip"))
+        .unwrap_or("chuwi-factory-drivers.zip")
+        .to_owned();
+    let dir = dirs::download_dir()
+        .or_else(dirs::document_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    let dest = dir.join(&name);
+    let info = crate::driverfetch::DownloadInfo {
+        url,
+        file_name: name,
+        sha256_base64: None,
+    };
+    let catalog = crate::driverfetch::CatalogClient::new()?;
+    let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    catalog.download_verified(&info, &dest, |done, total| {
+        if last_emit.elapsed() >= std::time::Duration::from_secs(1) {
+            last_emit = std::time::Instant::now();
+            let _ = tx.send(BackendEvent::FactoryFetchProgress { done, total });
+            egui_ctx.request_repaint();
+        }
+    })?;
+    Ok(dest.display().to_string())
+}
+
 enum BackendEvent {
     SwitchFinished {
         mode: Mode,
@@ -306,6 +352,15 @@ enum BackendEvent {
     GfxDriverFetchFinished {
         result: Result<String, String>,
     },
+    /// Round-24 factory-channel transfer progress — same shape as the
+    /// catalog fetch, separate state so the two can never tear each other.
+    FactoryFetchProgress {
+        done: u64,
+        total: Option<u64>,
+    },
+    FactoryFetchFinished {
+        result: Result<String, String>,
+    },
     /// Hotkey fan-override cycle worker completed: the queried-then-applied
     /// fan preset or the honest failure (service absent/refusing). Separate
     /// from the settings-triggered fan apply because the trigger differs.
@@ -442,6 +497,11 @@ pub struct ToolkitApp {
     pub(crate) gfx_fetch_in_progress: bool,
     pub(crate) gfx_fetch_progress: Option<(u64, Option<u64>)>,
     pub(crate) gfx_fetch_result: Option<Result<String, String>>,
+    /// Round-24 factory-channel fetch: separate state so both channels can
+    /// run without tearing each other's progress display.
+    pub(crate) factory_fetch_in_progress: bool,
+    pub(crate) factory_fetch_progress: Option<(u64, Option<u64>)>,
+    pub(crate) factory_fetch_result: Option<Result<String, String>>,
     pub(crate) device_scan_error: Option<String>,
     pub(crate) device_scan_loading: bool,
     pub(crate) device_export_in_progress: bool,
@@ -769,6 +829,9 @@ impl ToolkitApp {
             gfx_fetch_in_progress: false,
             gfx_fetch_progress: None,
             gfx_fetch_result: None,
+            factory_fetch_in_progress: false,
+            factory_fetch_progress: None,
+            factory_fetch_result: None,
             device_scan_error: None,
             device_scan_loading: false,
             device_export_in_progress: false,
@@ -1355,6 +1418,29 @@ impl ToolkitApp {
         if let Err(err) = spawn_result {
             self.gfx_fetch_in_progress = false;
             crate::logging::log_line(&format!("gfx fetch worker spawn failed: {err}"));
+        }
+    }
+
+    /// Round-24 factory channel — same worker shape as the catalog fetch.
+    pub(crate) fn fetch_factory_package(&mut self) {
+        if self.factory_fetch_in_progress {
+            return;
+        }
+        self.factory_fetch_in_progress = true;
+        self.factory_fetch_result = None;
+        self.factory_fetch_progress = None;
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("minibook-toolkit-factory-fetch".to_owned())
+            .spawn(move || {
+                let result = fetch_factory_package_impl(&tx, &egui_ctx);
+                let _ = tx.send(BackendEvent::FactoryFetchFinished { result });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.factory_fetch_in_progress = false;
+            crate::logging::log_line(&format!("factory fetch worker spawn failed: {err}"));
         }
     }
 
@@ -2601,6 +2687,17 @@ impl ToolkitApp {
                     Err(e) => crate::logging::log_line(&format!("gfx driver fetch failed: {e}")),
                 }
                 self.gfx_fetch_result = Some(result);
+            }
+            BackendEvent::FactoryFetchProgress { done, total } => {
+                self.factory_fetch_progress = Some((done, total));
+            }
+            BackendEvent::FactoryFetchFinished { result } => {
+                self.factory_fetch_in_progress = false;
+                match &result {
+                    Ok(path) => crate::logging::log_line(&format!("factory package fetch done: {path}")),
+                    Err(e) => crate::logging::log_line(&format!("factory package fetch failed: {e}")),
+                }
+                self.factory_fetch_result = Some(result);
             }
             BackendEvent::DeviceReportFinished { result } => {
                 self.device_export_in_progress = false;
@@ -4214,6 +4311,9 @@ impl ToolkitApp {
             }
             SettingsAction::FetchStableGfxDriver => {
                 self.fetch_stable_gfx_driver();
+            }
+            SettingsAction::FetchFactoryPackage => {
+                self.fetch_factory_package();
             }
             SettingsAction::RunOnboardingWizard => {
                 self.open_onboarding();

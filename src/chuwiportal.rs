@@ -144,6 +144,39 @@ pub fn selectsn_body(serial: &str) -> String {
     format!("serial_number={encoded}")
 }
 
+/// The machine's own BIOS serial — the portal key. Read through PowerShell
+/// CIM because wmic is being removed from Windows and the raw WMI FFI weight
+/// is not justified for one user-consented lookup in a worker thread.
+#[cfg(windows)]
+pub fn machine_serial() -> Result<String, String> {
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-CimInstance Win32_BIOS).SerialNumber",
+        ])
+        .output()
+        .map_err(|e| format!("powershell spawn: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "serial query failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let serial = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // Sanity: real serials are alphanumeric-ish and longer than a stub.
+    // VMs and dirty boxes report things like "0" or "To Be Filled By O.E.M."
+    if serial.len() < 6 {
+        return Err(format!("machine reports implausible serial {serial:?}"));
+    }
+    Ok(serial)
+}
+
+#[cfg(not(windows))]
+pub fn machine_serial() -> Result<String, String> {
+    Err("windows-only operation".to_owned())
+}
+
 /// Live client — reuses the driverfetch WinINet session machinery; the
 /// module boundary here is about *what* is fetched, not *how*.
 #[cfg(windows)]

@@ -3227,6 +3227,45 @@ impl ToolkitApp {
                     }),
             );
         }
+        // --- round-24 factory channel: CHUWI support portal by machine serial ---
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let fetching = self.factory_fetch_in_progress;
+            if ui
+                .add_enabled(!fetching, egui::Button::new(strings.settings_factory_fetch_button))
+                .clicked()
+            {
+                self.settings_actions.push(SettingsAction::FetchFactoryPackage);
+            }
+            if fetching {
+                let progress_text = match self.factory_fetch_progress {
+                    Some((done, Some(total))) if total > 0 => strings
+                        .settings_gfx_fetch_progress_known
+                        .replace("{pct}", &(done * 100 / total.max(1)).to_string())
+                        .replace("{mb}", &(done / 1_048_576).to_string()),
+                    Some((done, _)) => strings
+                        .settings_gfx_fetch_progress_unknown
+                        .replace("{mb}", &(done / 1_048_576).to_string()),
+                    None => strings.settings_gfx_fetch_starting.to_owned(),
+                };
+                caption(ui, &progress_text);
+            }
+        });
+        if let Some(result) = &self.factory_fetch_result {
+            let (text, ok) = match result {
+                Ok(path) => (strings.settings_gfx_fetch_done.replace("{path}", path), true),
+                Err(error) => (strings.settings_gfx_fetch_failed.replace("{error}", error), false),
+            };
+            ui.label(
+                egui::RichText::new(ellipsize_str(&text, 110))
+                    .size(10.0)
+                    .color(if ok {
+                        theme::text_secondary()
+                    } else {
+                        Color32::from_rgb(235, 120, 90)
+                    }),
+            );
+        }
         });
         ui.add_space(4.0);
 
@@ -4126,6 +4165,7 @@ pub enum SettingsAction {
     /// Microsoft Update Catalog (SHA-256 verified). Download only — the
     /// install step is a separate consented action.
     FetchStableGfxDriver,
+    FetchFactoryPackage,
     /// Re-open the first-run wizard from About. This is an explicit manual
     /// re-entry: the automatic one-shot lifecycle remains terminal, while the
     /// wizard itself again resumes as in-progress until completed/skipped.

@@ -501,6 +501,7 @@ pub struct Strings {
     pub settings_gfx_note_facts_missing: &'static str,
     pub settings_gfx_guidance: &'static str,
     pub settings_gfx_fetch_button: &'static str,
+    pub settings_factory_fetch_button: &'static str,
     pub settings_gfx_fetch_starting: &'static str,
     /// Parameterized: {pct} {mb}.
     pub settings_gfx_fetch_progress_known: &'static str,
@@ -1200,6 +1201,7 @@ pub const EN: Strings = Strings {
     settings_gfx_note_facts_missing: "Graphics driver facts are not available yet — the scan may still be enriching, or the adapter is degraded.",
     settings_gfx_guidance: "If the display is misbehaving: prefer drivers from the machine vendor or versions the community runs stable; back up the current driver before any change; never uninstall the graphics driver without a downloaded replacement ready.",
     settings_gfx_fetch_button: "Fetch known-stable graphics driver",
+    settings_factory_fetch_button: "Fetch factory driver package (CHUWI)",
     settings_gfx_fetch_starting: "contacting the catalog…",
     settings_gfx_fetch_progress_known: "downloading {pct}% ({mb} MB, SHA-256 verified)",
     settings_gfx_fetch_progress_unknown: "downloaded {mb} MB…",
@@ -1712,6 +1714,7 @@ pub const RU: Strings = Strings {
     settings_gfx_note_facts_missing: "Сведения о графическом драйвере пока недоступны — сканирование ещё обогащается, либо адаптер деградирован.",
     settings_gfx_guidance: "Если экран ведёт себя плохо: предпочитайте драйверы от вендора машины или версии, которые сообщество гоняют стабильно; перед любой заменой сделайте бэкап текущего драйвера; никогда не удаляйте графический драйвер, не имея под рукой скачанной замены.",
     settings_gfx_fetch_button: "Скачать стабильный графический драйвер",
+    settings_factory_fetch_button: "Скачать заводской пакет драйверов (CHUWI)",
     settings_gfx_fetch_starting: "соединяемся с каталогом…",
     settings_gfx_fetch_progress_known: "загружено {pct}% ({mb} МБ, SHA-256 проверен)",
     settings_gfx_fetch_progress_unknown: "загружено {mb} МБ…",
