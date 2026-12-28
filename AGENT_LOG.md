@@ -2161,3 +2161,72 @@ placeholders; the log no longer carries real device paths.
 - Panel flicker was still reported at stock 50 Hz while an external
   monitor was mirrored; whether the panel, the driver, or the mirror
   topology is responsible is undiagnosed.
+
+## Round 27 (2026-12-28, afternoon) — high-DPI work-area adaptation, measured on the live display
+
+User-reported defect: on the external 2340x1080 display at 175% scale the
+flyout panel could not fit the screen. Everything in this round is measured
+on that exact display through per-monitor DPI-aware Win32 queries — no
+assumed scale factors.
+
+### Measurements
+
+- The display's real geometry: physical bounds 2340x1080, effective DPI 168
+  (1.75x), work area 0,0..2340,996 (taskbar reserves 84 physical px). In
+  logical egui points: 1337.14 x 569.14. The full single-column flyout is
+  812 pt tall — it never fit, and font shrinking was rejected as a fix.
+- Validation instances ran with isolated config, unique tray GUID and the
+  in-memory validation backend (no machine writes). Window rectangles were
+  sampled by HWND every 150 ms with the thread at per-monitor-aware DPI
+  context, comparing against `GetMonitorInfoW` rcWork.
+- Flyout, EN and RU: settles at physical (1129,198)-(2298,982) = 1169x784 px
+  = exactly 668x448 logical pt — the two-column plan. Fully inside the work
+  area. During the first second the window grows upward as telemetry rows
+  land (475..983 -> 198..982): the bottom edge moves at most 1 px, so the
+  re-anchor keeps the panel hanging from the tray instead of overflowing.
+- Settings, EN and RU: 1424x951 px outer (813x543 pt) fully inside the work
+  area; inner height caps at ~497 pt instead of the wanted 620 because the
+  usable work height is only 569 pt.
+- Onboarding, EN and RU: 1109x951 px outer, same vertical cap, fully inside.
+- Captures reviewed visually in both languages: no text overflow in the
+  308 pt columns, no overlapping columns, ghost buttons fit.
+- Known cosmetic limitation kept: on window creation the frame appears at a
+  default position for up to ~150 ms before the re-assert moves it (the
+  pre-existing round-5 winit quirk), unchanged by this round.
+
+### Engineering decisions
+
+- Short, wide work areas reflow the flyout into two shared 308 pt columns
+  (668 pt total) instead of shrinking text or forcing scroll. Left column:
+  modes, quick controls, power toggles. Right column: telemetry, sleep,
+  bottom-pinned action row. Scroll appears only when even that cannot fit.
+- The wide/single decision is made once per work-area size against the
+  heights the ENABLED display items will occupy — not against what telemetry
+  has arrived so far — so late telemetry never reshapes an open window.
+- Flyout, settings and onboarding now share one truthful source of monitor
+  geometry: `Shell_NotifyIconGetRect` -> `MonitorFromPoint` ->
+  `GetMonitorInfoW` rcWork converted at `GetDpiForMonitor(MDT_EFFECTIVE_DPI)`
+  times the egui zoom factor. The previous guess "whole monitor minus 48 pt"
+  is only the non-Windows/API-failure fallback. Negative monitor origins and
+  work areas smaller than the window are handled without inverted clamps.
+- Installer metadata defects found in audit and fixed: the installer's own
+  FileVersion was stuck at 0.11.0.0 (now derived from MyAppVersion) and the
+  publisher/support URLs pointed at an unverified github.com/geladons path —
+  reduced to the confirmed author page https://github.com/geladons, invented
+  repository URLs removed rather than guessed.
+- Validation harness: `target/tmp-work/measure_ui.py` (untracked tooling) —
+  spawns a debug build with isolated config/GUID, samples window geometry
+  against the real work area, captures the window by HWND. Evidence pngs in
+  the same directory. Not shipped, not committed (target/ stays out of git).
+
+### Comparison against the Linux utility the user asked about
+
+`ishad0w/minibookx-ctl` (Linux, systemd service + CLI, no GUI): fan profiles
+with editable curves, tablet-mode keyboard/touchpad disable, optional
+PL1/PL2, a doctor command, plus a manual guide for a 60 Hz VBT patch. That
+project also treats 60 Hz as a one-panel experiment. MiniBook Toolkit has no
+tablet-mode folding feature — an honest feature gap. Its Windows surface
+(flyout, automation, sleep forensics, driver hub, guarded display trial) is
+broader, but "not worse than" cannot be claimed: stability comparison data
+does not exist, and the display feature here is physically unverified on the
+current panel state.

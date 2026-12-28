@@ -42,9 +42,17 @@ pub const PANEL_MAX_HEIGHT: f32 = 812.0;
 /// empty state is useful), but the arithmetic keeps absence representable.
 pub const PANEL_MIN_HEIGHT: f32 = 314.0;
 
-/// Backwards-compatible constant for the anchoring fallback math; the live
-/// height comes from `ToolkitApp::panel_size`.
+/// Backwards-compatible constant for anchoring fallback math; the live
+/// geometry comes from `panel_layout`.
 pub const PANEL_SIZE: [f32; 2] = [PANEL_WIDTH, PANEL_MAX_HEIGHT];
+
+/// Two-column flyout width: two shared 308 pt content columns separated by
+/// a 12 pt gutter inside the usual 40 pt of plate chrome. Engaged only when
+/// the single-column layout cannot fit the work area's height — text never
+/// shrinks, columns reflow instead.
+pub const PANEL_WIDE_WIDTH: f32 = 668.0;
+/// Content-column width inside the wide flyout.
+pub const PANEL_COLUMN_WIDTH: f32 = 308.0;
 
 /// Which independent telemetry lines are visible. The battery detail line is
 /// separate from the summary because firmware may expose only a subset of
@@ -124,12 +132,94 @@ pub fn sleep_card_height(session_rows: u32) -> f32 {
     }
 }
 
-/// Fit the panel's natural height into the monitor it opens on: beyond the
-/// cap the content scrolls instead of clipping — every control must stay
-/// reachable on small displays. 64 px of breathing room keeps it clear of
-/// taskbar edges; 240 is the floor below which scrolling degenerates.
-pub fn fit_panel_height(content: f32, monitor: Option<f32>) -> f32 {
-    monitor.map_or(content, |h| content.min((h - 64.0).max(240.0)))
+/// One layout pass of the flyout: which presentation the work area gets,
+/// the natural (unclipped) content size, and the window size after capping
+/// to the available room.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PanelLayout {
+    pub wide: bool,
+    pub natural: Vec2,
+    pub size: Vec2,
+}
+
+/// Pure layout planner. `work` is the usable work-area size in logical
+/// points. A short, wide work area reflows to two columns rather than
+/// shrinking text; a `wide_hint` forces the column decision when the caller
+/// already committed to it (the decided layout stays stable for the same
+/// work area, so late-arriving telemetry never reshapes an open window).
+/// When even the wide plan exceeds the room the window caps and the caller
+/// scrolls — nothing is clipped away.
+pub(crate) fn panel_layout(
+    quick: f32,
+    status: f32,
+    sleep: f32,
+    work: Vec2,
+    wide_hint: Option<bool>,
+) -> PanelLayout {
+    let single = panel_height_for(quick, status, sleep);
+    let available = (work - Vec2::splat(16.0)).floor().max(Vec2::splat(1.0));
+    let wide =
+        wide_hint.unwrap_or_else(|| single > available.y && available.x >= PANEL_WIDE_WIDTH);
+    let natural = if wide {
+        egui::vec2(
+            PANEL_WIDE_WIDTH,
+            64.0 + (162.0 + quick + 64.0).max(status + sleep + 32.0),
+        )
+    } else {
+        egui::vec2(PANEL_WIDTH, single)
+    };
+    PanelLayout {
+        wide,
+        natural,
+        size: natural.min(available),
+    }
+}
+
+/// Clamp a window position so it stays inside the work area with an 8 pt
+/// margin. Tolerates negative monitor origins and work areas smaller than
+/// the window itself (the min corner wins — no inverted-range clamp panic).
+pub(crate) fn clamp_to_work(pos: Pos2, size: Vec2, work: egui::Rect) -> Pos2 {
+    let min = work.min + Vec2::splat(8.0);
+    let max = (work.max - size - Vec2::splat(8.0)).max(min);
+    egui::pos2(pos.x.clamp(min.x, max.x), pos.y.clamp(min.y, max.y))
+}
+
+/// Flyout anchor under/over the tray icon: centered on the icon, above the
+/// taskbar edge when the icon sits low (the common bottom-tray case), below
+/// it otherwise; bottom-right of the work area when no icon is known.
+/// Always clamped back inside the work area.
+fn anchor_pos(size: Vec2, work: egui::Rect, icon: Option<egui::Rect>) -> Pos2 {
+    let pos = if let Some(icon) = icon {
+        let x = icon.center().x - size.x / 2.0;
+        let y = if icon.center().y > work.min.y + work.height() * 0.6 {
+            icon.min.y - size.y - 8.0
+        } else {
+            icon.max.y + 8.0
+        };
+        egui::pos2(x, y)
+    } else {
+        egui::pos2(work.max.x - size.x - 12.0, work.max.y - size.y - 12.0)
+    };
+    clamp_to_work(pos, size, work)
+}
+
+/// Shared decorated-window placement (settings, onboarding): center the
+/// wanted size inside the work area, capped to the usable room — 32 pt
+/// horizontal and 62 pt vertical kept back for window borders and the
+/// title bar. Returns outer position, inner size and effective min size.
+pub(crate) fn document_layout(
+    work: egui::Rect,
+    wanted: [f32; 2],
+    min: [f32; 2],
+) -> (Pos2, Vec2, Vec2) {
+    let room = (work.size() - egui::vec2(32.0, 62.0))
+        .floor()
+        .max(Vec2::splat(1.0));
+    let size = Vec2::from(wanted).min(room);
+    let min = Vec2::from(min).min(size);
+    let outer = size + egui::vec2(16.0, 46.0);
+    let pos = work.min + ((work.size() - outer) * 0.5).max(Vec2::ZERO);
+    (pos, size, min)
 }
 
 /// Quick-control row pitch: icon + two text lines + control need more
@@ -197,17 +287,112 @@ mod tests {
     }
 
     #[test]
-    fn panel_height_fits_small_monitors() {
-        // Room to spare: natural height wins.
-        assert_eq!(fit_panel_height(500.0, Some(960.0)), 500.0);
-        // 960 pt monitor: 896 pt cap engages above it.
-        assert_eq!(fit_panel_height(1000.0, Some(960.0)), 896.0);
-        // 720 pt monitor: 656 pt cap.
-        assert_eq!(fit_panel_height(1000.0, Some(720.0)), 656.0);
-        // Tiny monitor: the 240 pt floor keeps scroll meaningful.
-        assert_eq!(fit_panel_height(1000.0, Some(280.0)), 240.0);
-        // No monitor information: never cap.
-        assert_eq!(fit_panel_height(1000.0, None), 1000.0);
+    fn wide_layout_on_short_wide_work_area() {
+        // Measured defect case: a 2340x1080 display at 168 DPI (1.75x)
+        // gives a 1337.14x569.14 pt work rect. The 812 pt single-column
+        // panel cannot fit vertically, but two columns do — fully, with
+        // nothing scrolling.
+        let full = StatusLineVisibility {
+            battery: true,
+            battery_details: true,
+            cpu: true,
+            gpu: true,
+            memory: true,
+            hardware: true,
+        };
+        let plan = panel_layout(
+            quick_card_height(4),
+            status_card_height_r12(full),
+            sleep_card_height(2),
+            egui::vec2(1337.14, 569.14),
+            None,
+        );
+        assert!(plan.wide);
+        assert_eq!(plan.natural, egui::vec2(PANEL_WIDE_WIDTH, 448.0));
+        // Fits the work area exactly: window = natural, no scroll needed.
+        assert_eq!(plan.size, plan.natural);
+    }
+
+    #[test]
+    fn single_column_when_work_area_is_tall_enough() {
+        // 1920x1152 at 120 DPI (1.25x) → 1536x921.6 pt: the full 812 pt
+        // panel fits uncut and stays single-column.
+        let plan = panel_layout(158.0, 222.0, 118.0, egui::vec2(1536.0, 921.6), None);
+        assert!(!plan.wide);
+        assert_eq!(plan.natural, egui::vec2(PANEL_WIDTH, 812.0));
+        assert_eq!(plan.size, plan.natural);
+    }
+
+    #[test]
+    fn narrow_work_area_stays_single_and_caps() {
+        // 600x400 pt: wide needs 668+16, which is not there — single column
+        // capped to the room, vertical scroll covers the rest.
+        let plan = panel_layout(158.0, 222.0, 118.0, egui::vec2(600.0, 400.0), None);
+        assert!(!plan.wide);
+        assert_eq!(plan.size, egui::vec2(PANEL_WIDTH, 384.0));
+        assert!(plan.size.y < plan.natural.y);
+    }
+
+    #[test]
+    fn tiny_work_area_clamps_below_column_width() {
+        // 200x120 pt: even the single column exceeds the room — the window
+        // shrinks below 348 and scrolls on both axes; a smaller minimum is
+        // never forced onto it.
+        let plan = panel_layout(158.0, 222.0, 118.0, egui::vec2(200.0, 120.0), None);
+        assert!(!plan.wide);
+        assert_eq!(plan.size, egui::vec2(184.0, 104.0));
+        assert!(plan.natural.x > plan.size.x && plan.natural.y > plan.size.y);
+    }
+
+    #[test]
+    fn wide_hint_stabilizes_the_decision() {
+        // A decided layout is reused while rows are still loading — no
+        // first-frame collapse or redecision when partial heights arrive.
+        let plan = panel_layout(0.0, 0.0, 64.0, egui::vec2(1337.14, 569.14), Some(true));
+        assert!(plan.wide);
+    }
+
+    #[test]
+    fn anchor_clamps_negative_origin_and_off_edge_icon() {
+        // Secondary monitor left of the primary (negative x), icon half off
+        // the right edge of its work area: the panel anchors above it and
+        // clamps back fully inside the work rect.
+        let work = egui::Rect::from_min_max(
+            egui::pos2(-1920.0, 0.0),
+            egui::pos2(0.0, 1000.0),
+        );
+        let icon = egui::Rect::from_min_size(egui::pos2(-30.0, 990.0), egui::vec2(24.0, 24.0));
+        let pos = anchor_pos(egui::vec2(PANEL_WIDE_WIDTH, 448.0), work, Some(icon));
+        let placed = egui::Rect::from_min_size(pos, egui::vec2(PANEL_WIDE_WIDTH, 448.0));
+        assert!(work.shrink(8.0).contains_rect(placed));
+
+        // Tiny work area: the min-corner clamp wins instead of panicking
+        // on an inverted range.
+        let tiny = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 100.0));
+        let pos = anchor_pos(egui::vec2(348.0, 812.0), tiny, None);
+        assert_eq!(pos, egui::pos2(18.0, 18.0));
+    }
+
+    #[test]
+    fn document_layout_centers_and_caps_to_room() {
+        // The measured 175% work rect: the 800x620 settings window caps to
+        // the usable room (62 pt vertical kept for the title bar and
+        // borders) and stays centered.
+        let work =
+            egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1337.14, 569.14));
+        let (pos, size, min) = document_layout(work, [800.0, 620.0], [520.0, 420.0]);
+        assert_eq!(size, egui::vec2(800.0, 507.0));
+        assert!((pos.x - 260.57).abs() < 0.01 && (pos.y - 8.07).abs() < 0.01);
+        assert_eq!(min, egui::vec2(520.0, 420.0));
+
+        // Decorated bounds on a tiny work area: the window caps to the
+        // room and hugs the work-area corner; the effective minimum can
+        // never exceed the actual size.
+        let tiny = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(400.0, 300.0));
+        let (pos, size, min) = document_layout(tiny, [800.0, 620.0], [520.0, 420.0]);
+        assert_eq!(size, egui::vec2(368.0, 238.0));
+        assert_eq!(min, size);
+        assert_eq!(pos, egui::pos2(18.0, 18.0));
     }
 
     #[test]
@@ -595,12 +780,17 @@ pub struct PanelState {
     /// this the switch would appear dead right after the click.
     pub wifi_optimistic: Option<(bool, Instant)>,
     pub bluetooth_optimistic: Option<(bool, Instant)>,
-    /// Last height the viewport was sized/positioned for. The panel is
-    /// bottom-anchored above the tray, so a height change (telemetry rows
-    /// appearing, display items toggled) must recompute the anchor — a
-    /// fixed anchor plus a growing window overflows the screen bottom
-    /// (round-10 validation defect, screenshot-verified).
-    pub last_height: f32,
+    /// Last window size the viewport was sized/positioned for. The panel is
+    /// bottom-anchored above the tray, so a size change (telemetry rows
+    /// appearing, display items toggled, a column reflow) must recompute
+    /// the anchor — a fixed anchor plus a growing window overflows the
+    /// screen bottom (round-10 validation defect, screenshot-verified).
+    pub last_size: Vec2,
+    /// The wide/single decision and the work-area size it was made for.
+    /// Stable per work area: the first frame plans against expected
+    /// full-data heights, and a later telemetry delivery never collapses
+    /// or reshapes an open window.
+    pub wide_decision: Option<(bool, Vec2)>,
 }
 
 impl PanelState {
@@ -632,7 +822,8 @@ impl PanelState {
             volume_ctl: SliderChannel::default(),
             wifi_optimistic: None,
             bluetooth_optimistic: None,
-            last_height: 0.0,
+            last_size: Vec2::ZERO,
+            wide_decision: None,
         }
     }
 }
@@ -723,111 +914,135 @@ impl ToolkitApp {
         self.quick_presence.iter().filter(|present| **present).count() as u32
     }
 
-    /// Dynamic panel size: the live-data card collapses per hidden line and
-    /// the sleep card collapses to its empty/loading row when no sessions are
-    /// measured. Width is constant.
-    pub fn panel_size(&self) -> [f32; 2] {
-        let lines = self.status_line_visibility();
-        [
-            PANEL_WIDTH,
-            panel_height_for(
-                quick_card_height(self.quick_panel_row_count()),
-                status_card_height_r12(lines),
-                sleep_card_height(self.sleep_panel_row_count()),
-            ),
-        ]
+    /// The status visibility the panel will most likely reach once
+    /// telemetry lands: every enabled display item assumed present. Used
+    /// ONLY for the wide/single decision — planning from partially-loaded
+    /// first-frame state would open narrow and jump wide a second later
+    /// (the 175%-scale reflow defect).
+    fn expected_status_visibility(&self) -> StatusLineVisibility {
+        let items = self.store.config.display;
+        StatusLineVisibility {
+            battery: items.any_battery_item(),
+            battery_details: items.battery_details,
+            cpu: items.any_cpu_item(),
+            gpu: items.gpu,
+            memory: items.memory,
+            hardware: items.hardware_telemetry,
+        }
     }
 
-    /// Compute the anchored position and push it to the panel viewport.
-    /// Coordinates from the shell are physical pixels; egui points divide by
-    /// the native pixels-per-point of the viewport's monitor.
+    /// Shared logical work-area resolution for the flyout, the settings
+    /// window and onboarding: the real per-monitor work rect of the display
+    /// under the tray icon, plus the icon rect in the same logical points.
+    /// Windows uses `Shell_NotifyIconGetRect` (click-rect fallback);
+    /// non-Windows and API failure keep the previous whole-monitor
+    /// behavior. Only called while a flyout window exists — no persistent
+    /// polling when hidden.
+    pub(crate) fn tray_work_area(
+        &self,
+        ctx: &egui::Context,
+    ) -> (egui::Rect, Option<egui::Rect>) {
+        #[cfg(windows)]
+        {
+            let mut icon_px: Option<(f64, f64, f64, f64)> = None;
+            let guid =
+                crate::wintray::guid_from_u128(crate::tray::effective_tray_icon_guid());
+            if let Ok(rect) = crate::wintray::tray_icon_rect(guid) {
+                icon_px = Some((
+                    rect.left as f64,
+                    rect.top as f64,
+                    rect.right as f64,
+                    rect.bottom as f64,
+                ));
+            }
+            if icon_px.is_none() {
+                if let Some((x, y, w, h)) = self.last_tray_click_rect {
+                    icon_px = Some((x, y, x + w, y + h));
+                }
+            }
+            let anchor = icon_px.map(|(l, t, r, b)| ((l + r) / 2.0, (t + b) / 2.0));
+            if let Some((work, ppp)) =
+                crate::wintray::work_area(anchor, ctx.pixels_per_point(), ctx.zoom_factor())
+            {
+                let icon = icon_px.map(|(l, t, r, b)| {
+                    egui::Rect::from_min_max(
+                        egui::pos2((l / ppp as f64) as f32, (t / ppp as f64) as f32),
+                        egui::pos2((r / ppp as f64) as f32, (b / ppp as f64) as f32),
+                    )
+                });
+                return (work, icon);
+            }
+        }
+        // Fallback: the whole monitor minus the previous taskbar guess —
+        // the pre-work-area behavior, kept for non-Windows and API failure.
+        let monitor = ctx
+            .input(|input| input.viewport().monitor_size)
+            .unwrap_or(egui::vec2(1536.0, 960.0));
+        (
+            egui::Rect::from_min_max(
+                egui::pos2(0.0, 0.0),
+                egui::pos2(monitor.x, (monitor.y - 48.0).max(240.0)),
+            ),
+            None,
+        )
+    }
+
+    /// The one plan every surface shares: drains pending telemetry first,
+    /// resolves the work area, makes (or reuses) the stable wide/single
+    /// decision, and returns the layout, the logical work rect and the
+    /// logical icon rect it was made from.
+    fn panel_plan(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> (PanelLayout, egui::Rect, Option<egui::Rect>) {
+        self.panel_live_sample();
+        let (work, icon) = self.tray_work_area(ctx);
+        // Decide once per work area against the heights ENABLED display
+        // items will occupy when telemetry lands — see
+        // `expected_status_visibility`. The decided layout is reused
+        // verbatim for the same work area, so a work-area move re-decides
+        // but a telemetry delivery never does.
+        let expected = panel_height_for(
+            quick_card_height(self.quick_panel_row_count().max(4)),
+            status_card_height_r12(self.expected_status_visibility()),
+            sleep_card_height(2),
+        );
+        let want_wide = expected > work.height() - 16.0
+            && work.width() - 16.0 >= PANEL_WIDE_WIDTH;
+        let wide = match self.panel.as_ref().and_then(|p| p.wide_decision) {
+            Some((decided, for_work))
+                if (for_work.x - work.width()).abs() < 2.0
+                    && (for_work.y - work.height()).abs() < 2.0 =>
+            {
+                decided
+            }
+            _ => want_wide,
+        };
+        if let Some(panel) = self.panel.as_mut() {
+            panel.wide_decision = Some((wide, work.size()));
+        }
+        let plan = panel_layout(
+            quick_card_height(self.quick_panel_row_count()),
+            status_card_height_r12(self.status_line_visibility()),
+            sleep_card_height(self.sleep_panel_row_count()),
+            work.size(),
+            Some(wide),
+        );
+        (plan, work, icon)
+    }
+
+    /// Compute the anchored position and store it as the panel anchor.
     fn position_panel_viewport(&mut self, ctx: &egui::Context) {
         if let Some(pos) = self.compute_panel_position(ctx) {
             self.panel_anchor = Some(pos);
         }
     }
 
-    /// Anchor computation separated for clarity and logging. Order of truth:
-    /// 1. documented `Shell_NotifyIconGetRect` for our registration GUID;
-    /// 2. the physical rect delivered with the tray click event;
-    /// 3. bottom-right monitor corner fallback.
+    /// Anchor computation: the shared plan (work area + layout + icon) fed
+    /// through the pure `anchor_pos` placer.
     fn compute_panel_position(&mut self, ctx: &egui::Context) -> Option<Pos2> {
-        let ppp = ctx
-            .input(|input| input.viewport().native_pixels_per_point)
-            .unwrap_or(1.0)
-            .max(0.5);
-        let monitor = ctx.input(|input| input.viewport().monitor_size);
-
-        let mut rect_physical: Option<(f64, f64, f64, f64)> = None;
-        #[cfg(windows)]
-        {
-            let guid = crate::wintray::guid_from_u128(crate::tray::effective_tray_icon_guid());
-            match crate::wintray::tray_icon_rect(guid) {
-                Ok(rect) => {
-                    rect_physical = Some((
-                        rect.left as f64,
-                        rect.top as f64,
-                        rect.right as f64,
-                        rect.bottom as f64,
-                    ));
-                    crate::logging::log_line(&format!(
-                        "panel anchor: Shell_NotifyIconGetRect physical [{},{},{},{}]",
-                        rect.left, rect.top, rect.right, rect.bottom
-                    ));
-                }
-                Err(err) => {
-                    crate::logging::log_line(&format!("panel anchor fallback: {err}"));
-                }
-            }
-        }
-        if rect_physical.is_none() {
-            if let Some((x, y, w, h)) = self.last_tray_click_rect {
-                rect_physical = Some((x, y, x + w, y + h));
-            }
-        }
-
-        let live_size = self.panel_size();
-        // Anchor against the FITTED height — the window is only ever that
-        // tall; the unfitted height would place it as if it could overflow.
-        let fitted_h = fit_panel_height(live_size[1], monitor.map(|m| m.y));
-        let (panel_w, panel_h) = (live_size[0] as f64, fitted_h as f64);
-        let scale = ppp as f64;
-
-        let mut x: f64;
-        let mut y: f64;
-        if let Some((left, top, right, bottom)) = rect_physical {
-            let icon_cx = (left + right) / 2.0 / scale;
-            // Horizontal: centered under the icon; vertical: above the taskbar
-            // edge when the tray sits at the bottom (the common case),
-            // otherwise below the icon.
-            x = icon_cx - panel_w / 2.0;
-            let icon_bottom = bottom / scale;
-            let icon_top = top / scale;
-            let monitor_h = monitor.map(|m| m.y as f64).unwrap_or(960.0);
-            if icon_bottom > monitor_h * 0.6 {
-                y = icon_top - panel_h - 8.0;
-            } else {
-                y = icon_bottom + 8.0;
-            }
-        } else if let Some(monitor) = monitor {
-            // Fallback: bottom-right corner, the classic taskbar position.
-            x = monitor.x as f64 - panel_w - 12.0;
-            y = monitor.y as f64 - panel_h - 48.0 - 12.0;
-        } else {
-            x = 800.0;
-            y = 400.0;
-        }
-
-        // Clamp into the monitor rectangle with an 8 px margin. Physical
-        // screen coordinates and egui points share the same origin here
-        // because egui positions are in monitor space points.
-        if let Some(monitor) = monitor {
-            let max_x = (monitor.x as f64 - panel_w - 8.0).max(8.0);
-            let max_y = (monitor.y as f64 - panel_h - 8.0).max(8.0);
-            x = x.clamp(8.0, max_x);
-            y = y.clamp(8.0, max_y);
-        }
-        Some(Pos2::new(x as f32, y as f32))
+        let (plan, work, icon) = self.panel_plan(ctx);
+        Some(anchor_pos(plan.size, work, icon))
     }
 
     /// Draw the panel into its own viewport. Called from the root pass each
@@ -838,10 +1053,12 @@ impl ToolkitApp {
         if self.panel.is_none() {
             return;
         }
-        let natural = self.panel_size();
-        let monitor_h = ctx.input(|input| input.viewport().monitor_size).map(|m| m.y);
-        let size = [natural[0], fit_panel_height(natural[1], monitor_h)];
-        let capped = size[1] < natural[1] - 0.5;
+        // Plan once per pass: drains live telemetry before sizing, resolves
+        // the work area, makes the stable wide/single decision.
+        let (plan, work, icon) = self.panel_plan(ctx);
+        let size = plan.size;
+        let capped = plan.natural.x > size.x + 0.5 || plan.natural.y > size.y + 0.5;
+        let wide = plan.wide;
         let mut builder = egui::ViewportBuilder::default()
             .with_title("MiniBook Toolkit panel")
             .with_inner_size(size)
@@ -856,6 +1073,7 @@ impl ToolkitApp {
         if let Some(anchor) = self.panel_anchor {
             builder = builder.with_position(anchor);
         }
+        let viewport_id = egui::ViewportId::from_hash_of(PANEL_VIEWPORT_ID);
         // First show: reassert geometry because the creation-time position is
         // unreliable on this Windows/winit combination (round-5 finding), and
         // explicitly grab keyboard focus — the auto-hide contract is "close
@@ -866,62 +1084,65 @@ impl ToolkitApp {
         if self.panel.as_ref().is_some_and(|panel| {
             panel.opened_at.elapsed() < Duration::from_millis(400)
         }) {
-            let viewport_id = egui::ViewportId::from_hash_of(PANEL_VIEWPORT_ID);
             if let Some(anchor) = self.panel_anchor {
                 ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::OuterPosition(anchor));
             }
             ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
         }
 
-        // Height-change re-anchor: the panel hangs bottom-up from the tray
+        // Geometry-change re-anchor: the panel hangs bottom-up from the tray
         // icon, so any growth must move the window UP, not overflow the
-        // screen bottom. Recomputed only on change (the probe involves a
-        // shell API call) and applied outside the creation window as well —
-        // row pop-in typically lands inside it, but display-item edits in
-        // settings can resize a long-open panel too.
-        let height_changed = self
+        // screen bottom. Recomputes the anchor when the window size or the
+        // planned position changed (monitor switch, DPI change, telemetry
+        // rows landing) and pushes InnerSize alongside OuterPosition so the
+        // viewport is never locked at a smaller initial size.
+        let size_changed = self
             .panel
             .as_ref()
-            .is_some_and(|panel| (panel.last_height - size[1]).abs() > 0.5);
-        if height_changed {
+            .is_some_and(|panel| (panel.last_size - size).abs().max_elem() > 0.5);
+        let wanted = anchor_pos(size, work, icon);
+        let pos_changed = self
+            .panel_anchor
+            .is_none_or(|anchor| (anchor - wanted).abs().max_elem() > 0.5);
+        if size_changed || pos_changed {
             if let Some(panel) = self.panel.as_mut() {
-                panel.last_height = size[1];
+                panel.last_size = size;
             }
-            self.position_panel_viewport(ctx);
-            if let Some(anchor) = self.panel_anchor {
-                ctx.send_viewport_cmd_to(
-                    egui::ViewportId::from_hash_of(PANEL_VIEWPORT_ID),
-                    egui::ViewportCommand::OuterPosition(anchor),
-                );
+            self.panel_anchor = Some(wanted);
+            ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::OuterPosition(wanted));
+            if size_changed {
+                ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::InnerSize(size));
             }
         }
 
         ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of(PANEL_VIEWPORT_ID),
+            viewport_id,
             builder,
             |ui, _class| {
                 if capped {
-                    // Monitor-capped: the panel keeps its natural layout
-                    // inside a vertical scroller so nothing is clipped away.
-                    egui::ScrollArea::vertical()
+                    // Work-area-capped: the panel keeps its natural layout
+                    // inside an explicitly allocated rect and scrolls — each
+                    // axis scrolls only when the natural size exceeds the
+                    // window on that axis, so a perfectly fitting column
+                    // never gains a dead scrollbar.
+                    egui::ScrollArea::both()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            let (rect, _) = ui.allocate_exact_size(
-                                Vec2::new(natural[0], natural[1]),
-                                egui::Sense::hover(),
-                            );
+                            let (rect, _) =
+                                ui.allocate_exact_size(plan.natural, egui::Sense::hover());
                             let mut child =
                                 ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                            self.render_panel(&mut child);
+                            child.set_clip_rect(rect.intersect(ui.clip_rect()));
+                            self.render_panel(&mut child, wide);
                         });
                 } else {
-                    self.render_panel(ui);
+                    self.render_panel(ui, wide);
                 }
             },
         );
     }
 
-    fn render_panel(&mut self, ui: &mut egui::Ui) {
+    fn render_panel(&mut self, ui: &mut egui::Ui, wide: bool) {
         let strings = crate::i18n::strings(self.lang);
         let opacity = self.store.config.widget_opacity;
         let outer = ui.max_rect();
@@ -944,9 +1165,6 @@ impl ToolkitApp {
             Pos2::new(outer.max.x - 6.0, outer.max.y - 6.0 + slide),
         );
 
-        // Drain one-Hz telemetry produced strictly by the panel-visible worker.
-        self.panel_live_sample();
-
         ui.painter().rect_filled(
             rect,
             12.0,
@@ -961,7 +1179,11 @@ impl ToolkitApp {
 
         let inner = rect.shrink2(Vec2::new(14.0, 12.0));
         let mut cursor_y = inner.min.y;
-        let full_w = inner.width();
+        // Wide layout: two shared 308 pt content columns — modes, quick
+        // controls and toggles on the left; telemetry, sleep and the action
+        // row on the right. Single column keeps the full inner width.
+        let full_w = if wide { PANEL_COLUMN_WIDTH } else { inner.width() };
+        let right_x = if wide { inner.max.x - full_w } else { inner.min.x };
 
         // --- header ------------------------------------------------------
         ui.painter().text(
@@ -987,6 +1209,9 @@ impl ToolkitApp {
             }
         }
         cursor_y += 24.0;
+        // Right-column restart height in the wide layout — saved before the
+        // left column starts descending.
+        let top = cursor_y;
 
         // --- mode cards ----------------------------------------------------
         let card_h = 46.0;
@@ -1053,17 +1278,24 @@ impl ToolkitApp {
             self.render_panel_quick(ui, quick_rect, strings);
             cursor_y += quick_height;
         }
+        // The left column ends at the quick card; in the wide layout the
+        // telemetry column restarts at the mode-card top edge, and the
+        // toggle rows resume at `left_y` afterwards.
+        let left_y = cursor_y;
+        if wide {
+            cursor_y = top;
+        }
 
         // --- status section -------------------------------------------------
         // Dynamic since round 7: hidden display items collapse the card line
         // by line; disabling everything removes the card entirely (and the
-        // window shrinks accordingly — see `panel_size`).
+        // window shrinks accordingly — see `panel_layout`).
         let status_lines = self.status_line_visibility();
         let card_height = status_card_height_r12(status_lines);
         if card_height > 0.0 {
             let card_body = card_height - 12.0;
             let status_rect = egui::Rect::from_min_size(
-                Pos2::new(inner.min.x, cursor_y),
+                Pos2::new(right_x, cursor_y),
                 Vec2::new(full_w, card_body),
             );
             ui.painter().rect_filled(status_rect, 8.0, theme::card_fill());
@@ -1078,12 +1310,17 @@ impl ToolkitApp {
         let sleep_rows = self.sleep_panel_row_count();
         let sleep_height = sleep_card_height(sleep_rows);
         let sleep_rect = egui::Rect::from_min_size(
-            Pos2::new(inner.min.x, cursor_y),
+            Pos2::new(right_x, cursor_y),
             Vec2::new(full_w, sleep_height - 12.0),
         );
         ui.painter().rect_filled(sleep_rect, 8.0, theme::card_fill());
         self.render_panel_sleep(ui, sleep_rect, strings);
         cursor_y += sleep_height;
+        // The toggle rows continue the LEFT column in the wide layout —
+        // resume where the quick card ended.
+        if wide {
+            cursor_y = left_y;
+        }
 
         // --- toggles ---------------------------------------------------------
         let toggle_rows = [
@@ -1134,12 +1371,23 @@ impl ToolkitApp {
         cursor_y += 4.0;
 
         // --- bottom action row ------------------------------------------------
+        // Wide: bottom-aligned inside the right column (lifted from the
+        // logical bottom by the row height plus its trailing gap). Single
+        // column: flows right after the toggles as before.
+        let (action_x, action_y) = if wide {
+            (right_x, inner.max.y - 32.0)
+        } else {
+            (inner.min.x, cursor_y)
+        };
         let row_rect = egui::Rect::from_min_size(
-            Pos2::new(inner.min.x, cursor_y),
+            Pos2::new(action_x, action_y),
             Vec2::new(full_w, 28.0),
         );
         let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(row_rect));
         child_ui.horizontal(|ui| {
+            // Tightened spacing: three labelled ghost buttons must fit the
+            // shared 308 pt column in both languages.
+            ui.spacing_mut().item_spacing.x = 4.0;
             let gear_resp = theme::ghost_button(
                 ui,
                 strings.panel_settings_button,
@@ -1156,7 +1404,6 @@ impl ToolkitApp {
             if gear_resp.clicked() {
                 self.open_settings_clicked = true;
             }
-            ui.add_space(6.0);
             let widget_label = strings.panel_widget_button;
             let widget_resp = theme::ghost_button(
                 ui,
@@ -1170,7 +1417,6 @@ impl ToolkitApp {
             if widget_resp.clicked() {
                 self.toggle_widget_clicked = true;
             }
-            ui.add_space(6.0);
             let off_resp = theme::ghost_button(
                 ui,
                 strings.panel_display_off_button,

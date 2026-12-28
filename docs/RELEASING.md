@@ -37,8 +37,8 @@ $env:PATH = "$PWD\target\tools\rcpp-shim;" +
 
 1. `Cargo.toml` — `version = "x.y.z"` (`Cargo.lock` regenerates on the next
    build; commit it too).
-2. `minibook-toolkit.rc` — `FILEVERSION x,y,z,0` and the `FileVersion` /
-   `ProductVersion` strings (three spots, they must agree).
+2. `minibook-toolkit.rc` — four values that must agree: `FILEVERSION x,y,z,0`,
+   `PRODUCTVERSION x,y,z,0`, and the `FileVersion` / `ProductVersion` strings.
 3. `scripts\installer.iss` — `MyAppVersion` (drives the installer filename
    and the uninstall-registry version).
 

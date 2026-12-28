@@ -23,6 +23,7 @@
 #![cfg(windows)]
 
 use core::ffi::c_void;
+use eframe::egui;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -422,4 +423,66 @@ fn find_visible_popup(pid: u32) -> Option<usize> {
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Monitor work area in logical points (flyout/document anchoring)
+// ---------------------------------------------------------------------------
+
+/// The work area (desktop minus taskbar and docked bars) of the monitor
+/// under `anchor_px` — physical-pixel coordinates in the virtual screen
+/// space — converted to logical egui points at `monitor DPI/96 * zoom`.
+/// Returns the logical rect and the scale factor used. `None` anchor means
+/// the primary monitor (the origin point). `fallback_ppp` is used when the
+/// monitor's own DPI cannot be queried. Negative origins are preserved —
+/// secondary monitors legitimately live left of or above the primary.
+pub(crate) fn work_area(
+    anchor_px: Option<(f64, f64)>,
+    fallback_ppp: f32,
+    zoom: f32,
+) -> Option<(egui::Rect, f32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let (x, y) = anchor_px.unwrap_or((0.0, 0.0));
+    let monitor = unsafe {
+        MonitorFromPoint(
+            POINT {
+                x: x.round() as i32,
+                y: y.round() as i32,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        )
+    };
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    let ppp = match unsafe {
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+    } {
+        Ok(()) if dpi_x > 0 => (dpi_x as f32 / 96.0) * zoom.max(0.5),
+        _ => fallback_ppp.max(0.5),
+    };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool()
+        || info.cbSize as usize != std::mem::size_of::<MONITORINFO>()
+        || info.rcWork.right <= info.rcWork.left
+        || info.rcWork.bottom <= info.rcWork.top
+    {
+        return None;
+    }
+    let work = info.rcWork;
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(work.left as f32 / ppp, work.top as f32 / ppp),
+        egui::pos2(work.right as f32 / ppp, work.bottom as f32 / ppp),
+    );
+    Some((rect, ppp))
 }

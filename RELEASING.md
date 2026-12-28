@@ -4,7 +4,7 @@ Quick reference. The full release-preparation checklist lives in `docs/RELEASING
 
 ## Version bump locations — ALL of them, every time
 
-The version string lives in FIVE places. Missing any one produces a binary
+The version string lives in SIX places. Missing any one produces a binary
 whose embedded metadata disagrees with the package (round-13 defect: the raw
 `FILEVERSION`/`PRODUCTVERSION` were bumped but the string-table values were
 not, so the deployed exe reported the old version in Explorer):

@@ -193,19 +193,13 @@ impl ToolkitApp {
             return;
         }
         let strings = crate::i18n::strings(self.lang);
-        let center = ctx
-            .input(|input| input.viewport().monitor_size)
-            .map(|monitor| {
-                egui::pos2(
-                    ((monitor.x - ONBOARDING_SIZE[0]) / 2.0).max(8.0),
-                    ((monitor.y - ONBOARDING_SIZE[1]) / 2.0).max(8.0),
-                )
-            })
-            .unwrap_or(egui::pos2(160.0, 90.0));
+        let (work, _icon) = self.tray_work_area(ctx);
+        let (center, size, min_size) =
+            crate::panel::document_layout(work, ONBOARDING_SIZE, [540.0, 470.0]);
         let builder = egui::ViewportBuilder::default()
             .with_title(strings.onboarding_title)
-            .with_inner_size(ONBOARDING_SIZE)
-            .with_min_inner_size([540.0, 470.0])
+            .with_inner_size(size)
+            .with_min_inner_size(min_size)
             .with_resizable(true)
             .with_decorations(true)
             .with_transparent(false)

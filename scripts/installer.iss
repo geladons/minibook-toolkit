@@ -47,11 +47,9 @@ AppName=MiniBook Toolkit
 AppVersion={#MyAppVersion}
 AppVerName=MiniBook Toolkit {#MyAppVersion}
 AppPublisher=MiniBook Toolkit open source project
-AppPublisherURL=https://github.com/geladons/minibook-toolkit
-AppSupportURL=https://github.com/geladons/minibook-toolkit/issues
-AppUpdatesURL=https://github.com/geladons/minibook-toolkit/releases
+AppPublisherURL=https://github.com/geladons
 AppCopyright=MIT License — clean-room implementation
-VersionInfoVersion=0.11.0.0
+VersionInfoVersion={#MyAppVersion}.0
 VersionInfoDescription=MiniBook Toolkit {#MyAppVersion} installer
 
 PrivilegesRequired=lowest

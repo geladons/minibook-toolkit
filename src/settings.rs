@@ -278,30 +278,17 @@ impl ToolkitApp {
             return;
         }
         let strings = crate::i18n::strings(self.lang);
-        // Center on the monitor, capped to its size minus breathing room:
-        // a document window appears where the user expects it, never
-        // larger than the screen it opens on.
-        let monitor = ctx.input(|input| input.viewport().monitor_size);
-        let size = monitor
-            .map(|m| {
-                egui::vec2(
-                    SETTINGS_SIZE[0].min((m.x - 24.0).max(520.0)),
-                    SETTINGS_SIZE[1].min((m.y - 60.0).max(420.0)),
-                )
-            })
-            .unwrap_or(egui::vec2(SETTINGS_SIZE[0], SETTINGS_SIZE[1]));
-        let center = monitor
-            .map(|m| {
-                egui::pos2(
-                    ((m.x - size.x) / 2.0).max(8.0),
-                    ((m.y - size.y) / 2.0).max(8.0),
-                )
-            })
-            .unwrap_or(egui::pos2(200.0, 120.0));
+        // Center inside the usable work area of the tray-icon monitor,
+        // capped to the room a decorated window actually has — a document
+        // window appears where the user expects it, never larger than the
+        // screen it opens on.
+        let (work, _icon) = self.tray_work_area(ctx);
+        let (center, size, min_size) =
+            crate::panel::document_layout(work, SETTINGS_SIZE, [520.0, 420.0]);
         let builder = egui::ViewportBuilder::default()
             .with_title(strings.settings_title)
             .with_inner_size(size)
-            .with_min_inner_size([520.0, 420.0])
+            .with_min_inner_size(min_size)
             .with_resizable(true)
             .with_decorations(true)
             .with_transparent(false)
