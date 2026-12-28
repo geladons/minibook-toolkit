@@ -1954,3 +1954,36 @@ sha256=None (pCloud publishes no hash; the truncation check is the integrity
 floor and zip crc32 verifies members at install time). Separate event/state
 lane so both channels can never tear each other's progress. en/ru strings.
 447/447 lib tests green, release built and deployed user-level.
+
+## Round 25 (2026-12-27, late evening) — release preparation begins
+
+### Personal-data purge — working tree AND history
+User directive: no personal data may leak into the repo. Audit findings:
+- machine serial hardcoded in portal_probe.rs + chuwiportal test (round-24 sin)
+- live pCloud capability codes in the test fixtures — anyone holding them
+  downloads the machine-linked factory package
+- user-profile paths in AGENT_LOG.md
+Scrubbed tree-wide with same-shape synthetics (tests stay green, 447/447);
+portal_probe now discovers the serial from the machine instead of hardcoding.
+History carried the same secrets in exactly one commit — git filter-repo
+--replace-text excised them across all 214 commits (4.7s; full-repo bundle
+backup taken first: powermode-r12-backup-pre-filter.bundle). Verified with
+git log -S across --all: zero hits. NOTE: filter-repo dropped the local
+origin remote reference — team lead re-adds when creating the real remote.
+
+### 60 Hz locked in — the overclock question resolved
+User verdict on the factory-scaled 60 Hz trial: stable, no flicker.
+persist_rate 60 written — boot now lands on 60 Hz. The round-19 "panel
+lottery lost" conclusion is officially reversed: the corruption evidence
+was gathered entirely on the confounded WU-driver state. 75/90 untested,
+user declined for now.
+
+### Settings visual repair (first polish pass)
+Root cause of the "flat" look found in the numbers: card fill rgb(31,34,44)
+over window rgb(26,29,37) — +3 RGB units, physically invisible; cards had
+no edge stroke at all. Fix in the single shared painter: card base lifted
+to rgb(36,40,53) with a 13/255 white hairline — the rail(21)->surface(26)
+->card(36) rhythm now reads. Content column capped at 660px — full-bleed
+settings text on wide windows was the second structural weakness. Both
+fixes live in the shared primitives, so every settings page benefits at once.
+Deployed; user visual verdict pending.
