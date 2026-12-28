@@ -704,6 +704,7 @@ pub fn run_helper_cli(job_path: &Path) -> i32 {
     })();
     #[cfg(not(windows))]
     let exit_code: i32 = {
+        let _ = (&operation, &family, &depth);
         finish(&result_path, "error", "windows-only helper");
         1
     };

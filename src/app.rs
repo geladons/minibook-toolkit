@@ -66,10 +66,27 @@ fn rapl_apply_task(mode: Mode, hardware: &crate::config::HardwareConfig) -> Opti
 /// Thin worker-side wrapper for the driver-hub report export, factored so
 /// the spawn closure stays a one-liner and the implemention lives with the
 /// curated knowledge base.
+#[cfg(not(windows))]
+fn fetch_stable_gfx_driver_impl(
+    _tx: &std::sync::mpsc::Sender<BackendEvent>,
+    _egui_ctx: &egui::Context,
+) -> Result<String, String> {
+    Err("driver catalog downloads are a Windows-only feature".to_owned())
+}
+
+#[cfg(not(windows))]
+fn fetch_factory_package_impl(
+    _tx: &std::sync::mpsc::Sender<BackendEvent>,
+    _egui_ctx: &egui::Context,
+) -> Result<String, String> {
+    Err("factory package downloads are a Windows-only feature".to_owned())
+}
+
 /// Round-23 worker body: search the catalog for the curated stable version,
 /// pick the display-classified row, resolve and download the payload with
 /// hash verification. Every stage reports through progress events so the UI
 /// never looks dead during the multi-hundred-MB transfer.
+#[cfg(windows)]
 fn fetch_stable_gfx_driver_impl(
     tx: &std::sync::mpsc::Sender<BackendEvent>,
     egui_ctx: &egui::Context,
@@ -110,6 +127,7 @@ fn export_device_report_impl(scan: &crate::devhealth::DeviceScan) -> Result<Stri
 /// publishes no hash — the truncation check of download_verified is the
 /// integrity floor, and the zip's own crc32 verifies every member at
 /// install time.
+#[cfg(windows)]
 fn fetch_factory_package_impl(
     tx: &std::sync::mpsc::Sender<BackendEvent>,
     egui_ctx: &egui::Context,
