@@ -1832,3 +1832,102 @@ protected) and driver-backup/export automation.
 1. BIOS-phase observation: flicker before Windows loads? (driver vs panel split)
 2. Driver swap test 6987 per RUNBOOK.md when stationary
 3. Overnight power-off — latch vs permanent final discriminator
+
+## Round 23 (2026-12-27, afternoon) — catalog client + full download automation
+
+### Microsoft Update Catalog reverse-engineered (the provenance breakthrough)
+The catalog download flow documented from the page's own JavaScript:
+- search GET warms ASP.NET session cookies
+- Download button serializes the update GUID into hidden basketForm field
+  `updateIDs` as JSON [{"size":0,"languages":"","uidInfo":"G","updateID":"G"}]
+- the form POSTs to DownloadDialog.aspx which embeds payload metadata in a
+  structured JS object: downloadInformation[i].files[j].url/.digest/.sha256
+- direct cab urls on catalog.s.download.windowsupdate.com need no session
+Consequence: driver downloads are implementable in pure HTTP — no browser,
+no scraping hacks, official Microsoft provenance with published SHA-256.
+Fixture captures committed: tests/fixtures/catalog_search_6987.html +
+catalog_dialog_6987.html.
+
+### Environment finding: rustup self-contained has no cc1
+ring/rustls cannot build on this machine — the self-contained mingw gcc is
+a driver-only binary without the compiler backend. Decision: WinINet transport
+through the already-present windows crate — zero new deps, system TLS, free
+proxy/cookie handling. Linux honestly unsupported (driver provisioning there
+belongs to the distribution).
+
+### driverfetch module shipped (8/8 fixture tests, live-validated)
+- parse_search_rows: quote-agnostic anchor matching (catalog mixes ' and ")
+- parse_download_dialog: reads the structured downloadInformation object
+- pick_display_entry: the "- Display -" classified row carries the real payload
+- STABLE_GFX_VERSION curated to 32.0.101.6987 — the dev machine's pre-regression
+  version (community + field evidence, hedged in UI copy)
+- download_verified: streaming with progress, truncation check, SHA-256 verify,
+  corrupt payloads deleted rather than reaching install
+- UI: devices-page gfx card fetch button + progress/result in en/ru
+Live validation: search->pick->resolve chain correct against the real catalog.
+
+### Swap harness hardened for autonomous operation
+- revert-watchdog.ps1: detached deadman — reverts to the backup driver through
+  sysgate at the deadline unless swap-keep.txt exists; independent of app,
+  agent, internet, user presence
+- swap-driver.ps1 spawns the watchdog before touching system state
+- extract-validate.ps1: cab extraction + DEV_A7A9 coverage gate — the swap
+  refuses packages that don't know this machine's GPU
+
+## Round 24 (2026-12-27, evening) — factory driver restoration via CHUWI portal
+
+### Negative result: public 6987 cannot ever install on this machine
+Microsoft Update Catalog 32.0.101.6987 (dated 08/05/2025) carries ONLY
+SUBSYS-qualified hwid entries (12 unique, Intel reference boards). The machine
+reports SUBSYS_00000000 and its hwid list tops out at bare DEV_A7A9 — no INF
+section in the catalog build matches it. The downgrade experiment was therefore
+impossible in principle, not a procedure failure. Lesson recorded: check INF
+hwid coverage against the device's own hwid list BEFORE staging anything.
+
+### Timeline reconstructed from setupapi.dev.log (facts, not theory)
+- factory state: OEM build of 6987 dated 07/29/2025 (store hash 189ed46b...)
+  — a DIFFERENT build from the catalog's same-numbered 08/05/2025 package
+- 2026-12-26 17:02 Windows Update removed it and installed 32.0.101.7095
+  (dated 11/24/2026) — hours before the flicker experiments began
+- the factory package was deleted by the update and is not recoverable locally
+Key nuance: the WU 7095 build itself carries bare-hwid entries — hwid coverage
+is NOT the difference between working and flickering states.
+
+### CHUWI support portal reverse-engineered (the official path)
+portal support.chuwi.com accepts the machine serial (wmic bios) and returns
+JSON with pCloud publinks: factory OS image + complete factory driver package.
+Resolved live: MiniBook_RP11D_U300_DriverPackage_20260720.zip (1,457,191,714
+bytes). Product module src/chuwiportal.rs implements the chain
+(serial -> portal JSON -> publink -> pCloud API getpublinkdownload -> direct
+URL); 5/5 unit tests + live end-to-end probe against the real portal.
+
+### Download engineering for unstable mobile internet
+12-segment parallel ranged curl with resume + stall watchdog; per-connection
+pCloud throttle ~250KB/s but parallel segments aggregate past it. One respawn
+logic bug (tmp merge overwrite) cost ~70MB — fixed by merge-before-respawn.
+Zip verification after assembly: crc32 per entry over all 1126 entries;
+8 corrupt entries (all inside the graphics driver) mapped to exact byte spans
+via zip local-header offsets, refetched as ranged spans (251MB instead of
+970MB), binary-patched in place, full re-verification clean.
+
+### THE RESULT: factory graphics driver restored, flicker reportedly gone
+Package graphics driver is 32.0.101.7085 dated 03/03/2026 (NOT the 6987
+history suggested — CHUWI updated their factory image since). INF has bare
+PCI\VEN_8086&DEV_A7A9 entries at lines 276/348 — binds SUBSYS_00000000.
+Install mechanics (install-oem-graphics.ps1, self-healing):
+- stage OEM 7085 via pnputil (publishes as oem76+companion infs)
+- delete ALL FOUR staged copies of 7095 (duplicates had accumulated from
+  the restore dance — a single-delete script would have silently failed)
+- /install rebinds live: device on 32.0.101.7085, status OK, no basic-adapter
+  window, no screen rotation event
+- rollback path armed but unused
+User report minutes later (rough, in a moving vehicle): flicker NOT present
+on the gray test pattern. Pending: stationary verification, BIOS-phase
+observation on next reboot, WU re-offer surveillance.
+
+### Forum intelligence validated (checked before acting, per user standing order)
+- U300 flicker/glitches are endemic to the model from factory per multiple
+  threads + developer ishad0w (same BIOS ZW.RP11D.26060101.009)
+- direct thread confirms the "Intel graphics update -> flicker" regression
+- U300 panel is 50Hz native; CRU overclock does not apply (unlike N150)
+- serial-based driver packages confirmed working by other owners

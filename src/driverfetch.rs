@@ -21,7 +21,7 @@
 //! file on disk plus the metadata needed for the UI to explain what it is.
 //! Installation remains a separate, explicitly consented elevated operation.
 
-use std::io::{Read, Write};
+use std::io::Read;
 
 /// One row of the catalog search result.
 #[derive(Debug, Clone, PartialEq, Eq)]
