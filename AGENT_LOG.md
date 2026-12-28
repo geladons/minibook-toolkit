@@ -2230,3 +2230,59 @@ tablet-mode folding feature — an honest feature gap. Its Windows surface
 broader, but "not worse than" cannot be claimed: stability comparison data
 does not exist, and the display feature here is physically unverified on the
 current panel state.
+
+## Round 28 (2026-12-28, late afternoon) — final pre-release audit of the whole repository
+
+Full-repo verification pass ordered by the user before calling 0.17.2 released.
+
+### Lint and portability closure
+
+- `cargo check --examples --bins` warning count driven to exactly zero:
+  unused imports and unnecessary nested `unsafe` blocks removed in the four
+  rotation/signal probe examples (the outer `unsafe` already covers union
+  field access).
+- Linux cross-check warning count driven to exactly zero by completing the
+  cfg gating of Windows-only items: `BackendEvent::GfxDriverFetchProgress` /
+  `FactoryFetchProgress` (`cfg(any(windows, test))` — the variant list is
+  exercised by tests on every host), the catalog constants and `url_encode`
+  in driverfetch, and `select_target` in displayunlock.
+- Diagnostic-log hygiene fix: `log_line` under `cfg(test)` now appends to
+  `%TEMP%\minibook-toolkit-test.log` instead of the real user-facing log.
+  Measured proof: the production log line count (1091) did not change across
+  a full 478-test suite run that previously interleaved migration-test lines
+  ("simulated IO failure" with temp paths) into the production file. The
+  assertions in config/migrate tests were verified to cover the legacy-file
+  renames inside temp trees, never the logger output, before redirecting.
+
+### Final verification matrix on the committed tree
+
+- `cargo test` full suite: 478 passed, 0 failed (independently summed from
+  per-binary result lines, not inferred).
+- `cargo check --examples --bins`: 0 warnings. Linux target check: 0 warnings.
+- `cargo build --release` + ISCC: installer `minibook-toolkit-0.17.2-setup.exe`
+  4,279,839 bytes, compiled 6 s after the release binaries it embeds.
+- Deployment brought to exact hash equality with the committed tree:
+  tray `minibook-toolkit.exe` SHA256 2BC824A4…, service
+  `minibook-toolkit-hw.exe` SHA256 42A7FA0F…, both verified post-copy.
+  Service swap performed through the sysgate elevation pipe; clean handoff
+  observed in hw-service.log ("releasing hardware before stopped state",
+  nothing owned, IPC broker ready on the new binary). Tray restarted, PID
+  responding, startup convergence clean: rtcwake already-correct (zero
+  writes needed), no display-signal mutations anywhere in the round.
+
+### Audit triage verdicts (decisions, not omissions)
+
+- Secrets scan: no credentials anywhere in the tree; hits were Windows API
+  token names and historical narrative.
+- `gitea.lan` in AGENTS.md/SPEC references and `C:\Users\MiniBook` paths
+  in SPEC/examples: these files are development-journal artifacts of this
+  machine's own infrastructure, not shipped product; keeping them is the
+  documented purpose of the journal. The installer payload contains none of
+  them.
+- Mutation-capable examples (`trial_apply`, `persist_rate`, rotation fixes):
+  kept deliberately. Each carries a header stating its one-shot experimental
+  nature and the incident history; they are the reproducible evidence base
+  referenced by this log, are not part of the installer, and the product's
+  runtime paths do not use them.
+- LICENSE copyright line: `geladons` per owner decision; README gained an
+  Author section crediting geladons with the clean-room AI-assisted method.

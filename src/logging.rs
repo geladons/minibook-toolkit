@@ -6,11 +6,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// the application has only a handful of diagnostic events and every dependency
 /// matters for this project's distribution constraints.
 pub fn log_line(message: &str) {
-    let dir = crate::config::default_config_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let path = dir.join("minibook-toolkit.log");
+    // Unit tests exercise migration and error paths that log by design; they
+    // must not pollute the real user-facing diagnostic log of the machine the
+    // suite happens to run on. The test harness keeps the same append-only
+    // format in a throwaway temp file instead.
+    let path = if cfg!(test) {
+        std::env::temp_dir().join("minibook-toolkit-test.log")
+    } else {
+        let dir = crate::config::default_config_dir();
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        dir.join("minibook-toolkit.log")
+    };
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

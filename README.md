@@ -538,6 +538,10 @@ Security and safety properties, enforced in code rather than documentation:
 
 Сборка: `cargo build --release`; запуск: `target\release\minibook-toolkit.exe`. Подробная эмпирическая хроника, ограничения и матрица проверок — в `AGENT_LOG.md`.
 
+## Author
+
+Built and maintained by [geladons](https://github.com/geladons) as a clean-room, MIT-licensed community project — developed iteratively with AI agents and validated on a real CHUWI MiniBook X (U300); the full measurement journal is in [`AGENT_LOG.md`](AGENT_LOG.md).
+
 ## License
 
 MIT. See [`LICENSE`](LICENSE).
