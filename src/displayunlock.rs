@@ -159,6 +159,7 @@ pub fn active_panel_instance() -> Option<String> {
 /// ghost instance, which is strictly worse than refusing. When the caller
 /// can name the live instance (`active`), it must match that same unique
 /// candidate or the answer is `None` — no scan-order fallback anywhere.
+#[cfg(windows)]
 fn select_target(instances: &[String], active: Option<String>) -> Option<String> {
     let internal: Vec<&String> = instances
         .iter()

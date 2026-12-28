@@ -43,9 +43,7 @@ fn main() {
         if orient.0 == 0 && w >= h {
             continue;
         }
-        unsafe {
-            dm.Anonymous1.Anonymous2.dmDisplayOrientation = windows::Win32::Graphics::Gdi::DEVMODE_DISPLAY_ORIENTATION(0);
-        }
+        dm.Anonymous1.Anonymous2.dmDisplayOrientation = windows::Win32::Graphics::Gdi::DEVMODE_DISPLAY_ORIENTATION(0);
         // Devmode dimensions are stored post-rotation: a landscape panel
         // always carries width >= height. If rotation left portrait
         // dimensions behind, swap them back — the orientation flag itself

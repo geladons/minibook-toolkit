@@ -36,7 +36,7 @@ fn main() {
         for i in 0..npaths as usize {
             // Find this path's target mode: target paths index the mode
             // array through the targetInfo modeInfoIdx.
-            let idx = unsafe { paths[i].targetInfo.Anonymous.modeInfoIdx } as usize;
+            let idx = paths[i].targetInfo.Anonymous.modeInfoIdx as usize;
             if idx >= nmodes as usize {
                 continue;
             }

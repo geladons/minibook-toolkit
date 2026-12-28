@@ -541,7 +541,9 @@ pub mod transport {
     }
 }
 
+#[cfg(windows)]
 const CATALOG_HOST: &str = "www.catalog.update.microsoft.com";
+#[cfg(windows)]
 const CATALOG_BASE: &str = "https://www.catalog.update.microsoft.com";
 
 /// Stateful catalog client over the WinINet session. The search GET warms
@@ -644,6 +646,7 @@ impl CatalogClient {
     }
 }
 
+#[cfg(any(windows, test))]
 fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {

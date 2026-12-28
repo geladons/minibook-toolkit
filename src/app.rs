@@ -164,6 +164,7 @@ fn fetch_factory_package_impl(
     Ok(dest.display().to_string())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 enum BackendEvent {
     SwitchFinished {
         mode: Mode,

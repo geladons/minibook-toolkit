@@ -3,7 +3,7 @@
 //! This is the factory-truth source for panel timing research: whatever
 //! the VBT chose becomes measurable here without firmware extraction.
 use windows::Win32::Devices::Display::{
-    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, QDC_ONLY_ACTIVE_PATHS as QDC_FLAG,
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
@@ -50,7 +50,7 @@ fn main() {
         }
         for (i, m) in modes.iter().enumerate().take(nmodes as usize) {
             if m.infoType == windows::Win32::Devices::Display::DISPLAYCONFIG_MODE_INFO_TYPE_TARGET {
-                let t = unsafe { m.Anonymous.targetMode };
+                let t = m.Anonymous.targetMode;
                 let v = t.targetVideoSignalInfo;
                 let act = v.activeSize;
                 let tot = v.totalSize;
@@ -61,7 +61,7 @@ fn main() {
                     tot.cx - act.cx, tot.cy - act.cy
                 );
             } else if m.infoType == windows::Win32::Devices::Display::DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                let s = unsafe { m.Anonymous.sourceMode };
+                let s = m.Anonymous.sourceMode;
                 println!("mode{i}: source {}x{}", s.width, s.height);
             }
         }
