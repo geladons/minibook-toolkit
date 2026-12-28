@@ -4,11 +4,11 @@
 [![Platform: Windows · Linux](https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-lightgrey.svg)](#status)
 [![Rust: edition 2021](https://img.shields.io/badge/rust-edition%202021-orange.svg)](#stack)
 
-A lightweight, user-level Windows and Linux tray utility for switching between three power modes: **Eco**, **Normal** and **Max**.
+A lightweight, user-level Windows and Linux tray utility built for the **CHUWI MiniBook X** — power modes, sleep-drain forensics, display and hardware care — that also works on other PCs as a general **Eco** / **Normal** / **Max** power-mode switcher.
 
 ## Status
 
-Clean-room implementation (`0.17.1`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
+Clean-room implementation (`0.17.2`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
 
 ## Screenshots
 
@@ -26,7 +26,7 @@ The settings window — power button and lid close actions with independent plug
 ![power button and lid settings](docs/screenshots/settings-powerbutton.png)
 ![panel and widget settings](docs/screenshots/settings-panelwidget.png)
 
-The round-11 before-polish captures are preserved beside these files as `*-before.png` for review comparison; the images above are the current UI.
+The round-11 before-polish captures are preserved beside these files as `*-before.png` for review comparison. The screenshots above are **historical** (pre-round-26 UI): the settings window's rail, Overview and Display pages and the panel's sleep card have been reworked since — the text below describes the current UI.
 
 ## What it does
 
@@ -57,13 +57,14 @@ The round-11 before-polish captures are preserved beside these files as `*-befor
 - **Per-app power automation** (opt-in, off by default): user-defined rules map the foreground application's executable name to a power mode — "game.exe in front → Max". The contract is deliberately strict and spelled out in the settings text itself: automation acts only through explicit rules (never guesses), acts on foreground *transitions* only (never re-asserts in between), any manual mode choice wins instantly and holds until the foreground genuinely changes again, and the previous mode is restored when the rule's application leaves the foreground — unless the user changed modes in between, in which case nothing is ever clobbered. The panel and settings show *why* the machine runs the current mode ("rule: game.exe" / "restored" / live automaton state). Detection is a lightweight foreground monitor running only while the feature is enabled; unreadable foregrounds (UAC prompts, secure desktops) are transparent rather than mode-flapping.
 - **Global hotkeys** for mode switching, display-off, fan-override cycling and opening the panel: capture-based recording in settings, per-binding conflict detection against both internal duplicates and combos owned by other applications. Every binding defaults empty — no key is captured until the user binds one.
 - **Quick system controls in the panel**: WiFi/Bluetooth radio toggles, brightness and volume sliders — each row appears only when the capability actually exists on the machine, with write verification and honest error surfaces.
+- An experimental **60 Hz display profile** for the MiniBook X U300 uses factory geometry and a 15-second trial. Only the 50 Hz baseline is saved to Windows. Restoring 60 Hz at Toolkit startup is optional. Rate changes require the internal panel to be the only active display; removal of a recognized profile is also available with an external monitor.
 - **Driver hub**: a device-health scan with problem-code explanations and an exportable report for forum help posts.
 - **Graphics driver health** (devices page): panel-risk assessment for firmware-driven panel machines, Windows-Update driver-replacement protection state, and two verified download channels — the Microsoft Update Catalog (SHA-256 published payloads) and the machine's factory driver package through the vendor's own support portal resolved by the device serial. Downloads are verified before they ever reach an install decision; installation itself remains a separate, explicitly consented step.
 - Generates all icons procedurally; there are no third-party image assets.
 
 ## Download and install (Windows)
 
-Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `minibook-toolkit-0.17.1-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
+Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `minibook-toolkit-0.17.2-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
 
 - files into `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - a Start Menu shortcut in `Programs\MiniBook Toolkit`,
@@ -73,7 +74,7 @@ The installer intentionally does **not** create an autostart entry: MiniBook Too
 
 **SmartScreen notice.** The binaries are not code-signed (no certificate — this is a zero-budget clean-room project), so Windows SmartScreen and some browsers show a warning on first download/run ("Windows protected your PC" / "unknown publisher"). This is expected for unsigned software, not a sign of tampering: verify the SHA-256 published with the release if you want assurance, or build from source — the build needs only rustup and MinGW binutils, see below. Signing may be revisited if the project ever obtains a certificate.
 
-Silent automation is supported with the standard Inno Setup switches (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`). If MiniBook Toolkit is running when you install, update or uninstall, the installer force-terminates exactly the processes of its own installation first — a graceful close is impossible because the app redefines window close as back-to-tray, and termination is safe because application file writes are atomic/flushed and interrupted power-setting sequences are recoverable through their persisted backups. A second copy of MiniBook Toolkit elsewhere on the machine is never touched. Uninstalling asks whether to remove the configuration too; the default (No) keeps `%APPDATA%\minibook-toolkit\config.toml` including the crash-recovery backups of your original power settings. For a fully restored system before uninstalling, turn the persistent features off inside MiniBook Toolkit first — in particular set both Sleep Guardian thresholds to zero so the RTCWAKE backup is restored; the uninstaller cannot perform those application-level convergence steps after removing the program.
+Silent automation is supported with the standard Inno Setup switches (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`). If MiniBook Toolkit is running when you install, update or uninstall, the installer force-terminates exactly the processes of its own installation first — a graceful close is impossible because the app redefines window close as back-to-tray, and termination is safe because application file writes are atomic/flushed and interrupted power-setting sequences are recoverable through their persisted backups. A second copy of MiniBook Toolkit elsewhere on the machine is never touched. Uninstalling interactively asks whether to remove the configuration too; the default (No) keeps `%APPDATA%\minibook-toolkit\config.toml` including the crash-recovery backups of your original power settings. For a fully restored system before uninstalling, turn the persistent features off inside MiniBook Toolkit first — set both Sleep Guardian thresholds to zero so the RTCWAKE backup is restored, and remove the display refresh profile if one was installed (the EDID override lives in the registry and survives uninstall); the uninstaller cannot perform those application-level convergence steps after removing the program.
 
 ## Upgrading from power-mode 0.10.x
 
@@ -203,6 +204,19 @@ Semantics and boundaries, honestly:
 The write path uses an **undocumented** Windows Notification Facility state publication (`ntdll!RtlPublishWnfStateData` on state name `0x41C6013DA3BC3075`, payload u32 LE 1 = on / 2 = off) — the same mechanism the Windows Quick Settings tile performs and the same interoperability fact the production G-Helper application relies on in the field. No third-party code was copied; the state name and payload encoding are system interoperability facts. Because the API is undocumented it may change in a future Windows build; the failure mode is benign (a logged non-zero NTSTATUS, every other feature unaffected). The read channels and full risk analysis are documented in `src/energysaver.rs` and `AGENT_LOG.md`.
 
 Linux has no system energy-saver surface; the preference is parsed but inert there.
+
+### Display refresh profile (experimental, Windows, CHUWI MiniBook X)
+
+The MiniBook X panel ships at a 50 Hz factory refresh. Settings → Display offers an optional 60 Hz profile built strictly from the panel's **own factory timings** (1200×1920 inside the 1272×2174 totals, re-timed to 50 and 60 Hz) — no third-party or computed timings are ever offered, after this machine's panel showed visible stripes on a computed "exact" mode during development.
+
+The procedure is deliberately closed:
+
+1. **Eligibility is checked live.** The page reads the active display topology through the documented `QueryDisplayConfig` API and requires the stock CHUWI MiniBook X (U300) panel as the **only** active path — install and trial controls are disabled while a second display is mirrored or extended, and the recovery Remove path stays available so a user on an external monitor can always get back to stock.
+2. **Install is a two-click explicit action** through a short-lived UAC-consented copy of the same binary. It writes a single `EDID_OVERRIDE` block under the panel's own device instance, refuses if any override already exists there, restarts the graphics adapter, then re-verifies the written bytes — rolling the override back itself if verification fails. A driver restart blanks **all** attached screens for a moment.
+3. **Try 60 Hz** starts a 15-second trial. If the picture is unstable, select **Revert to 50 Hz**. An independent process also attempts to restore 50 Hz on timeout, even if the app exits. Leave the internal panel as the only active display throughout the trial. If the picture is clean, choose **This session** or **At Toolkit startup**. The latter restores the confirmed rate once per app launch; sign-in restoration requires Toolkit autostart.
+4. **Remove** deletes the override and asks the graphics driver to restart — and only ever deletes bytes MiniBook Toolkit can byte-verify as its own generated profile, which is also why it can run while multiple displays are attached. The restart request itself does not guarantee the panel lands on 50 Hz; the recovery section's revert path is the verified way back.
+
+Honest limitations: the EDID override **persists across reboots and across uninstall** until it is removed from Settings → Display; remove it before uninstalling if you want a fully stock system. Display modes live in firmware/driver territory and no outcome is guaranteed — if the panel shows stripes or flicker at 60 Hz, revert to 50 Hz, remove the profile, and if the picture still looks wrong do a full shutdown (Shift + Shut down after saving work). See the limitations list for the rest.
 
 ### Linux
 
@@ -403,6 +417,13 @@ max_scheme = "..."
 # ordinary wake timers. Normally absent/empty.
 # [windows.rtcwake_backup]
 # 05923c5a-.... = [1, 0]
+# Display refresh profile state, managed by Settings → Display and normally
+# absent. boot_hz = 60 re-applies a confirmed rate at Toolkit startup only —
+# it is never a Windows startup mode.
+# [display_unlock]
+# installed_family = "factory"
+# confirmed_rates = [60]
+# boot_hz = 0
 # Exact pre-write originals for sleep remediation. These fields are managed by
 # the UI/helper protocol and are normally absent. The AoAc pair distinguishes
 # "no backup exists" from "the registry value originally did not exist".
@@ -483,6 +504,8 @@ Security and safety properties, enforced in code rather than documentation:
 - Battery drain while fully shut down and 12 V-only charging are hardware/platform boundaries, not software defects that MiniBook Toolkit can fix.
 - Round-8 validation is intentionally conservative: parsers, journal reconstruction, decisions, backup mapping and helper serialization are unit-tested, and earlier controlled experiments validated the wake/hibernate escalation evidence chain. A final user-approved controlled test of the finished UI-driven remediation/rollback flow is still pending; it is documented in `AGENT_LOG.md` rather than silently treated as complete.
 - The round-9 hardware service is Windows-only and machine-specific: it engages only on the EC-qualified Chuwi MiniBook X U300 profile and refuses — with the reason visible — anywhere else. Its consolidated live hardware validation and install/uninstall cycle are pending user-approved elevated rounds; see `AGENT_LOG.md`.
+- The display refresh profile is Windows-only and restricted to a recognized stock CHUWI MiniBook X (U300) panel. Its `EDID_OVERRIDE` registry data **persists across reboots and across uninstall** until removed from Settings → Display — reinstalling the toolkit and using Remove remains the supported cleanup path. Display modes are firmware/driver territory: the toolkit verifies what it writes and offers a guarded trial with an automatic 50 Hz fallback, but there is **no hardware-safety guarantee** — visible artifacts mean stop testing, revert to 50 Hz and remove the profile.
+- Updating the tray application does not replace the staged hardware-service image in `%ProgramData%`; service updates and removal are separate consent-gated steps in Settings → Hardware.
 - Linux has compile coverage but no runtime hardware validation in this workspace.
 - The autostart-after-relogin path is created and inspectable, but a full reboot/relogin validation was not part of the development-machine test unless explicitly noted in `AGENT_LOG.md`.
 - The floating widget uses an OpenGL (`glow`) window. Very old or broken OpenGL drivers may prevent it from opening; the tray remains the primary interface. On this Windows/winit combination the initial window size and position requested through the viewport builder are dropped at creation; MiniBook Toolkit re-asserts both after startup, which is verified empirically but may interact with unusual multi-monitor DPI setups.
@@ -501,7 +524,7 @@ Security and safety properties, enforced in code rather than documentation:
 
 ## Русский раздел
 
-`MiniBook Toolkit` — пользовательская утилита трея для быстрого переключения Eco/Normal/Max. Левый клик открывает флаяут-панель у трея с карточками режимов, живой строкой батареи/CPU и быстрыми тумблерами; правый клик сохраняет доступное нативное меню. Есть полное окно настроек, необязательный плавающий виджет, русская и английская локализация, управление действиями кнопки питания и крышки, пользовательские действия при закрытии крышки, синхронизация энергосбережения Windows 11 и настройка уже установленного ThrottleStop без его распространения. На Windows переключаются и классическая схема питания, и современный ползунок Windows 11 через `powrprof`; обычное переключение режимов не требует драйверов, служб или прав администратора. Отдельный необязательный hardware service для MiniBook X разворачивается только явной кнопкой с обычным согласием UAC. На Linux применяется `powerprofilesctl`.
+`MiniBook Toolkit` — пользовательская утилита трея, созданная для CHUWI MiniBook X (и пригодная на других ПК), для быстрого переключения Eco/Normal/Max. Левый клик открывает флаяут-панель у трея с карточками режимов, живой строкой батареи/CPU и быстрыми тумблерами; правый клик сохраняет доступное нативное меню. Есть полное окно настроек, необязательный плавающий виджет, русская и английская локализация, управление действиями кнопки питания и крышки, пользовательские действия при закрытии крышки, синхронизация энергосбережения Windows 11 и настройка уже установленного ThrottleStop без его распространения. На Windows переключаются и классическая схема питания, и современный ползунок Windows 11 через `powrprof`; обычное переключение режимов не требует драйверов, служб или прав администратора. Отдельный необязательный hardware service для MiniBook X разворачивается только явной кнопкой с обычным согласием UAC. На Linux применяется `powerprofilesctl`.
 
 Новый раздел **«Сон и батарея»** измеряет реальный разряд во сне и при необходимости переводит долгий сон в гибернацию. Вход и выход из сна записываются в append-only журнал `sleep-journal.jsonl`, история дополняется событиями Power-Troubleshooter, а статистика честно учитывает квантование счётчика ёмкости, зарядку и питание от сети. Пороги для сети и батареи настраиваются отдельно; ноль означает «никогда». Страж ставит одноразовый таймер пробуждения при входе в сон, отменяет эскалацию при возвращении пользователя, распознаёт пробуждение из гибернации и подавляет опасный цикл «сон → пробуждение → гибернация → пробуждение». Исходные значения `RTCWAKE` сначала сохраняются, а при полном отключении стража восстанавливаются.
 
@@ -510,6 +533,8 @@ Security and safety properties, enforced in code rather than documentation:
 Версия 0.11.0 — это ребрендинг power-mode без потери данных. Установщик сознательно сохраняет прежний Windows AppId как единую цепочку обновления, ставит файлы в `%LOCALAPPDATA%\Programs\minibook-toolkit` и убирает старые исполняемые файлы/ярлыки power-mode после успешной установки. При первом запуске `%APPDATA%\power-mode` рекурсивно и без перезаписи переносится в `%APPDATA%\minibook-toolkit`; существующие новые файлы не затираются, журнал сна и резервные копии сохраняются, схемы питания переименовываются с теми же GUID, а автозапуск `PowerMode` заменяется на `MiniBookToolkit` только после записи нового значения. Обновлённая установка не считается первым запуском, поэтому мастер онбординга ей не показывается.
 
 Для действительно новых установок есть одноразовый мастер первого запуска: честное приветствие unofficial/community-проекта, живое сканирование оборудования и сна, понятные предложения без скрытого включения опасных функций и финальный экран «что где искать». Мастер можно пропустить в любой момент и вручную открыть заново из Настройки → О программе.
+
+Экспериментальный профиль дисплея для MiniBook X (Настройки → Дисплей) добавляет режим 60 Гц из заводских таймингов самой панели через реестровый EDID override: установка и удаление — только по явному действию с обычным согласием UAC, проба ограничена 15 секундами с автоматическим возвратом 50 Гц, а режим на старте применяется лишь при запуске самого Toolkit (не как системный режим). Override остаётся в реестре после перезагрузки и после удаления программы — снимите профиль перед деинсталляцией; при полосах или мерцании верните 50 Гц и удалите профиль, гарантий со стороны железа нет.
 
 Сборка: `cargo build --release`; запуск: `target\release\minibook-toolkit.exe`. Подробная эмпирическая хроника, ограничения и матрица проверок — в `AGENT_LOG.md`.
 

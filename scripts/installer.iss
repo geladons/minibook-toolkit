@@ -36,7 +36,7 @@
 ;   (default No) before deleting either the current or pre-rebrand config
 ;   tree; silent uninstall never deletes configuration.
 
-#define MyAppVersion "0.17.1"
+#define MyAppVersion "0.17.2"
 ; ^^^ Keep in sync with Cargo.toml `version` and minibook-toolkit.rc.
 
 [Setup]
@@ -331,7 +331,9 @@ begin
              'you uninstalled with a feature still active, the settings remain ' +
              'ordinary powercfg values — you can change them in Windows power ' +
              'options. Sleep remediation rollback is available after reinstalling ' +
-             'when its backup configuration was kept.',
+             'when its backup configuration was kept.' #13#10#13#10 +
+             'A display profile stays installed until removed from ' +
+             'Settings > Display.',
              mbInformation, MB_OK);
     end;
   end;

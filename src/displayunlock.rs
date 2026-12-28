@@ -3,11 +3,11 @@
 //!
 //! Windows enumerates refresh rates for the internal panel from the EDID
 //! the Intel graphics driver reports. Stock, that EDID is a synthetic stub
-//! carrying exactly one detailed timing: 50 Hz. Community evidence shows
-//! the panel silicon commonly accepts 60 and sometimes 75/90 Hz, but the
-//! only way to make the driver offer those rates is an EDID override —
-//! the same mechanism CRU uses, implemented here as a closed-operation
-//! elevated helper in the shape of the sleep-remediation one:
+//! carrying exactly one detailed timing: 50 Hz. On this machine the panel
+//! has also accepted a 60 Hz factory-geometry timing — but the only way
+//! to make the driver offer it is an EDID override, the same mechanism
+//! CRU uses, implemented here as a closed-operation elevated helper in
+//! the shape of the sleep-remediation one:
 //!
 //! parent (user mode):
 //!   discover state -> write job file -> ShellExecute runas -> poll result
@@ -22,10 +22,17 @@
 //! re-discovers every registry location itself — nothing in the writable
 //! job file can influence a privileged write at all.
 //!
-//! The override is removable at any time through the same machinery
-//! (`remove` operation), and nothing in it affects the boot path: worst
-//! case the machine always shows the stock modes a driver reinstall or
-//! override removal restores.
+//! The only installable payload is the factory family: the exact-geometry
+//! override measurably striped this panel, so `apply` accepts nothing but
+//! the explicit family "factory", which writes exactly two timings (the
+//! factory-geometry 50 Hz preferred clone plus the approved 60 Hz).
+//! `remove` recognizes only bytes this toolkit could have written and
+//! refuses foreign overrides — it never deletes anything else. Removal
+//! stays possible with an external monitor attached; the recovery path
+//! needs a uniquely identified panel instance, not a solo
+//! desktop. No claim is made about cold-boot behavior: the guarantee
+//! boundary is the helper's own post-write verification and rollback, not
+//! a promise about what the driver does across reboots.
 
 use std::path::{Path, PathBuf};
 
@@ -38,10 +45,10 @@ pub fn helper_cli_arg() -> &'static str {
 /// Closed set of operations the elevated helper can perform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverrideOperation {
-    /// Write the ladder EDID as an EDID_OVERRIDE and restart the adapter.
+    /// Write the factory EDID as an EDID_OVERRIDE and restart the adapter.
     Apply,
-    /// Delete the override entirely, returning the panel to stock, and
-    /// restart the adapter.
+    /// Delete a recognized toolkit-written override and restart the
+    /// adapter so the driver re-reads the stock EDID.
     Remove,
 }
 
@@ -78,68 +85,46 @@ pub struct OverrideStatus {
 
 /// Registry path shape: HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\<mfr>\<inst>.
 #[cfg(windows)]
-fn display_enum_root() -> winreg::RegKey {
+fn display_enum_root() -> Option<winreg::RegKey> {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
-    winreg::RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
-        r"SYSTEM\CurrentControlSet\Enum\DISPLAY",
-        KEY_READ,
-    ).expect("DISPLAY enum root must be readable by any user")
+    winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Enum\DISPLAY", KEY_READ)
+        .ok()
 }
 
-/// Instance path of the panel backing the ATTACHED desktop display.
-/// Round-17 live validation caught the fatal flaw of scan-order discovery:
-/// this machine carries a second EDID-bearing instance (`1&8713bca&0&UID0`)
-/// that sorts before the real panel (`4&370263ed&0&UID8388713`). An
-/// override written to the wrong instance is inert — and worse, it passes
-/// the attach self-check because it never affects anything, reporting a
-/// vacuous "ok". The only correct target is the instance the driver
-/// actually attached.
-///
-/// Round-18 pre-flight then killed the first implementation idea: the
-/// display device's DeviceKey points into Control\Video, not the enum
-/// tree — the instance cannot be parsed from it. What does carry the
-/// truth is WMI's Win32_DesktopMonitor.PNPDeviceID, verified on this
-/// machine to report exactly the active panel's instance. Queried through
-/// PowerShell, consistent with how this module already drives adapter
-/// restarts; the string is pure ASCII, so console encoding cannot
-/// corrupt it.
+/// Instance path of the internal panel, resolved by identity rather than
+/// position. Scan-order discovery is unsafe: the registry holds stale
+/// EDID-bearing ghost instances alongside the real panel, and an override
+/// written to the wrong instance is inert. The only correct target is the
+/// unique present Intel synthetic monitor (manufacturer MS_0000):
+/// presence is proven by CM_Locate_DevNode (ghosts fail it with
+/// CR_NO_SUCH_DEVINST, measured), and the manufacturer filter excludes
+/// external monitors, which carry real vendor ids.
 #[cfg(windows)]
 pub fn active_panel_instance() -> Option<String> {
-    // Presence-filtered scan — the only discriminator that survived
-    // empirical testing. Round-19 measured the alternatives dead:
-    // the powershell/WMI subprocess hangs in the elevated hidden-window
-    // ceremony context; EnumDisplayDevices second-stage DeviceID carries
-    // a class GUID rather than instance coordinates under the Intel
-    // driver; QueryDisplayConfig refuses ERROR_INVALID_PARAMETER here.
-    // What works: CM_Locate_DevNode presence per EDID-bearing registry
-    // instance — the ghost fails it with CR_NO_SUCH_DEVINST, measured.
-    // External monitors are present but carry their real manufacturer,
-    // so the Intel synthetic MS_0000 preference excludes them.
-    let instances = find_panel_instances();
-    let present: Vec<&String> = instances
-        .iter()
-        .filter(|inst| device_instance_present(inst))
-        .collect();
-    let pool: Vec<&String> = if present.is_empty() {
-        instances.iter().collect()
-    } else {
-        present
-    };
-    pool.iter()
-        .find(|i| i.to_ascii_uppercase().starts_with("MS_0000\\"))
-        .map(|i| (*i).clone())
-        .or_else(|| pool.first().map(|i| (*i).clone()))
+    select_target(&present_panel_instances(), None)
 }
 
-/// Whether a monitor instance id currently exists in the device tree.
+/// EDID-bearing monitor instances that actually exist in the device tree
+/// right now — registry ghosts are filtered out through Configuration
+/// Manager presence.
+#[cfg(windows)]
+fn present_panel_instances() -> Vec<String> {
+    find_panel_instances()
+        .into_iter()
+        .filter(|inst| device_instance_present(inst))
+        .collect()
+}
+
+/// Whether a PNP device id currently exists in the device tree.
 /// CR_SUCCESS means present; anything else — most often
 /// CR_NO_SUCH_DEVINST for stale phantom entries — means it is not.
 #[cfg(windows)]
-fn device_instance_present(instance: &str) -> bool {
+fn pnp_device_present(pnp_id: &str) -> bool {
     use windows::Win32::Devices::DeviceAndDriverInstallation::{
         CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_FLAGS, CONFIGRET,
     };
-    let full: Vec<u16> = format!("DISPLAY\\{}", instance)
+    let full: Vec<u16> = pnp_id
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -154,40 +139,50 @@ fn device_instance_present(instance: &str) -> bool {
     cr == CONFIGRET(0)
 }
 
+/// Whether a monitor instance id currently exists in the device tree.
+#[cfg(windows)]
+fn device_instance_present(instance: &str) -> bool {
+    pnp_device_present(&format!("DISPLAY\\{instance}"))
+}
+
 #[cfg(not(windows))]
 pub fn active_panel_instance() -> Option<String> {
     None
 }
 
-/// Pure selection logic, extracted for testing: prefer the active panel
-/// matched case-insensitively against the scan list; fall back to scan
-/// order. Case-insensitive matching is load-bearing, not cosmetic: WMI
-/// reports the instance id uppercased (`4&370263ED&...`) while registry
-/// scan keys are lowercase (`4&370263ed&...`). Round-18's first live run
-/// fell through this exact crack — a case-sensitive filter rejected the
-/// correct instance and the fallback wrote to the ghost again.
-fn select_target(instances: &[String], active: Option<String>) -> String {
-    active
-        .and_then(|a| {
-            instances
-                .iter()
-                .find(|i| i.eq_ignore_ascii_case(&a))
-                .cloned()
-        })
-        .unwrap_or_else(|| instances[0].clone())
+/// Pure selection logic, extracted for testing. The answer is `Some` only
+/// when exactly one PRESENT instance is the Intel synthetic internal panel
+/// (manufacturer id `MS_0000`, matched case-insensitively — WMI reports
+/// instance ids uppercased while registry keys are lowercase, the crack
+/// round-18 fell through). Absent or ambiguous answers are both `None`:
+/// guessing a target writes an override onto an external monitor or a
+/// ghost instance, which is strictly worse than refusing. When the caller
+/// can name the live instance (`active`), it must match that same unique
+/// candidate or the answer is `None` — no scan-order fallback anywhere.
+fn select_target(instances: &[String], active: Option<String>) -> Option<String> {
+    let internal: Vec<&String> = instances
+        .iter()
+        .filter(|i| i.to_ascii_uppercase().starts_with("MS_0000\\"))
+        .collect();
+    if internal.len() != 1 {
+        return None;
+    }
+    let panel = internal[0];
+    match active {
+        Some(a) if !panel.eq_ignore_ascii_case(&a) => None,
+        _ => Some(panel.clone()),
+    }
 }
 
 /// The single correct target instance for override writes AND removals:
-/// the active panel when identifiable and EDID-bearing, scan order only
-/// as a last resort. Every override mutation must go through here — the
-/// round-17 ghost instance is what any other selection risks hitting.
+/// the unique present MS_0000 instance, or a refusal. Every override
+/// mutation must go through here — the round-17 ghost instance and any
+/// external monitor are what looser selection would hit.
 #[cfg(windows)]
 fn target_instance() -> Result<String, String> {
-    let instances = find_panel_instances();
-    if instances.is_empty() {
-        return Err("no EDID-bearing internal panel instance found".to_owned());
-    }
-    Ok(select_target(&instances, active_panel_instance()))
+    select_target(&present_panel_instances(), None).ok_or_else(|| {
+        "no unique present internal panel instance (MS_0000) found".to_owned()
+    })
 }
 
 /// Find internal-panel monitor instances: subkeys of Enum\DISPLAY whose
@@ -195,7 +190,9 @@ fn target_instance() -> Result<String, String> {
 /// exists — the Intel driver's synthetic panel representation.
 #[cfg(windows)]
 pub fn find_panel_instances() -> Vec<String> {
-    let root = display_enum_root();
+    let Some(root) = display_enum_root() else {
+        return Vec::new();
+    };
     let mut found = Vec::new();
     for mfr in root.enum_keys().flatten() {
         let Ok(mfr_key) = root.open_subkey(&mfr) else { continue };
@@ -237,20 +234,139 @@ pub fn override_present(_instance: &str) -> bool {
     false
 }
 
+/// The only payload this build installs: the factory-geometry pair —
+/// the stock-50 preferred timing clone plus the approved 60 Hz, both
+/// scaled from the panel's own VBT geometry. No 75/90: the pixel clocks
+/// those rates need sit beyond what this panel's eDP link has been
+/// qualified to sustain cleanly.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn factory_edid(original: &[u8]) -> Option<Vec<u8>> {
+    use crate::edidgen::*;
+    // Only single-block EDIDs are supported: the override writer emits
+    // exactly block "0", so a base block declaring extensions would leave
+    // the registry shape and the written payload inconsistent.
+    if original.get(126) != Some(&0) {
+        return None;
+    }
+    patch_detailed_timings(
+        original,
+        &[factory_scaled(1200, 1920, 50), factory_scaled(1200, 1920, 60)],
+    )
+}
+
+/// Whether `stored` is a base block this toolkit could have written for
+/// `original`: either the current factory pair or an earlier shipped
+/// ladder (exact, cvt, and the round-21 factory vblank sweep range).
+/// Everything else — tampered bytes, foreign tools' overrides, malformed
+/// lengths — is unrecognized and must not be deleted or claimed.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn toolkit_override_block0(stored: &[u8], original: &[u8]) -> bool {
+    use crate::edidgen::{
+        factory_scaled, ladder_timings_for_family, ladder_timings_for_family_depth,
+        patch_detailed_timings, Timing, TimingFamily,
+    };
+    if stored.len() != 128 || original.len() < 128 {
+        return false;
+    }
+    let mut candidates: Vec<Vec<Timing>> = vec![
+        vec![factory_scaled(1200, 1920, 50), factory_scaled(1200, 1920, 60)],
+        ladder_timings_for_family(TimingFamily::Exact),
+        ladder_timings_for_family(TimingFamily::Cvt),
+    ];
+    candidates.extend(
+        (32u32..=512)
+            .map(|depth| ladder_timings_for_family_depth(TimingFamily::FactoryScaled, Some(depth))),
+    );
+    candidates.iter().any(|timings| {
+        patch_detailed_timings(original, timings)
+            .map(|generated| generated.len() >= 128 && generated[..128] == stored[..])
+            .unwrap_or(false)
+    })
+}
+
+/// Read the override's base block for an instance — fail closed on every
+/// deviation from the toolkit's registry shape: the EDID_OVERRIDE subkey
+/// must exist with exactly one value named "0" and no subkeys. `Ok(None)`
+/// means no override key exists; `Err` means something is there but does
+/// not look like ours, so neither apply nor remove may proceed blindly.
+#[cfg(windows)]
+fn read_override_block0(instance: &str) -> Result<Option<Vec<u8>>, String> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    let path = format!(
+        r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{}\Device Parameters\EDID_OVERRIDE",
+        instance
+    );
+    let key = match winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(&path, KEY_READ)
+    {
+        Ok(k) => k,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("open {path}: {e}")),
+    };
+    if key.enum_keys().next().is_some() {
+        return Err(format!("{path} carries subkeys — not a toolkit-written override"));
+    }
+    let mut values = Vec::new();
+    for kv in key.enum_values() {
+        values.push(kv.map_err(|e| format!("enumerate {path}: {e}"))?);
+    }
+    match values.len() {
+        0 => Err(format!("{path} exists but carries no values")),
+        1 => {
+            let (name, value) = values.into_iter().next().unwrap();
+            if name != "0" {
+                return Err(format!("{path} carries value '{name}', not '0'"));
+            }
+            if value.vtype != winreg::enums::RegType::REG_BINARY {
+                return Err(format!("{path} value '0' is not REG_BINARY"));
+            }
+            if value.bytes.len() != 128 {
+                return Err(format!(
+                    "{path} value '0' is {} bytes, not the one EDID block the toolkit writes",
+                    value.bytes.len()
+                ));
+            }
+            Ok(Some(value.bytes.to_vec()))
+        }
+        n => Err(format!("{path} carries {n} values — not a toolkit-written override")),
+    }
+}
+
+/// Whether the toolkit's factory override is active on the uniquely
+/// identified internal panel: the EDID_OVERRIDE block "0" byte-equal to
+/// a freshly generated factory EDID's first block, one block only. Every
+/// read error, absent key, extra value or subkey, and every byte of
+/// mismatch answers false — this gate decides whether 60 Hz may be
+/// applied, so it fails closed by construction.
+#[cfg(windows)]
+pub fn factory_override_active() -> bool {
+    let Some(instance) = active_panel_instance() else {
+        return false;
+    };
+    let Ok(Some(block0)) = read_override_block0(&instance) else {
+        return false;
+    };
+    let Ok(original) = read_original_edid(&instance) else {
+        return false;
+    };
+    let Some(generated) = factory_edid(&original) else {
+        return false;
+    };
+    generated.len() >= 128 && block0 == generated[..128]
+}
+
+#[cfg(not(windows))]
+pub fn factory_override_active() -> bool {
+    false
+}
+
 /// Full user-mode status snapshot for the settings UI.
 pub fn status() -> OverrideStatus {
-    let instances = find_panel_instances();
     // Same targeting discipline as the write path: the user-facing truth
-    // about overrides concerns the active panel, not a ghost instance
-    // that happens to sort first.
-    let panel_instance = active_panel_instance()
-        .and_then(|active| {
-            instances
-                .iter()
-                .find(|i| i.eq_ignore_ascii_case(&active))
-                .cloned()
-        })
-        .or_else(|| instances.first().cloned());
+    // about overrides concerns the uniquely identified internal panel —
+    // never a ghost instance or an external monitor, and never a
+    // scan-order guess when the panel cannot be identified.
+    let panel_instance = active_panel_instance();
     let present = panel_instance
         .as_deref()
         .map(override_present)
@@ -308,6 +424,16 @@ pub fn write_job_file(
     // panel's own registry EDID — nothing in the writable job file can
     // influence what gets written beyond picking a closed generation
     // recipe, which keeps the operation closed even against tampering.
+    // The only installable recipe is the literal family "factory"; every
+    // other value — omitted, malformed, legacy exact/cvt, or a sweep
+    // suffix — is refused here at the writer, not just helper-side, so a
+    // malformed job can never reach elevation.
+    if operation == OverrideOperation::Apply && family_wire != "factory" {
+        return Err(format!(
+            "apply jobs require the explicit family 'factory' (got '{}')",
+            if family_wire.is_empty() { "<empty>" } else { family_wire }
+        ));
+    }
     let pairs = vec![
         ("operation".to_owned(), operation.wire().to_owned()),
         ("family".to_owned(), family_wire.to_owned()),
@@ -349,6 +475,12 @@ fn find_graphics_adapter_instance() -> Result<String, String> {
     let root = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Enum\PCI", KEY_READ)
         .map_err(|e| format!("open PCI enum root: {e}"))?;
+    // Never the first match: only a UNIQUE, currently-present Intel
+    // display-class device may be restarted. An ambiguous answer fails the
+    // operation before anything is written — restarting the wrong adapter
+    // (or a GPU that is not this machine's iGPU) is exactly the kind of
+    // surprise this feature exists to prevent.
+    let mut intel = Vec::new();
     for dev in root.enum_keys().flatten() {
         let Ok(dev_key) = root.open_subkey(&dev) else { continue };
         for inst in dev_key.enum_keys().flatten() {
@@ -360,12 +492,22 @@ fn find_graphics_adapter_instance() -> Result<String, String> {
             let class_guid: String = inst_key.get_value("ClassGUID").unwrap_or_default();
             let is_display = class.eq_ignore_ascii_case("Display")
                 || class_guid.eq_ignore_ascii_case("{4d36e968-e325-11ce-bfc1-08002be10318}");
-            if is_display {
-                return Ok(format!("{}\\{}", dev, inst));
+            if !is_display || !dev.to_ascii_uppercase().starts_with("VEN_8086") {
+                continue;
+            }
+            let id = format!("{}\\{}", dev, inst);
+            if pnp_device_present(&format!("PCI\\{id}")) {
+                intel.push(id);
             }
         }
     }
-    Err("no display adapter instance found under Enum\\PCI".to_owned())
+    match intel.len() {
+        1 => Ok(intel.into_iter().next().unwrap()),
+        0 => Err("no present Intel display adapter found under Enum\\PCI".to_owned()),
+        n => Err(format!(
+            "{n} present Intel display adapters — refusing to guess which one to restart"
+        )),
+    }
 }
 
 /// Read the panel's own EDID blob exactly as the driver presented it —
@@ -389,43 +531,13 @@ fn read_original_edid(instance: &str) -> Result<Vec<u8>, String> {
     Ok(raw.bytes.to_vec())
 }
 
-/// Whether any display is attached to the desktop right now. The round-16
-/// incident proved this is the health signal that matters: after the
-/// failed override the devices enumerated fine but NONE was attached —
-/// a black desktop with a perfectly running system underneath.
-#[cfg(windows)]
-fn any_display_attached() -> bool {
-    use windows::Win32::Graphics::Gdi::{
-        EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
-        DISPLAY_DEVICE_STATE_FLAGS,
-    };
-    let mut index = 0u32;
-    loop {
-        let mut dd = DISPLAY_DEVICEW::default();
-        dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
-        let ok = unsafe { EnumDisplayDevicesW(None, index, &mut dd, 0) };
-        if !ok.as_bool() {
-            return false;
-        }
-        if dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != DISPLAY_DEVICE_STATE_FLAGS(0) {
-            return true;
-        }
-        index += 1;
-        if index > 16 {
-            return false;
-        }
-    }
-}
-
-/// Write the override as per-block values the way the override mechanism
-/// expects: value "0" carries the base block, "1" the first extension,
-/// and so on — 128 bytes each. Multi-block blobs beyond the extension
-/// count the base block advertises are still written verbatim: the
-/// byte-conservative principle means preserving the original layout
-/// exactly, not interpreting it.
+/// Write the single-block override the factory payload needs: value "0"
+/// carries the 128-byte base block. The key must be newly created — an
+/// existing key means prior state this call did not make, and writing
+/// over it would merge unknowns into verification.
 #[cfg(windows)]
 fn write_override_blocks(instance: &str, edid: &[u8]) -> Result<(), String> {
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS};
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, REG_CREATED_NEW_KEY};
     let params_path = format!(
         r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{}\Device Parameters",
         instance
@@ -433,152 +545,261 @@ fn write_override_blocks(instance: &str, edid: &[u8]) -> Result<(), String> {
     let params = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(&params_path, KEY_ALL_ACCESS)
         .map_err(|e| format!("open {}: {e}", params_path))?;
-    let (override_key, _) = params
+    let (override_key, disposition) = params
         .create_subkey("EDID_OVERRIDE")
         .map_err(|e| format!("create EDID_OVERRIDE subkey: {e}"))?;
-    // The logical EDID is exactly (1 + extension count) blocks — anything
-    // beyond that in the registry blob is padding, not content. Writing
-    // padding as an override block would CREATE an extension the original
-    // never advertised; on this machine the 256-byte stub declares zero
-    // extensions, so exactly one block is written (measured byte 126 = 0).
-    let declared_blocks = 1 + edid[126] as usize;
-    let available_blocks = edid.len() / 128;
-    let blocks = declared_blocks.min(available_blocks);
-    for block in 0..blocks {
-        let start = block * 128;
-        override_key
-            .set_raw_value(&block.to_string(), &winreg::RegValue {
-                bytes: edid[start..start + 128].to_vec().into(),
-                vtype: winreg::enums::RegType::REG_BINARY,
-            })
-            .map_err(|e| format!("write override block {}: {e}", block))?;
+    if !matches!(disposition, REG_CREATED_NEW_KEY) {
+        return Err("EDID_OVERRIDE already exists — refusing to write over prior state".to_owned());
+    }
+    let written = override_key
+        .set_raw_value("0", &winreg::RegValue {
+            bytes: edid[..128].to_vec().into(),
+            vtype: winreg::enums::RegType::REG_BINARY,
+        });
+    if let Err(e) = written {
+        // Clean up only the key this call created — never delete anything
+        // that was already present.
+        let _ = params.delete_subkey("EDID_OVERRIDE");
+        return Err(format!("write override block 0: {e}"));
     }
     Ok(())
 }
 
+/// Delete the override — only after re-reading the stored block and
+/// verifying it is something this toolkit could have generated for the
+/// panel's own EDID. Callers must pass the original EDID; a registry
+/// that cannot be read or verified is never deleted blindly.
 #[cfg(windows)]
-fn delete_override(instance: &str) -> Result<(), String> {
+fn delete_override(instance: &str, original: &[u8]) -> Result<(), String> {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS};
-    let params_path = format!(
-        r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{}\Device Parameters",
-        instance
-    );
-    let params = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey_with_flags(&params_path, KEY_ALL_ACCESS)
-        .map_err(|e| format!("open {}: {e}", params_path))?;
-    match params.delete_subkey_all("EDID_OVERRIDE") {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("delete EDID_OVERRIDE: {e}")),
+    match read_override_block0(instance)? {
+        None => Err(format!("no override present on {instance}")),
+        Some(block0) => {
+            if !toolkit_override_block0(&block0, original) {
+                return Err(format!(
+                    "the override on {instance} is not byte-identical to anything this toolkit generates — refusing to delete foreign registry state"
+                ));
+            }
+            let params_path = format!(
+                r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{}\Device Parameters",
+                instance
+            );
+            let params = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+                .open_subkey_with_flags(&params_path, KEY_ALL_ACCESS)
+                .map_err(|e| format!("open {}: {e}", params_path))?;
+            match params.delete_subkey("EDID_OVERRIDE") {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("delete EDID_OVERRIDE: {e}")),
+            }
+        }
     }
+}
+
+/// Verified deletion: re-read the panel's EDID and the stored override
+/// block, then delete only recognized toolkit bytes — never foreign or
+/// unreadable registry state. Used identically for user Remove and for
+/// rollback of a just-written key.
+#[cfg(windows)]
+fn verified_delete_override(instance: &str) -> Result<(), String> {
+    let original = read_original_edid(instance)?;
+    delete_override(instance, &original)
 }
 
 /// Elevated write or removal for the self-discovered panel instance.
+/// Returns the instance that was acted on plus a human detail line — the
+/// caller keeps the instance for verification and rollback even if the
+/// device later vanishes from the tree.
 #[cfg(windows)]
-fn write_override(
-    operation: OverrideOperation,
-    family: crate::edidgen::TimingFamily,
-    depth: Option<u32>,
-) -> Result<String, String> {
+fn write_override(operation: OverrideOperation) -> Result<(String, String), String> {
     let instance = target_instance()?;
     match operation {
         OverrideOperation::Apply => {
-            let original = read_original_edid(&instance)?;
-            let patched = crate::edidgen::patch_detailed_timings(
-                &original,
-                &crate::edidgen::ladder_timings_for_family_depth(family, depth),
-            )
-            .ok_or_else(|| "panel EDID is structurally unusable as a patch base".to_owned())?;
-            write_override_blocks(&instance, &patched)?;
-            // Hygiene: an override on any OTHER instance is either a ghost
-            // write from a mistargeted run (rounds 17/18 both produced one)
-            // or meaningless clutter — overrides only act on the instance
-            // they sit under, and the active panel is the only legitimate
-            // bearer. Remove them so the machine carries exactly one.
-            let mut strays = 0usize;
-            for other in find_panel_instances() {
-                if !other.eq_ignore_ascii_case(&instance) && override_present(&other) {
-                    if delete_override(&other).is_ok() {
-                        strays += 1;
-                    }
+            // Fail closed on ANY existing override — installing over prior
+            // state merges unknowns into the verification, and foreign
+            // bytes are never this toolkit's to overwrite. Remove first.
+            match read_override_block0(&instance) {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return Err(format!(
+                        "an EDID override already exists on {instance} — remove it before installing"
+                    ));
                 }
+                Err(e) => return Err(format!("cannot inspect existing override on {instance}: {e}")),
             }
-            Ok(format!(
-                "byte-conservative override ({} family) written for {} ({} bytes){}",
-                family.wire(),
-                instance,
-                patched.len(),
-                if strays > 0 {
-                    format!("; {} stray override(s) cleaned", strays)
-                } else {
-                    String::new()
-                }
+            // Immediately before writing: this must be the supported
+            // machine with its solo internal panel on the stock 50 Hz
+            // factory signal.
+            crate::displayctl::require_stock_panel()?;
+            let original = read_original_edid(&instance)?;
+            let patched = factory_edid(&original)
+                .ok_or_else(|| "panel EDID is structurally unusable as a patch base".to_owned())?;
+            write_override_blocks(&instance, &patched)?;
+            Ok((
+                instance.clone(),
+                format!("factory override (50+60 Hz factory-geometry pair) written for {instance}"),
             ))
         }
         OverrideOperation::Remove => {
-            delete_override(&instance)?;
-            Ok(format!("override removed for {}", instance))
+            verified_delete_override(&instance)?;
+            Ok((
+                instance.clone(),
+                format!("toolkit-generated override removed for {instance}"),
+            ))
         }
     }
 }
 
-/// The self-check sequence after the adapter restart — the heart of the
-/// round-17 safety redesign. The helper is still elevated and alive while
-/// the driver settles, so it can do what no external recovery could in the
-/// round-16 incident: detect the broken state and undo its own write
-/// before the user ever reaches for a blind reboot.
+/// The post-restart verification — rebuilt around measurable state
+/// instead of the session-scoped attach heuristic that kept lying to us.
+/// The helper is
+/// still elevated and alive while the driver settles, so it can do what
+/// no external recovery could: detect the failure shape and undo its own
+/// write before the user ever reaches for a blind reboot.
 ///
-/// Returns (status, detail):
-/// - "ok" — display attached with the override active
-/// - "rolled-back" — attach failed; override removed and adapter restarted
-///   again; the experiment concluded negatively but the machine is safe
-/// - "error" — rollback attempted but the display is still detached;
-///   the override IS removed, so a blind reboot is now safe — the detail
-///   says exactly that
+/// `instance` is the exact panel instance this helper acted on — captured
+/// once before the adapter restart, so verification and rollback keep
+/// working even if the device vanishes from the tree mid-flight.
+///
+/// Apply postcondition — ALL required to claim success:
+///   1. the same panel instance still uniquely resolves;
+///   2. the active override is byte-identical to what this build writes;
+///   3. the panel scans a solo factory-geometry signal at 50 Hz. A landing
+///      on 60 is corrected through a persistent 50 write (which also
+///      supersedes any legacy persisted 60); a panel already at 50 gets
+///      the same baseline write for the same reason.
+///
+/// Returns (status, detail): "ok" / "rolled-back" (verified clean: the
+/// key this helper wrote is gone and the adapter restarted) / "error"
+/// (rollback incomplete — the detail states what actually happened and
+/// never claims a stock state that could not be verified).
 #[cfg(windows)]
-fn verify_or_rollback(operation: OverrideOperation) -> (String, String) {
+fn verify_or_rollback(
+    operation: OverrideOperation,
+    instance: &str,
+    adapter: &str,
+) -> (String, String) {
     if operation != OverrideOperation::Apply {
-        return ("ok".to_owned(), "removal applied".to_owned());
+        // Removal truth: the override must be verified GONE (a registry
+        // that cannot be read is never reported as removed) AND the same
+        // panel instance still uniquely resolvable.
+        let gone = matches!(read_override_block0(instance), Ok(None));
+        let same_panel = target_instance()
+            .map(|t| t.eq_ignore_ascii_case(instance))
+            .unwrap_or(false);
+        return match (gone, same_panel) {
+            (true, true) => (
+                "ok".to_owned(),
+                "override removed; the panel instance still resolves".to_owned(),
+            ),
+            (false, _) => (
+                "error".to_owned(),
+                format!("the EDID_OVERRIDE key on {instance} is still present after removal — the machine is NOT stock"),
+            ),
+            (true, false) => (
+                "error".to_owned(),
+                format!("override removed but panel instance {instance} no longer resolves uniquely — cannot confirm which panel the stock EDID bound to"),
+            ),
+        };
     }
-    // Give the driver time to finish binding and attaching. The restart
-    // itself already returned; attachment typically completes within a
-    // few seconds — twenty covers slow-path initialization.
+    // Give the driver time to finish binding. The restart itself already
+    // returned; re-binding typically completes within a few seconds —
+    // twenty covers slow-path initialization.
     std::thread::sleep(std::time::Duration::from_secs(20));
-    if any_display_attached() {
-        return (
-            "ok".to_owned(),
-            "override active and display attached".to_owned(),
-        );
+    let same_panel = target_instance()
+        .map(|t| t.eq_ignore_ascii_case(instance))
+        .unwrap_or(false);
+    let override_ok = same_panel && factory_override_active();
+    let mut detail = format!(
+        "panel instance {}; toolkit override {}",
+        if same_panel { "present" } else { "MISSING OR AMBIGUOUS" },
+        if override_ok { "verified" } else { "NOT verified" },
+    );
+    let signal_ok = if override_ok {
+        match crate::displayctl::panel_signal() {
+            Ok(sig) if sig.solo() && (sig.factory_at(50) || sig.factory_at(60)) => {
+                // Establish the persistent 50 Hz baseline — restores 50
+                // when the restart landed on 60 and supersedes any legacy
+                // persisted 60 in the settings database either way.
+                match crate::displayctl::apply_hz(50, true) {
+                    Ok(()) => match crate::displayctl::panel_signal() {
+                        Ok(sig2) if sig2.solo() && sig2.factory_at(50) => {
+                            detail.push_str("; panel on the factory 50 Hz signal");
+                            true
+                        }
+                        _ => {
+                            detail.push_str("; signal not on the factory 50 Hz after the baseline write");
+                            false
+                        }
+                    },
+                    Err(e) => {
+                        detail.push_str(&format!("; baseline 50 Hz write failed: {e}"));
+                        false
+                    }
+                }
+            }
+            other => {
+                detail.push_str(&match other {
+                    Ok(sig) => format!(
+                        "; unexpected signal ({} path(es), {}x{} @{} Hz — cloned/extended or non-factory timing)",
+                        sig.active_paths, sig.width, sig.height, sig.hz
+                    ),
+                    Err(e) => format!("; panel signal unreadable: {e}"),
+                });
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if signal_ok {
+        return ("ok".to_owned(), detail);
     }
-    // Broken state confirmed — undo our own write immediately. Same
-    // targeting discipline as the write path: deleting the ghost's empty
-    // key while the poison sits on the real instance would be a rollback
-    // that reports success and changes nothing.
-    if let Ok(instance) = target_instance() {
-        let _ = delete_override(&instance);
+    // Postcondition failed — roll back ONLY the key this helper wrote,
+    // by captured instance and only after re-verifying its bytes. A
+    // failed deletion must NOT be followed by a restart: that would just
+    // re-bind the driver onto the very override that could not be removed.
+    let deleted = verified_delete_override(instance);
+    let restarted = deleted
+        .is_ok()
+        .then(|| restart_graphics_adapter(adapter));
+    if matches!(restarted, Some(Ok(_))) {
+        std::thread::sleep(std::time::Duration::from_secs(15));
     }
-    let _ = restart_graphics_adapter();
-    std::thread::sleep(std::time::Duration::from_secs(15));
-    if any_display_attached() {
+    let gone = matches!(read_override_block0(instance), Ok(None));
+    let del_desc = match &deleted {
+        Ok(()) => "succeeded".to_owned(),
+        Err(e) => format!("FAILED ({e})"),
+    };
+    let rst_desc = match &restarted {
+        Some(Ok(_)) => "succeeded".to_owned(),
+        Some(Err(e)) => format!("FAILED ({e})"),
+        None => "skipped (deletion failed)".to_owned(),
+    };
+    if deleted.is_ok() && matches!(restarted, Some(Ok(_))) && gone {
         (
             "rolled-back".to_owned(),
-            "display failed to attach with the override; it was removed automatically and the stock configuration is active again".to_owned(),
+            format!(
+                "{detail}; postcondition failed — the override this helper wrote was removed and the adapter restarted"
+            ),
         )
     } else {
         (
             "error".to_owned(),
-            "rollback attempted but the display is still detached. The override IS deleted — a reboot is now safe and will restore the stock display path".to_owned(),
+            format!(
+                "{detail}; postcondition failed — rollback: delete {del_desc}, restart {rst_desc}, override gone: {gone}"
+            ),
         )
     }
 }
 
-/// Restart the display adapter so the driver re-reads EDID — the same
-/// effect as CRU's restart64 without shipping device-driver installation
-/// code of our own. Expect a brief black flash; that is the driver reload,
-/// not a failure.
+/// Restart the already-identified display adapter so the driver re-reads
+/// EDID — the same effect as CRU's restart64 without shipping device-
+/// driver installation code of our own. `instance` is the unique Intel
+/// adapter resolved once before any write, so rollback never re-guesses.
+/// Expect a brief black flash; that is the driver reload, not a failure.
 #[cfg(windows)]
-fn restart_graphics_adapter() -> Result<String, String> {
-    let instance = find_graphics_adapter_instance()?;
+fn restart_graphics_adapter(instance: &str) -> Result<String, String> {
     let full_id = format!("PCI\\{}", instance);
     // PowerShell PnpDevice cmdlets rather than pnputil: on this machine
     // pnputil prints usage even for plain /enum-devices (measured) and
@@ -651,19 +872,39 @@ pub fn run_helper_cli(job_path: &Path) -> i32 {
         eprintln!("display edid helper: unknown operation");
         return 2;
     };
-    // Family absent means a job written by an older build — the exact
-    // reduced geometry was the only one then, so it is the honest default.
-    let family_raw = values.get("family").cloned().unwrap_or_default();
-    let family = crate::edidgen::TimingFamily::parse(&family_raw)
-        .unwrap_or(crate::edidgen::TimingFamily::Exact);
-    let depth = crate::edidgen::parse_vblank_depth(&family_raw);
+    // Fail closed on the family — the ONLY installable payload is the
+    // literal string "factory". Omitted, malformed, legacy exact/cvt and
+    // sweep-suffixed ("factoryNNN") values are all refused here at the
+    // elevated boundary, identically to the job writer and the CLI.
+    // Remove needs and accepts no family.
+    let family_raw = values.get("family").map(String::as_str).unwrap_or("");
+    if operation == OverrideOperation::Apply && family_raw != "factory" {
+        let detail = format!(
+            "refusing apply: family must be exactly 'factory' (got '{}')",
+            if family_raw.is_empty() { "<omitted>" } else { family_raw }
+        );
+        stage(&format!("family gate: {detail}"));
+        finish(&result_path, "error", &detail);
+        return 1;
+    }
     finish(&result_path, "running", "helper started");
 
     #[cfg(windows)]
     let exit_code: i32 = (|| {
+        // Resolve the ONE restartable adapter before any write — an
+        // ambiguous adapter set fails here, not mid-operation.
+        stage("adapter discovery");
+        let adapter = match find_graphics_adapter_instance() {
+            Ok(a) => a,
+            Err(detail) => {
+                stage(&format!("adapter discovery error: {detail}"));
+                finish(&result_path, "error", &detail);
+                return 1;
+            }
+        };
         stage("write_override starting");
-        let write_detail = match write_override(operation, family, depth) {
-            Ok(detail) => detail,
+        let (instance, write_detail) = match write_override(operation) {
+            Ok(v) => v,
             Err(detail) => {
                 stage(&format!("write_override error: {detail}"));
                 finish(&result_path, "error", &detail);
@@ -674,22 +915,31 @@ pub fn run_helper_cli(job_path: &Path) -> i32 {
         // The driver re-reads EDID only across an adapter restart. A brief
         // black flash is expected — same dance CRU performs.
         stage("adapter restart starting");
-        if let Err(detail) = restart_graphics_adapter() {
+        if let Err(detail) = restart_graphics_adapter(&adapter) {
             stage(&format!("adapter restart error: {detail}"));
-            // The write is in but the driver never reloaded — remove the
-            // override rather than leave untested state behind, because a
-            // restart we cannot complete is exactly the failure shape the
-            // round-16 incident taught us to fear.
-            if let Ok(instance) = target_instance() {
-                let _ = delete_override(&instance);
+            if operation == OverrideOperation::Apply {
+                // The write is in but the driver never reloaded — remove
+                // the very key just written (bytes re-verified first)
+                // rather than leave untested state behind. The captured
+                // instance is used even if the device can no longer be
+                // resolved.
+                let cleanup = match verified_delete_override(&instance) {
+                    Ok(()) => "the just-written override was removed again".to_owned(),
+                    Err(e) => format!("WARNING: rollback removal of the just-written override failed: {e}"),
+                };
+                finish(&result_path, "error", &format!("{detail}; {cleanup}"));
+            } else {
+                // The verified deletion already landed; only the reload
+                // failed. No claim about reboots — the stock path returns
+                // whenever the driver next re-reads the EDID.
+                finish(&result_path, "error", &format!("{detail}; the override was deleted before the adapter restart failed — the stock display path returns when the driver next loads"));
             }
-            finish(&result_path, "error", &format!("{}; override removed again as a precaution", detail));
             return 1;
         }
-        // Self-check while still elevated and alive: verify the display
-        // attached, roll everything back automatically if it did not.
+        // Self-check while still elevated and alive: verify the real
+        // postcondition, roll everything back automatically if it fails.
         stage("restart done; verify starting");
-        let (status, detail) = verify_or_rollback(operation);
+        let (status, detail) = verify_or_rollback(operation, &instance, &adapter);
         stage(&format!("verify finished: {status}"));
         finish(
             &result_path,
@@ -704,7 +954,7 @@ pub fn run_helper_cli(job_path: &Path) -> i32 {
     })();
     #[cfg(not(windows))]
     let exit_code: i32 = {
-        let _ = (&operation, &family, &depth);
+        let _ = &operation;
         finish(&result_path, "error", "windows-only helper");
         1
     };
@@ -822,30 +1072,124 @@ pub fn launch_elevated_helper(_job_path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    const REAL_PANEL: &str = "MS_0000\\4&abc&0&UID1";
+    const GHOST: &str = "MS_0000\\1&def&0&UID0";
+
     #[test]
     fn select_target_matches_active_case_insensitively() {
-        // The exact round-18 failure shape: scan order puts the ghost
-        // first, WMI reports the real panel uppercased.
-        let instances = vec![
-            "MS_0000\\1&8713bca&0&UID0".to_owned(),
-            "MS_0000\\4&370263ed&0&UID8388713".to_owned(),
-        ];
-        let active = Some("MS_0000\\4&370263ED&0&UID8388713".to_owned());
+        // WMI reports the real panel uppercased while registry scan keys
+        // are lowercase — matching must be case-insensitive.
+        let instances = vec![REAL_PANEL.to_owned()];
+        let active = Some("MS_0000\\4&ABC&0&UID1".to_owned());
         assert_eq!(
             select_target(&instances, active),
-            "MS_0000\\4&370263ed&0&UID8388713"
+            Some(REAL_PANEL.to_owned())
         );
     }
 
+    /// No scan-order fallback anywhere. Absent or ambiguous answers are
+    /// both None — a guessed target writes an override onto an external
+    /// monitor or a ghost instance.
     #[test]
-    fn select_target_falls_back_to_scan_order() {
-        let instances = vec!["MS_0000\\1&x".to_owned(), "MS_0000\\4&y".to_owned()];
-        assert_eq!(select_target(&instances, None), "MS_0000\\1&x");
-        // an active instance that is not EDID-bearing must not win either
+    fn select_target_never_falls_back() {
+        // Two present MS_0000 instances (ghost + real panel) — ambiguity
+        // means None even with a named active.
+        let both = vec![GHOST.to_owned(), REAL_PANEL.to_owned()];
+        assert_eq!(select_target(&both, None), None);
         assert_eq!(
-            select_target(&instances, Some("MS_0000\\9&zzz".to_owned())),
-            "MS_0000\\1&x"
+            select_target(&both, Some(REAL_PANEL.to_uppercase())),
+            None,
+            "a named active must not resolve MS_0000 ambiguity"
         );
+        // External monitors carry real manufacturer ids — never the panel,
+        // even when they are the only EDID-bearing device present.
+        assert_eq!(select_target(&["ACI27EC\\5&ext&0&UID1".to_owned()], None), None);
+        // An active name that is not the MS_0000 candidate -> None.
+        assert_eq!(
+            select_target(
+                &[REAL_PANEL.to_owned()],
+                Some("ACI27EC\\5&ext&0&UID1".to_owned())
+            ),
+            None
+        );
+        assert_eq!(select_target(&[], None), None);
+    }
+
+    #[test]
+    fn apply_family_must_be_literal_factory() {
+        let dir = std::env::temp_dir().join(format!("mbt-edidjob-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let job = dir.join("job.txt");
+        for bad in ["", "exact", "cvt", "factory254", "factory32", "FACTORY", "Factory"] {
+            assert!(
+                write_job_file(&job, OverrideOperation::Apply, bad).is_err(),
+                "apply family '{bad}' must be refused"
+            );
+        }
+        assert!(write_job_file(&job, OverrideOperation::Apply, "factory").is_ok());
+        // Removal stays possible without any family — recovery must not
+        // depend on naming a payload it is getting rid of.
+        for any in ["", "exact", "cvt", "factory", "garbage"] {
+            assert!(
+                write_job_file(&job, OverrideOperation::Remove, any).is_ok(),
+                "remove family '{any}' must be tolerated"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The factory payload is the 50 Hz preferred clone plus the approved
+    /// 60 Hz — and never 75/90: those pixel clocks sit beyond what this
+    /// panel's link sustains cleanly.
+    #[test]
+    fn factory_payload_is_exactly_50_plus_60() {
+        use crate::edidgen::*;
+        let mut original = [0u8; 256];
+        original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        let patched = factory_edid(&original).expect("factory generation must succeed");
+        let clock = |slot: usize| -> u32 {
+            let base = 54 + slot * 18;
+            (patched[base] as u32 | ((patched[base + 1] as u32) << 8)) * 10
+        };
+        assert_eq!(clock(0), factory_scaled(1200, 1920, 50).pixel_clock_khz);
+        assert_eq!(clock(1), factory_scaled(1200, 1920, 60).pixel_clock_khz);
+        for rate in [75u32, 90] {
+            let forbidden = factory_scaled(1200, 1920, rate).pixel_clock_khz;
+            for slot in 0..4 {
+                assert_ne!(clock(slot), forbidden, "slot {slot} must never carry {rate} Hz");
+            }
+        }
+    }
+
+    /// Remove recognizes exactly what this toolkit could have written —
+    /// current factory pair or an earlier shipped ladder — and nothing
+    /// else. Byte drift, foreign tools and malformed shapes are refused.
+    #[test]
+    fn override_block_recognition_is_exact() {
+        use crate::edidgen::*;
+        let mut original = [0u8; 256];
+        original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        // Current factory pair — recognized.
+        let generated = factory_edid(&original).unwrap();
+        assert!(toolkit_override_block0(&generated[..128], &original));
+        // Earlier shipped ladders — recognized too (users must be able to
+        // remove what older builds installed).
+        for family in [TimingFamily::Exact, TimingFamily::Cvt, TimingFamily::FactoryScaled] {
+            let g = patch_detailed_timings(&original, &ladder_timings_for_family(family)).unwrap();
+            assert!(
+                toolkit_override_block0(&g[..128], &original),
+                "legacy {:?} ladder must be removable", family
+            );
+        }
+        // One byte of drift → foreign, never deleted.
+        let mut tampered = generated[..128].to_vec();
+        tampered[60] ^= 0xff;
+        assert!(!toolkit_override_block0(&tampered, &original));
+        // Arbitrary foreign bytes → refused.
+        assert!(!toolkit_override_block0(&[0xABu8; 128], &original));
+        // Wrong length → refused.
+        assert!(!toolkit_override_block0(&generated[..64], &original));
+        assert!(!toolkit_override_block0(&[], &original));
     }
 
     #[test]
@@ -860,10 +1204,10 @@ mod tests {
         // Round-17 protocol: the job carries no payload — the helper
         // derives the override from the panel's own registry EDID, so a
         // tampered job file cannot influence privileged writes.
-        let dir = std::env::temp_dir().join(format!("mbt-edidjob-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mbt-edidjob-{}-{}", std::process::id(), line!()));
         std::fs::create_dir_all(&dir).unwrap();
         let job = dir.join("job.txt");
-        write_job_file(&job, OverrideOperation::Apply, crate::edidgen::TimingFamily::Exact.wire()).unwrap();
+        write_job_file(&job, OverrideOperation::Apply, "factory").unwrap();
         let map = read_key_value_file(&job).unwrap();
         assert_eq!(map.get("operation").map(String::as_str), Some("apply"));
         assert!(!map.contains_key("edid_hex"), "job must carry no EDID payload");

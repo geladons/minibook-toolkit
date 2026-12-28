@@ -13,17 +13,13 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Debug-validation escape hatch shared by app-shell write paths. Release
-/// builds compile this to a constant false: it is instrumentation for safe
-/// screenshot/UI validation, never a hidden product configuration surface.
-#[cfg(debug_assertions)]
+/// Validation escape hatch shared by app-shell write paths. This is the
+/// same opt-in isolation flag `config::validation_safe_mode` defines —
+/// honored in every build flavor since round 20, because validating a
+/// release binary beside a production installation is exactly what the
+/// flag exists for.
 fn validation_safe_mode() -> bool {
     crate::config::validation_safe_mode()
-}
-
-#[cfg(not(debug_assertions))]
-fn validation_safe_mode() -> bool {
-    false
 }
 
 #[cfg(debug_assertions)]
@@ -680,6 +676,17 @@ impl ToolkitApp {
             sleepmonitor_tx,
             cc.egui_ctx.clone(),
         );
+
+        // Boot convergence for a pinned 60 Hz: one synchronous
+        // conditional restore, taken only when the config's full
+        // eligibility chain still holds and the live machine still looks
+        // like the approved installation. No spawn, no retry — the restore
+        // either applies immediately or logs why it abstained.
+        if !validation_safe_mode() && store.config.display_unlock.boot_rate() == Some(60) {
+            if let Err(err) = crate::displayctl::restore_confirmed_rate() {
+                crate::logging::log_line(&format!("display: skipped startup restore: {err}"));
+            }
+        }
 
         // Global hotkeys (round 10): registration thread with the initial
         // effective binding set. Empty-by-default config means zero keys are
@@ -4144,6 +4151,7 @@ impl ToolkitApp {
     }
 
     fn request_exit(&mut self, ctx: &egui::Context) {
+        crate::logging::log_line("exit requested from tray menu");
         self.flush_pending_widget_position();
         self.save_config();
         self.exit_requested = true;

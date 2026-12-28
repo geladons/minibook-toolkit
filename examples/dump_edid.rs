@@ -3,7 +3,14 @@
 //! declared for this panel at the factory.
 fn main() {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
-    let path = r"SYSTEM\CurrentControlSet\Enum\DISPLAY\MS_0000\4&370263ed&0&UID8388713\Device Parameters";
+    let Some(instance) = minibook_toolkit::displayunlock::active_panel_instance() else {
+        eprintln!("No unique panel");
+        return;
+    };
+    let path = format!(
+        r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{}\Device Parameters",
+        instance
+    );
     let key = match winreg::RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(path, KEY_READ) {
         Ok(k) => k,
         Err(e) => {

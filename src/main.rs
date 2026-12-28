@@ -44,15 +44,31 @@ fn main() -> eframe::Result<()> {
             "apply" => minibook_toolkit::displayunlock::OverrideOperation::Apply,
             "remove" => minibook_toolkit::displayunlock::OverrideOperation::Remove,
             _ => {
-                eprintln!("usage: --display-unlock-ceremony apply|remove [exact|cvt]");
+                eprintln!("usage: --display-unlock-ceremony apply factory | remove");
                 std::process::exit(2);
             }
         };
-        let family_wire = args.get(3).cloned().unwrap_or_else(|| "exact".to_owned());
-        // Parsing here is validation-only: unknown family spellings fall back
-        // to exact rather than failing the ceremony, matching pre-round-21
-        // behavior; the helper re-parses the wire string itself.
-        let _ = minibook_toolkit::edidgen::TimingFamily::parse(&family_wire);
+        // Fail closed at the CLI boundary too: apply requires the literal
+        // family "factory" — omitted, malformed or legacy family names are
+        // rejected identically by the job writer and the elevated helper.
+        // Remove accepts no family at all.
+        let family_wire = match op {
+            minibook_toolkit::displayunlock::OverrideOperation::Apply => {
+                match args.get(3).map(String::as_str) {
+                    Some("factory") => "factory".to_owned(),
+                    other => {
+                        eprintln!(
+                            "apply requires the explicit family 'factory' (got '{}')",
+                            other.unwrap_or("<omitted>")
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            }
+            minibook_toolkit::displayunlock::OverrideOperation::Remove => {
+                args.get(3).cloned().unwrap_or_else(|| "factory".to_owned())
+            }
+        };
         std::process::exit(minibook_toolkit::displayunlock::ceremony_cli(op, &family_wire));
     }
 
@@ -162,7 +178,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "MiniBook Toolkit",
         options,
         Box::new(
@@ -174,5 +190,10 @@ fn main() -> eframe::Result<()> {
                 ))),
             },
         ),
-    )
+    );
+    match &result {
+        Ok(()) => minibook_toolkit::logging::log_line("UI event loop ended"),
+        Err(err) => minibook_toolkit::logging::log_line(&format!("UI event loop failed: {err}")),
+    }
+    result
 }

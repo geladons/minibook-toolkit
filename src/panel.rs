@@ -113,11 +113,23 @@ pub fn status_card_height_r12(lines: StatusLineVisibility) -> f32 {
 }
 
 /// Sleep-card height including its trailing 12 px gap. `session_rows` is the
-/// number of rendered session/empty-state rows; the card itself contains a
-/// title, drain summary and guardian status even when no sessions exist.
+/// number of rendered session rows; zero means the compact empty state —
+/// title row with the guardian status plus one no-measurement line.
 /// Pure layout arithmetic, separated for unit testing.
 pub fn sleep_card_height(session_rows: u32) -> f32 {
-    72.0 + session_rows as f32 * 17.0 + 12.0
+    if session_rows == 0 {
+        64.0
+    } else {
+        72.0 + session_rows as f32 * 17.0 + 12.0
+    }
+}
+
+/// Fit the panel's natural height into the monitor it opens on: beyond the
+/// cap the content scrolls instead of clipping — every control must stay
+/// reachable on small displays. 64 px of breathing room keeps it clear of
+/// taskbar edges; 240 is the floor below which scrolling degenerates.
+pub fn fit_panel_height(content: f32, monitor: Option<f32>) -> f32 {
+    monitor.map_or(content, |h| content.min((h - 64.0).max(240.0)))
 }
 
 /// Quick-control row pitch: icon + two text lines + control need more
@@ -174,6 +186,28 @@ mod tests {
             ),
             PANEL_MAX_HEIGHT
         );
+    }
+
+    #[test]
+    fn sleep_card_compacts_when_no_sessions() {
+        // The empty state is a title row plus one line — measured compact
+        // height, no session-row pitch.
+        assert_eq!(sleep_card_height(0), 64.0);
+        assert!(sleep_card_height(0) < sleep_card_height(1));
+    }
+
+    #[test]
+    fn panel_height_fits_small_monitors() {
+        // Room to spare: natural height wins.
+        assert_eq!(fit_panel_height(500.0, Some(960.0)), 500.0);
+        // 960 pt monitor: 896 pt cap engages above it.
+        assert_eq!(fit_panel_height(1000.0, Some(960.0)), 896.0);
+        // 720 pt monitor: 656 pt cap.
+        assert_eq!(fit_panel_height(1000.0, Some(720.0)), 656.0);
+        // Tiny monitor: the 240 pt floor keeps scroll meaningful.
+        assert_eq!(fit_panel_height(1000.0, Some(280.0)), 240.0);
+        // No monitor information: never cap.
+        assert_eq!(fit_panel_height(1000.0, None), 1000.0);
     }
 
     #[test]
@@ -669,14 +703,14 @@ impl ToolkitApp {
         }
     }
 
-    /// Number of session rows the sleep card will render. Zero real sessions
-    /// still needs one explanatory row; loading/error states do too.
+    /// Number of session rows the sleep card will render. Zero — loading,
+    /// error and no-measured-sessions all render the compact empty state.
     fn sleep_panel_row_count(&self) -> u32 {
         match self.sleep_snapshot.as_ref() {
             Some(snapshot) if !snapshot.recent_sessions.is_empty() => {
                 snapshot.recent_sessions.len().min(2) as u32
             }
-            _ => 1,
+            _ => 0,
         }
     }
 
@@ -753,7 +787,10 @@ impl ToolkitApp {
         }
 
         let live_size = self.panel_size();
-        let (panel_w, panel_h) = (live_size[0] as f64, live_size[1] as f64);
+        // Anchor against the FITTED height — the window is only ever that
+        // tall; the unfitted height would place it as if it could overflow.
+        let fitted_h = fit_panel_height(live_size[1], monitor.map(|m| m.y));
+        let (panel_w, panel_h) = (live_size[0] as f64, fitted_h as f64);
         let scale = ppp as f64;
 
         let mut x: f64;
@@ -801,7 +838,10 @@ impl ToolkitApp {
         if self.panel.is_none() {
             return;
         }
-        let size = self.panel_size();
+        let natural = self.panel_size();
+        let monitor_h = ctx.input(|input| input.viewport().monitor_size).map(|m| m.y);
+        let size = [natural[0], fit_panel_height(natural[1], monitor_h)];
+        let capped = size[1] < natural[1] - 0.5;
         let mut builder = egui::ViewportBuilder::default()
             .with_title("MiniBook Toolkit panel")
             .with_inner_size(size)
@@ -860,7 +900,23 @@ impl ToolkitApp {
             egui::ViewportId::from_hash_of(PANEL_VIEWPORT_ID),
             builder,
             |ui, _class| {
-                self.render_panel(ui);
+                if capped {
+                    // Monitor-capped: the panel keeps its natural layout
+                    // inside a vertical scroller so nothing is clipped away.
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(natural[0], natural[1]),
+                                egui::Sense::hover(),
+                            );
+                            let mut child =
+                                ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                            self.render_panel(&mut child);
+                        });
+                } else {
+                    self.render_panel(ui);
+                }
             },
         );
     }
@@ -1665,63 +1721,13 @@ impl ToolkitApp {
         }
     }
 
-    fn render_panel_sleep(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: egui::Rect,
+    /// Guardian status line parts: label, color, activation count and the
+    /// estimated-savings suffix — shared between the compact and full card.
+    fn guardian_line(
+        &self,
+        snapshot: &crate::sleepforensics::SleepForensicsSnapshot,
         strings: &crate::i18n::Strings,
-    ) {
-        ui.painter().text(
-            Pos2::new(rect.min.x + 12.0, rect.min.y + 13.0),
-            Align2::LEFT_CENTER,
-            strings.panel_sleep_title,
-            FontId::proportional(11.5),
-            theme::text_faint(),
-        );
-
-        let Some(snapshot) = self.sleep_snapshot.as_ref() else {
-            let text = if let Some(error) = self.sleep_snapshot_error.as_deref() {
-                ellipsize(&format!("{}: {error}", strings.settings_sleep_error), 48)
-            } else {
-                strings.panel_sleep_loading.to_owned()
-            };
-            ui.painter().text(
-                Pos2::new(rect.min.x + 12.0, rect.min.y + 35.0),
-                Align2::LEFT_CENTER,
-                text,
-                FontId::proportional(10.0),
-                theme::text_secondary(),
-            );
-            return;
-        };
-
-        // Round-12 sleep visual block: the weighted drain rate as the hero
-        // metric, guardian state as a semantic line, recent sessions as a
-        // colored timeline strip — sleep quality visible at a glance instead
-        // of a wall of timestamps. Card geometry is unchanged.
-        let content_left = rect.min.x + 12.0;
-        let content_width = rect.width() - 24.0;
-
-        if let Some(rate) = snapshot.stats.weighted_percent_per_hour {
-            viz::paint_big_readout(
-                ui.painter(),
-                content_left + 56.0,
-                rect.min.y + 22.0,
-                &format!("{rate:.2}"),
-                "%/h",
-                strings.panel_sleep_average_label,
-                theme::text_primary(),
-            );
-        } else {
-            ui.painter().text(
-                Pos2::new(content_left, rect.min.y + 32.0),
-                Align2::LEFT_CENTER,
-                format!("{}: {}", strings.panel_sleep_average_label, strings.panel_sleep_average_unknown),
-                FontId::proportional(10.0),
-                theme::text_primary(),
-            );
-        }
-
+    ) -> (&'static str, Color32, usize, String) {
         let thresholds = crate::sleepguardian::GuardianThresholds {
             ac_minutes: self.store.config.hibernate_after_sleep_minutes_ac,
             dc_minutes: self.store.config.hibernate_after_sleep_minutes_dc,
@@ -1752,6 +1758,91 @@ impl ToolkitApp {
             .estimated_saved_percent_points
             .map(|value| format!(" ≈{value:.1}%", ))
             .unwrap_or_default();
+        (guardian_state, guardian_color, activations, savings)
+    }
+
+    fn render_panel_sleep(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        strings: &crate::i18n::Strings,
+    ) {
+        ui.painter().text(
+            Pos2::new(rect.min.x + 12.0, rect.min.y + 13.0),
+            Align2::LEFT_CENTER,
+            strings.panel_sleep_title,
+            FontId::proportional(11.5),
+            theme::text_faint(),
+        );
+
+        let snapshot = self.sleep_snapshot.as_ref();
+
+        // Compact empty state: no session rows — title row, guardian status
+        // on that same row, one short line. No empty graph, no "unknown ×0".
+        if snapshot.is_none_or(|s| s.recent_sessions.is_empty()) {
+            if let Some(snapshot) = snapshot {
+                let (guardian_state, guardian_color, _activations, savings) =
+                    self.guardian_line(snapshot, strings);
+                ui.painter().text(
+                    Pos2::new(rect.max.x - 12.0, rect.min.y + 13.0),
+                    Align2::RIGHT_CENTER,
+                    ellipsize(&format!("{guardian_state}{savings}"), 30),
+                    FontId::proportional(10.0),
+                    guardian_color,
+                );
+            }
+            let text = match snapshot {
+                None => {
+                    if let Some(error) = self.sleep_snapshot_error.as_deref() {
+                        ellipsize(&format!("{}: {error}", strings.settings_sleep_error), 48)
+                    } else {
+                        strings.panel_sleep_loading.to_owned()
+                    }
+                }
+                Some(_) => strings.panel_sleep_no_data.to_owned(),
+            };
+            ui.painter().text(
+                Pos2::new(rect.min.x + 12.0, rect.min.y + 36.0),
+                Align2::LEFT_CENTER,
+                text,
+                FontId::proportional(10.0),
+                theme::text_secondary(),
+            );
+            return;
+        }
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+
+        // Round-12 sleep visual block: the weighted drain rate as the hero
+        // metric, guardian state as a semantic line, recent sessions as a
+        // colored timeline strip — sleep quality visible at a glance instead
+        // of a wall of timestamps. Card geometry is unchanged.
+        let content_left = rect.min.x + 12.0;
+        let content_width = rect.width() - 24.0;
+
+        if let Some(rate) = snapshot.stats.weighted_percent_per_hour {
+            viz::paint_big_readout(
+                ui.painter(),
+                content_left + 56.0,
+                rect.min.y + 22.0,
+                &format!("{rate:.2}"),
+                "%/h",
+                strings.panel_sleep_average_label,
+                theme::text_primary(),
+            );
+        } else {
+            ui.painter().text(
+                Pos2::new(content_left, rect.min.y + 32.0),
+                Align2::LEFT_CENTER,
+                format!("{}: {}", strings.panel_sleep_average_label, strings.panel_sleep_average_unknown),
+                FontId::proportional(10.0),
+                theme::text_primary(),
+            );
+        }
+
+        let (guardian_state, guardian_color, activations, savings) =
+            self.guardian_line(snapshot, strings);
         ui.painter().text(
             Pos2::new(rect.max.x - 12.0, rect.min.y + 30.0),
             Align2::RIGHT_CENTER,
@@ -1767,15 +1858,7 @@ impl ToolkitApp {
         // neutral rather than dressed up as good or bad news.
         let strip_y = rect.min.y + 64.0;
         let strip_height = 9.0;
-        if snapshot.recent_sessions.is_empty() {
-            ui.painter().text(
-                Pos2::new(content_left, strip_y + 4.0),
-                Align2::LEFT_CENTER,
-                strings.panel_sleep_no_sessions,
-                FontId::proportional(9.5),
-                theme::text_faint(),
-            );
-        } else {
+        {
             let sessions: Vec<&crate::sleepjournal::SleepSession> = snapshot
                 .recent_sessions
                 .iter()

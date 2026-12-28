@@ -449,18 +449,25 @@ pub struct DisplayUnlockConfig {
     /// Rates the user reverted from manually — the panel showed artifacts
     /// or the user disliked the result; do not suggest re-testing these.
     pub rejected_rates: Vec<u32>,
-    /// The timing family the installed override was generated with
-    /// ("exact" / "cvt"), empty before the first installation. Tracked
-    /// because trial outcomes are family-scoped knowledge: a rate that
-    /// artifacted under one geometry may scan clean under the other —
+    /// The timing family the installed override was generated with —
+    /// only "factory" installs are permitted now; legacy values remain
+    /// readable for cleanup decisions. Empty before the first installation.
+    /// Tracked because trial outcomes are family-scoped knowledge: a rate
+    /// that artifacted under one geometry may scan clean under the other —
     /// switching families resets the outcome memory so the ladder stops
     /// prejudging rates that were never tried in the new geometry.
     pub installed_family: String,
     /// The family the user should try first on the next installation —
-    /// starts at exact (the community-proven geometry) and flips to the
-    /// other family whenever an installation round ends without a single
-    /// confirmed rate, so the UI keeps pointing at untried geometry.
+    /// defaults to factory, the only installable family.
     pub preferred_family: String,
+    /// The opt-in startup rate: 60 means the tray re-applies the
+    /// user-confirmed factory 60 Hz once at each sign-in through
+    /// `boot_rate()`'s full eligibility check — never on the raw value
+    /// alone. Zero means session-only: the machine boots stock and no
+    /// automatic re-apply happens. Written only through the explicit
+    /// "at Toolkit startup" confirmation, never as a side effect of a
+    /// trial.
+    pub boot_hz: u32,
 }
 
 impl Default for DisplayUnlockConfig {
@@ -469,7 +476,8 @@ impl Default for DisplayUnlockConfig {
             confirmed_rates: Vec::new(),
             rejected_rates: Vec::new(),
             installed_family: String::new(),
-            preferred_family: "exact".to_owned(),
+            preferred_family: "factory".to_owned(),
+            boot_hz: 0,
         }
     }
 }
@@ -487,6 +495,11 @@ impl DisplayUnlockConfig {
             self.rejected_rates.push(hz);
         }
         self.confirmed_rates.retain(|r| *r != hz);
+        // A rejected rate may never stay flashed — the pin dies with the
+        // verdict regardless of what boot_rate() would have said.
+        if self.boot_hz == hz {
+            self.boot_hz = 0;
+        }
     }
 
     pub fn is_confirmed(&self, hz: u32) -> bool {
@@ -497,15 +510,48 @@ impl DisplayUnlockConfig {
         self.rejected_rates.contains(&hz)
     }
 
+    /// The rate the tray may re-assert at logon — Some(60) only when the
+    /// whole chain still attests the approved installation: the pin names
+    /// 60, the installed override is the factory family, the user visibly
+    /// confirmed 60 on this unit, and no rejection ever revoked it.
+    pub fn boot_rate(&self) -> Option<u32> {
+        (self.boot_hz == 60
+            && self.installed_family == "factory"
+            && self.is_confirmed(60)
+            && !self.is_rejected(60))
+        .then_some(60)
+    }
+
+    /// Forget the installation entirely: pin, family and every verdict.
+    /// Used when the override is removed — nothing about the install
+    /// should keep steering the product once it no longer exists.
+    pub fn clear_installation(&mut self) {
+        self.boot_hz = 0;
+        self.installed_family.clear();
+        self.confirmed_rates.clear();
+        self.rejected_rates.clear();
+    }
+
     /// Record an installation round for a family: resets outcome memory
-    /// when the family actually changes, since prior verdicts belonged to
-    /// different geometry.
+    /// and the boot pin when the family actually changes, since prior
+    /// verdicts — and any pin — belonged to different geometry.
     pub fn note_installation(&mut self, family: &str) {
         if self.installed_family != family {
             self.installed_family = family.to_owned();
             self.confirmed_rates.clear();
             self.rejected_rates.clear();
+            self.boot_hz = 0;
         }
+    }
+
+    /// Confirm a completed factory 60 Hz trial: records the factory
+    /// installation and the 60 Hz confirmation, and — only when the user
+    /// opted in — the startup pin. `at_startup == false` keeps the trial
+    /// session-only (boot_hz = 0).
+    pub fn confirm_factory_trial(&mut self, at_startup: bool) {
+        self.note_installation("factory");
+        self.mark_confirmed(60);
+        self.boot_hz = if at_startup { 60 } else { 0 };
     }
 }
 
@@ -1926,6 +1972,121 @@ fan_eco = \"Balanced\"
         assert_eq!(parsed.hardware.fan_eco, FanModeConfig::Quiet);
         assert_eq!(parsed.hardware.fan_normal, FanModeConfig::Balanced);
         assert_eq!(parsed.hardware.fan_max, FanModeConfig::Auto);
+    }
+
+    /// Boot eligibility is the whole attestation chain: a flashed pin
+    /// alone is never enough — the factory install, the visible
+    /// confirmation and the absence of rejection must all hold.
+    #[test]
+    fn display_unlock_boot_rate_requires_the_full_chain() {
+        let mut unlock = DisplayUnlockConfig::default();
+        assert_eq!(unlock.boot_rate(), None, "nothing flashed");
+
+        unlock.boot_hz = 60;
+        assert_eq!(unlock.boot_rate(), None, "no factory install recorded");
+        unlock.installed_family = "exact".to_owned();
+        assert_eq!(unlock.boot_rate(), None, "legacy family is not factory");
+        unlock.installed_family = "factory".to_owned();
+        assert_eq!(unlock.boot_rate(), None, "60 not confirmed on this unit");
+        unlock.mark_confirmed(60);
+        assert_eq!(unlock.boot_rate(), Some(60));
+        unlock.mark_rejected(60);
+        assert_eq!(unlock.boot_rate(), None, "rejected rate is never eligible");
+    }
+
+    #[test]
+    fn display_unlock_boot_rate_rejects_malformed_pins() {
+        // Only 60 may ever be flashed; other rates are ineligible even when
+        // confirmed under the factory install.
+        let mut unlock = DisplayUnlockConfig {
+            boot_hz: 50,
+            installed_family: "factory".to_owned(),
+            ..Default::default()
+        };
+        unlock.mark_confirmed(50);
+        assert_eq!(unlock.boot_rate(), None);
+        unlock.boot_hz = 75;
+        unlock.mark_confirmed(75);
+        assert_eq!(unlock.boot_rate(), None);
+    }
+
+    /// Rejection kills the pin itself, not just boot_rate()'s view of it —
+    /// a rate that artifacted must not resurrect on a later confirmation.
+    #[test]
+    fn display_unlock_rejection_clears_the_flash_pin() {
+        let mut unlock = DisplayUnlockConfig {
+            boot_hz: 60,
+            installed_family: "factory".to_owned(),
+            ..Default::default()
+        };
+        unlock.mark_confirmed(60);
+        assert_eq!(unlock.boot_rate(), Some(60));
+        unlock.mark_rejected(60);
+        assert_eq!(unlock.boot_hz, 0, "pin must die with the rejection");
+        assert_eq!(unlock.boot_rate(), None);
+    }
+
+    /// A family change means a different override — verdicts and the boot
+    /// pin of the previous geometry must not bleed into the new install.
+    #[test]
+    fn display_unlock_family_change_resets_verdicts_and_pin() {
+        let mut unlock = DisplayUnlockConfig::default();
+        unlock.note_installation("factory");
+        unlock.mark_confirmed(60);
+        unlock.mark_rejected(75);
+        unlock.boot_hz = 60;
+        unlock.note_installation("factory"); // same family: memory kept
+        assert_eq!(unlock.boot_hz, 60);
+        assert!(unlock.is_confirmed(60));
+        unlock.note_installation("exact"); // family change: full reset
+        assert_eq!(unlock.boot_hz, 0);
+        assert!(unlock.confirmed_rates.is_empty());
+        assert!(unlock.rejected_rates.is_empty());
+        assert_eq!(unlock.boot_rate(), None);
+    }
+
+    #[test]
+    fn display_unlock_clear_installation_forgets_everything() {
+        let mut unlock = DisplayUnlockConfig {
+            boot_hz: 60,
+            installed_family: "factory".to_owned(),
+            ..Default::default()
+        };
+        unlock.mark_confirmed(60);
+        unlock.mark_rejected(75);
+        unlock.clear_installation();
+        assert_eq!(unlock.boot_hz, 0);
+        assert!(unlock.installed_family.is_empty());
+        assert!(unlock.confirmed_rates.is_empty());
+        assert!(unlock.rejected_rates.is_empty());
+        assert_eq!(unlock.boot_rate(), None);
+    }
+
+    /// The session-vs-pin split of a completed trial: "this session"
+    /// confirms the rate without pinning anything to startup, while
+    /// "at Toolkit startup" confirms AND pins — and only the pin makes
+    /// the rate boot-eligible.
+    #[test]
+    fn display_unlock_confirm_factory_trial_session_vs_pin() {
+        let mut session = DisplayUnlockConfig::default();
+        session.confirm_factory_trial(false);
+        assert_eq!(session.installed_family, "factory");
+        assert!(session.is_confirmed(60));
+        assert_eq!(session.boot_hz, 0, "session-only trial must not pin");
+        assert_eq!(session.boot_rate(), None, "no pin — nothing at sign-in");
+
+        let mut pinned = DisplayUnlockConfig::default();
+        pinned.confirm_factory_trial(true);
+        assert!(pinned.is_confirmed(60));
+        assert_eq!(pinned.boot_hz, 60);
+        assert_eq!(pinned.boot_rate(), Some(60));
+
+        // A session confirmation after a pinned one clears the pin —
+        // the user's last explicit choice wins.
+        pinned.confirm_factory_trial(false);
+        assert_eq!(pinned.boot_hz, 0);
+        assert_eq!(pinned.boot_rate(), None);
+        assert!(pinned.is_confirmed(60), "confirmation itself survives");
     }
 
 }

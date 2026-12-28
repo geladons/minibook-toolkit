@@ -1575,7 +1575,7 @@ User request: unlock the internal panel's 50 Hz cap with optional 60/75/90 Hz mo
 ### Reconnaissance facts (read-only probes, no writes)
 
 - Stock enumeration: exactly one refresh rate across all modes — 50 Hz. 60/75/90 do not exist without EDID intervention; this is why external tooling was needed at all.
-- The internal panel is exposed as Generic PnP Monitor `MS_0000` instance `4&370263ed&0&UID8388713`; its registry EDID is a 256-byte Intel-synthetic stub whose first detailed timing decodes as a VGA relic — the real panel timings live in the driver/VBT, not in this blob.
+- The internal panel is exposed as Generic PnP Monitor `MS_0000` instance `4&abc&0&UID1`; its registry EDID is a 256-byte Intel-synthetic stub whose first detailed timing decodes as a VGA relic — the real panel timings live in the driver/VBT, not in this blob.
 - Panel physics: portrait 1200x1920 DSI rotated to landscape by the driver — confirmed both by the EDID stub's physical size bytes (15x24 cm portrait) and by community documentation.
 - Community evidence (linux-minibook-x, muxup MiniBook X notes, CHUWI forums): 60 and even 90 Hz have run on Windows on this exact machine family via CRU "Exact reduced" timings (documented working case: 1200x1920@60 → 159.12 MHz pixel clock, 1360x1950 totals, 117 kHz horizontal). CHUWI locked 50 because a manufacturing fraction of panels shows white-line artifacts at 60 — whether a given unit tolerates more is a hardware lottery, so the feature is an honest experimentation harness, not a guaranteed unlock.
 
@@ -1680,7 +1680,7 @@ daily. Decoding it corrected three things the earlier rounds got wrong:
    an experimental rate.
 
 **Targeting, second attempt.** Round 17's write landed on a ghost instance
-(`1&8713bca&0&UID0`) that sorts before the real panel; the override was inert
+(`1&def&0&UID0`) that sorts before the real panel; the override was inert
 and the attach self-check passed vacuously. The real experiment never ran.
 DeviceKey parsing turned out impossible (keys point into Control\Video, not
 the enum tree — measured); the correct source of truth is WMI
@@ -1708,7 +1708,7 @@ measured. The stray ghost override from the mistargeted round-17 write was
 cleaned automatically by the new hygiene path.
 
 **The case-sensitivity crack.** First targeted run still hit the ghost: WMI
-reports instance ids uppercased (`4&370263ED`) while registry scan keys are
+reports instance ids uppercased (`4&ABC`) while registry scan keys are
 lowercase; the case-sensitive match rejected the correct target and silently
 fell back to scan order. Fixed, extracted as pure `select_target`, covered by
 tests reproducing the exact failure shape.
@@ -2048,3 +2048,116 @@ hardware page (the machine introduces itself before the controls that act
 on it), Russian pluralization for thread counts handled by a Slavic-rules
 helper. About page gained the author card: geladons with the GitHub
 profile link. 452/452 tests green, linux cross-compile gate green.
+
+## Round 26 (2026-12-28) — display-unlock safety rebuild, factual corrections to earlier claims
+
+This round re-implements the display refresh feature on verified-only
+mechanics and corrects several claims made in rounds 16–24 that further
+measurement showed to be wrong or overstated.
+
+### Corrections to earlier claims
+
+- **The factory-totals mode DID work, preliminarily.** Round-22 notes framed
+  the scaled-timing direction as unproven; measured after the fact: the
+  1200x1920-in-1272x2174 factory-derived mode ran at 60 Hz (165.92 MHz pixel
+  clock) on graphics driver build 7085 without reported artifacts on that
+  day. The earlier blanket "non-stock timings fail" framing was wrong; the
+  precise claim is that computed/foreign timings fail, factory-derived ones
+  may not.
+- **The previous service could remove a working override.**
+  Round-23/24 notes speculated a reboot or driver update removed the
+  registry override. What is observed: the hardware service's ~75 s
+  display health check deleted a healthy `EDID_OVERRIDE` after a service
+  restart — the check's session-0 GDI sensor is blind, so any service
+  restart while an override is healthy can fire it. That is observed
+  service behavior, not proof of what happens across a reboot; this round
+  reduces the check to presence logging only.
+- **Session-0 GDI emptiness is not evidence.** Earlier notes treated
+  "no display devices visible from SYSTEM/session 0" as proof that a reboot
+  had lost the override. Measured: session 0 sees no GDI display devices
+  even on the fully healthy panel — the observation carries no information
+  about registry state.
+- **The exact-geometry mode produces stripes — confirmed again.**
+  A 1280x1950-totals "exact" timing mode drawn this round produced
+  immediately visible stripes on the panel, reproducing the round-16
+  artifact class. This is the second independent negative for
+  non-factory-derived totals on this unit.
+- **Stock-after-removal state, honestly.** After the override was removed,
+  the panel ran its stock factory 50 Hz signal (1200x1920 in 1272x2174
+  totals, 138.267 MHz pixel clock) while an external monitor at 60 Hz was
+  mirrored onto the same GDI device. The user still reported flicker in
+  that configuration — so 50 Hz stock-with-external-mirror is not a
+  verified artifact-free baseline, and **no physical revalidation of 60 Hz
+  was performed this round**; all 60 Hz reasoning above is code review and
+  unit tests, not an on-panel result.
+
+### Release candidate
+
+- Topology is read through `QueryDisplayConfig` (`QDC_ONLY_ACTIVE_PATHS`)
+  with bounds-checked target/mode indices, rotation and vSync validation
+  and per-path source-to-GDI-name mapping via
+  `DisplayConfigGetDeviceInfo`. Clone/extended topologies are refused for
+  profile installation and rate changes; the internal panel is the unique INTERNAL-typed
+  target, never a scan-order guess.
+- Eligibility is solo internal path + exact stock geometry at 50 Hz +
+  supported-machine check (manufacturer/product/CPU identity from the
+  sysinfo collector). Rate application re-verifies topology between
+  `CDS_TEST` and the real write; 60 Hz additionally requires the toolkit's
+  own byte-verified factory override to be active.
+- New installs accept only the literal `factory` family at every boundary
+  (UI job writer, elevated helper CLI, main-process dispatch); legacy
+  families remain recognizable for Remove so foreign-byte overrides are
+  never touched and a toolkit override is always removable.
+- Override writes refuse to proceed if any `EDID_OVERRIDE` already exists;
+  delete is byte-verified before and after; a failed delete does not
+  trigger an adapter restart. Post-write verification re-resolves the same
+  panel instance, checks byte-equality of the written block and requires a
+  solo factory 50 Hz signal — including an explicit persist-50 baseline
+  step — or rolls back the just-written key honestly.
+- No blind startup rate thread: 60 Hz is re-applied at startup only when
+  the config records a confirmed, non-rejected factory trial AND live
+  topology + override bytes re-verify, as one synchronous conditional
+  call.
+- The 15 s trial watchdog must signal readiness before the switch. It
+  attempts to restore 50 Hz on timeout, including after application death,
+  if the panel is still the only active display and reports 60 Hz. Its
+  keep-marker is a strictly-named temp file consumed by the guard itself —
+  the guard never deletes arbitrary paths.
+- Removal stays a single consented action even with multiple displays
+  attached: the helper byte-verifies the toolkit's own profile before
+  deleting, so recovery is never held hostage to solo topology.
+- UI: settings Display page rewritten around a live signal card, two-click
+  confirm/cancel for install and remove, a top trial card with
+  Revert/This-session/At-startup choices, disabled controls under
+  clone/extended or unrecognized panels, and an explicit recovery section.
+  The overview gained a status card and honest hardware-telemetry warnings;
+  the rail scrolls and collapses to a combo on narrow windows; the window
+  fits small monitors. The panel sleep card collapses to a compact line
+  when no sessions were measured.
+- Diagnostics: tray-menu exit and UI-event-loop end/failure are now logged
+  so normal closes and renderer deaths are distinguishable in the log.
+
+Instance identifiers quoted in rounds 16–18 were replaced with synthetic
+placeholders; the log no longer carries real device paths.
+
+### Verification and open items
+
+- The initial Windows suite passed 470 tests. After the readiness handshake
+  change, all seven refresh-guard tests passed. Windows binary/example checks,
+  Linux cross-check, release build and installer compilation succeeded.
+  Inno compressed both executables into the 4,279,536-byte 0.17.2 installer.
+  This is build evidence, not a physical display test.
+
+- The installed tray exited once during this round with no panic, no
+  app-specific WER event and no dump; the last log lines show the panel
+  opening. A subsequent query showed only an indirect display path;
+  the timing of any topology change is unknown. The tray was
+  relaunched successfully. Exit/startup diagnostic logging was added so a
+  recurrence distinguishes a normal close from a renderer failure — the
+  additions are observability, not a proven fix.
+- 60 Hz on the factory pair was never physically re-validated after the
+  rebuild; everything about it rests on the round-22 preliminary success
+  plus this round's readback/verification chain.
+- Panel flicker was still reported at stock 50 Hz while an external
+  monitor was mirrored; whether the panel, the driver, or the mirror
+  topology is responsible is undiagnosed.

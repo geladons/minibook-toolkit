@@ -517,10 +517,10 @@ fn service_main_inner() -> windows_service::Result<()> {
     // Idempotent; a converged machine pays one directory-existence check per boot.
     migrate_legacy_program_data();
     service_log_line("service: starting");
-    // Round-17 boot-layer dead-man's switch: if a display-breaking EDID
-    // override is ever present at boot, remove it and restart the adapter
-    // before the user has spent minutes at a black screen. Cheap no-op on
-    // every healthy boot — one registry read after the settling delay.
+    // Display boot check, observational only: session 0
+    // cannot perceive GDI topology, so the old dead-man's switch was
+    // blind and its one live firing destroyed a healthy override. This
+    // thread now only logs whether an override exists — see displayguard.
     crate::displayguard::boot_watchdog_thread(|line| service_log_line(line));
     let backend = shared_backend();
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();

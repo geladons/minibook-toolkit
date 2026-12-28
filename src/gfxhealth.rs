@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn synthetic_panel_detected() {
         assert_eq!(
-            classify_panel(Some("MS_0000\\4&370263ed&0&UID8388713")),
+            classify_panel(Some("MS_0000\\4&abc&0&UID1")),
             PanelClass::SyntheticFirmwareDriven
         );
     }

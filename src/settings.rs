@@ -16,10 +16,10 @@ use crate::power_button::PowerButtonAction;
 use crate::theme;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Vec2};
 
-pub const SETTINGS_SIZE: [f32; 2] = [660.0, 560.0];
+pub const SETTINGS_SIZE: [f32; 2] = [800.0, 620.0];
 pub const SETTINGS_VIEWPORT_ID: &str = "settings";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     General,
     Modes,
@@ -91,39 +91,59 @@ pub struct SettingsState {
     /// card's sparkline — the panel proved this is the difference between
     /// digits and instrumentation. Capacity matches the panel's 90 samples.
     pub live_temp_history: std::collections::VecDeque<f32>,
-    /// Round-16 display unlock: cached override/enumeration status, polled
-    /// on section entry and after every operation — never on a timer,
-    /// because registry+enumeration reads are cheap but pointless when the
-    /// user is not looking at this section.
+    /// Display page caches, refreshed on section entry and after every
+    /// operation — never per-frame, because the underlying reads are
+    /// registry, sysinfo and topology queries.
     pub display_status: Option<crate::displayunlock::OverrideStatus>,
+    /// Live panel signal from the display topology: the page's headline
+    /// rate/geometry and the clone/extended gate come from this.
+    pub display_signal: Option<Result<crate::displayctl::PanelSignal, String>>,
+    /// Cached `require_stock_panel` verdict — the write-eligibility gate.
+    /// Calling it per frame would run sysinfo+topology every repaint.
+    pub display_eligible: Option<Result<(), String>>,
+    /// Whether the registry override bytes verify as the toolkit's own
+    /// factory pair (stricter than `status.override_present`).
+    pub display_factory_active: bool,
     /// In-progress elevated override operation (apply or remove): the job
     /// path whose result file is polled once per frame while the helper
     /// works. The screen may flash black during this — the UI shows the
     /// working line so the flash never reads as a crash.
     pub display_op: Option<DisplayOpState>,
+    /// Two-click arming for the UAC operation: the user clicked the named
+    /// action once; the card now shows caution + Cancel/Confirm in its
+    /// place. Cleared whenever the section changes.
+    pub display_pending: Option<crate::displayunlock::OverrideOperation>,
     /// Last elevated-operation failure, kept visible until the next try.
     pub display_op_error: Option<String>,
-    /// Active refresh-rate trial, if any. Drives both the countdown UI and
-    /// the faster repaint cadence the countdown needs.
+    /// Active 60 Hz trial, if any. Drives both the countdown UI and the
+    /// faster repaint cadence the countdown needs.
     pub display_trial: Option<DisplayTrialState>,
 }
 
-/// Elevated display-unlock operation in flight.
+/// Elevated display-unlock operation in flight. The payload is always the
+/// factory family — the only installable profile.
 pub struct DisplayOpState {
     pub job_path: std::path::PathBuf,
     pub operation: crate::displayunlock::OverrideOperation,
-    pub family: crate::edidgen::TimingFamily,
     pub started: std::time::Instant,
 }
 
 /// Refresh-rate trial in flight: the guard process is already armed and
-/// counting when this exists. `restore_hz` is the rate the guard returns
-/// to — the rate that was active when the trial began.
+/// counting when this exists. The guard always restores the stock 50 Hz.
 pub struct DisplayTrialState {
-    pub rate: u32,
-    pub restore_hz: u32,
     pub started: std::time::Instant,
     pub keep_file: std::path::PathBuf,
+}
+
+/// Remove the UI-side elevated job directory after its terminal result:
+/// the job file, the result file, the helper's `.log` and the (then
+/// empty) directory — never a recursive delete.
+fn cleanup_ui_job_dir(job_path: &std::path::Path) {
+    crate::displayunlock::cleanup_job(job_path);
+    let _ = std::fs::remove_file(job_path.with_extension("log"));
+    if let Some(dir) = job_path.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 impl SettingsState {
@@ -148,7 +168,11 @@ impl SettingsState {
             live_cpu_sampler: crate::sysmon::CpuSampler::default(),
             live_temp_history: std::collections::VecDeque::with_capacity(90),
             display_status: None,
+            display_signal: None,
+            display_eligible: None,
+            display_factory_active: false,
             display_op: None,
+            display_pending: None,
             display_op_error: None,
             display_trial: None,
         }
@@ -206,6 +230,32 @@ impl ToolkitApp {
     }
 
     pub fn close_settings(&mut self, ctx: &egui::Context) {
+        // An in-flight helper op is polled only from the display page —
+        // closing would orphan the result. Refuse and keep the window.
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|state| state.display_op.is_some())
+        {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of(SETTINGS_VIEWPORT_ID),
+                egui::ViewportCommand::CancelClose,
+            );
+            return;
+        }
+        // Closing mid-trial is an explicit revert: apply 50 and stand the
+        // guard down when it verifies; if it cannot be proven the guard
+        // keeps its deadline independently, so closing is safe either way.
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|state| state.display_trial.is_some())
+        {
+            self.revert_display_trial();
+            if let Some(state) = self.settings.as_mut() {
+                state.display_trial = None;
+            }
+        }
         // A window closing mid-capture must resume global registration —
         // the capture state dies with the window, so the suspended hotkeys
         // would otherwise stay dead for the rest of the session.
@@ -228,22 +278,29 @@ impl ToolkitApp {
             return;
         }
         let strings = crate::i18n::strings(self.lang);
-        // Center on the monitor: a document window appears where the user
-        // expects it, not at the Windows cascade artifact position. The
-        // position is re-asserted below across the first frames because the
-        // builder position alone does not stick on this Windows/winit pair.
-        let center = ctx
-            .input(|input| input.viewport().monitor_size)
-            .map(|monitor| {
+        // Center on the monitor, capped to its size minus breathing room:
+        // a document window appears where the user expects it, never
+        // larger than the screen it opens on.
+        let monitor = ctx.input(|input| input.viewport().monitor_size);
+        let size = monitor
+            .map(|m| {
+                egui::vec2(
+                    SETTINGS_SIZE[0].min((m.x - 24.0).max(520.0)),
+                    SETTINGS_SIZE[1].min((m.y - 60.0).max(420.0)),
+                )
+            })
+            .unwrap_or(egui::vec2(SETTINGS_SIZE[0], SETTINGS_SIZE[1]));
+        let center = monitor
+            .map(|m| {
                 egui::pos2(
-                    ((monitor.x - SETTINGS_SIZE[0]) / 2.0).max(8.0),
-                    ((monitor.y - SETTINGS_SIZE[1]) / 2.0).max(8.0),
+                    ((m.x - size.x) / 2.0).max(8.0),
+                    ((m.y - size.y) / 2.0).max(8.0),
                 )
             })
             .unwrap_or(egui::pos2(200.0, 120.0));
         let builder = egui::ViewportBuilder::default()
             .with_title(strings.settings_title)
-            .with_inner_size(SETTINGS_SIZE)
+            .with_inner_size(size)
             .with_min_inner_size([520.0, 420.0])
             .with_resizable(true)
             .with_decorations(true)
@@ -373,81 +430,134 @@ impl ToolkitApp {
         ];
 
         let full = ui.max_rect();
-        // Rail width 170: the longest section labels ("Agent mode and
-        // display", RU "Агент-режим и экран") need ~150px of item width at
-        // 12px — measured in round-6 visual validation, where the 134px
-        // items clipped the English label by a few pixels.
-        let rail = egui::Rect::from_min_size(full.min, Vec2::new(170.0, full.height()));
-        ui.painter().rect_filled(rail, 0.0, Color32::from_rgb(21, 24, 31));
-
-        let mut rail_ui = ui.new_child(egui::UiBuilder::new().max_rect(rail.shrink2(Vec2::new(8.0, 10.0))));
         let current_section = self.settings.as_ref().map(|s| s.section).unwrap_or(Section::General);
         let mut picked = None;
-        for (group_label, items) in groups {
-            if let Some(group_label) = group_label {
-                rail_ui.add_space(9.0);
-                rail_ui.label(
-                    egui::RichText::new(group_label.to_uppercase())
-                        .size(9.0)
-                        .strong()
-                        .color(theme::text_faint()),
-                );
-                rail_ui.add_space(3.0);
-            }
-            for (section, label) in items.iter().copied() {
-                let selected = section == current_section;
-                let (rect, response) = rail_ui.allocate_exact_size(
-                    Vec2::new(154.0, 27.0),
-                    egui::Sense::click(),
-                );
-                if selected {
-                    rail_ui.painter().rect_filled(
-                        rect,
-                        6.0,
-                        theme::ui_accent().gamma_multiply(0.22),
-                    );
-                    // Shape redundancy for selection: the accent spine remains
-                    // visible even for users who perceive the subtle fill poorly.
-                    rail_ui.painter().rect_filled(
-                        egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
-                        2.0,
-                        theme::ui_accent().gamma_multiply(1.2),
-                    );
-                } else if response.is_pointer_button_down_on() {
-                    rail_ui.painter().rect_filled(
-                        rect,
-                        6.0,
-                        theme::ui_accent().gamma_multiply(0.14),
-                    );
-                } else if response.hovered() {
-                    rail_ui.painter().rect_filled(rect, 6.0, theme::card_fill_hover());
-                }
-                rail_ui.painter().text(
-                    Pos2::new(rect.min.x + 11.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    label,
-                    FontId::proportional(12.0),
-                    if selected { theme::text_primary() } else { theme::text_secondary() },
-                );
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, rail_ui.is_enabled(), label)
+        // Compact layout: below 640 logical points the side rail becomes a
+        // grouped top ComboBox so the content keeps the full window width.
+        let narrow = full.width() < 640.0;
+        let content_top = if narrow {
+            let nav_rect = egui::Rect::from_min_size(full.min, Vec2::new(full.width(), 46.0));
+            let mut nav_ui =
+                ui.new_child(egui::UiBuilder::new().max_rect(nav_rect.shrink2(Vec2::new(14.0, 8.0))));
+            nav_ui.horizontal(|ui| {
+                let current_label = groups
+                    .iter()
+                    .flat_map(|(_, items)| items.iter())
+                    .find(|(section, _)| *section == current_section)
+                    .map(|(_, label)| *label)
+                    .unwrap_or(strings.settings_section_general);
+                egui::ComboBox::from_id_salt("settings-nav")
+                    .selected_text(egui::RichText::new(current_label).size(13.0))
+                    .show_ui(ui, |ui| {
+                        for (group_label, items) in groups.iter() {
+                            if let Some(group_label) = group_label {
+                                ui.label(
+                                    egui::RichText::new(group_label.to_uppercase())
+                                        .size(10.0)
+                                        .strong()
+                                        .color(theme::text_secondary()),
+                                );
+                            }
+                            for (section, label) in items.iter().copied() {
+                                if ui
+                                    .selectable_label(section == current_section, label)
+                                    .clicked()
+                                {
+                                    picked = Some(section);
+                                }
+                            }
+                            ui.separator();
+                        }
+                    });
+            });
+            nav_rect.max.y
+        } else {
+            // 190 px rail, independently scrollable so a short window never
+            // clips the navigation itself.
+            let rail = egui::Rect::from_min_size(full.min, Vec2::new(190.0, full.height()));
+            ui.painter().rect_filled(rail, 0.0, Color32::from_rgb(21, 24, 31));
+            let mut rail_ui =
+                ui.new_child(egui::UiBuilder::new().max_rect(rail.shrink2(Vec2::new(10.0, 10.0))));
+            egui::ScrollArea::vertical()
+                .id_salt("settings-rail")
+                .auto_shrink([false, false])
+                .show(&mut rail_ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for (group_label, items) in groups.iter() {
+                        if let Some(group_label) = group_label {
+                            ui.add_space(9.0);
+                            ui.label(
+                                egui::RichText::new(group_label.to_uppercase())
+                                    .size(10.0)
+                                    .strong()
+                                    .color(theme::text_secondary()),
+                            );
+                            ui.add_space(3.0);
+                        }
+                        for (section, label) in items.iter().copied() {
+                            let selected = section == current_section;
+                            let (rect, response) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 28.0),
+                                egui::Sense::click(),
+                            );
+                            if selected {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    6.0,
+                                    theme::ui_accent().gamma_multiply(0.22),
+                                );
+                                // Shape redundancy for selection: the accent
+                                // spine stays visible even where the subtle
+                                // fill reads poorly.
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(
+                                        rect.min,
+                                        Vec2::new(3.0, rect.height()),
+                                    ),
+                                    2.0,
+                                    theme::ui_accent().gamma_multiply(1.2),
+                                );
+                            } else if response.is_pointer_button_down_on() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    6.0,
+                                    theme::ui_accent().gamma_multiply(0.14),
+                                );
+                            } else if response.hovered() {
+                                ui.painter().rect_filled(rect, 6.0, theme::card_fill_hover());
+                            }
+                            ui.painter().text(
+                                Pos2::new(rect.min.x + 11.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(13.0),
+                                if selected {
+                                    theme::text_primary()
+                                } else {
+                                    theme::text_secondary()
+                                },
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
+                            });
+                            if response.clicked() {
+                                picked = Some(section);
+                            }
+                            ui.add_space(1.0);
+                        }
+                    }
                 });
-                if response.clicked() {
-                    picked = Some(section);
-                }
-                rail_ui.add_space(1.0);
-            }
-        }
+            full.min.y
+        };
         if let Some(section) = picked {
-            if let Some(state) = self.settings.as_mut() {
-                state.section = section;
-            }
+            self.navigate_settings_section(section);
         }
 
-        let content_rect = egui::Rect::from_min_max(
-            Pos2::new(full.min.x + 170.0, full.min.y),
-            full.max,
-        );
+        let content_rect = if narrow {
+            egui::Rect::from_min_max(Pos2::new(full.min.x, content_top), full.max)
+        } else {
+            egui::Rect::from_min_max(Pos2::new(full.min.x + 190.0, full.min.y), full.max)
+        };
         // Round-24 readability: cap the document column. Full-bleed settings
         // text on a wide window reads as a stretched ribbon with dead space;
         // every OS settings surface converged on a bounded measure.
@@ -458,8 +568,10 @@ impl ToolkitApp {
         );
         let mut content_ui =
             ui.new_child(egui::UiBuilder::new().max_rect(centered.shrink2(Vec2::new(18.0, 14.0))));
+        // Section-scoped scroll positions: every section keeps its own
+        // offset instead of inheriting wherever the previous one left off.
         egui::ScrollArea::vertical()
-            .id_salt("settings-scroll")
+            .id_salt(("settings-scroll", current_section))
             .show(&mut content_ui, |ui| {
                 let section = self.settings.as_ref().map(|s| s.section).unwrap_or(Section::General);
                 match section {
@@ -488,6 +600,31 @@ impl ToolkitApp {
     // Sections
     // ---------------------------------------------------------------------
 
+    /// The one place section changes happen: leaving any section closes an
+    /// armed two-click confirm, and re-entering the display page
+    /// invalidates its caches so the page re-reads live state rather than
+    /// trusting stale facts. While a helper op or a trial is live the
+    /// display page owns them — its frames are the only poller, so
+    /// navigation away is refused entirely.
+    fn navigate_settings_section(&mut self, section: Section) {
+        let Some(state) = self.settings.as_mut() else {
+            return;
+        };
+        if state.section == section {
+            return;
+        }
+        if state.display_op.is_some() || state.display_trial.is_some() {
+            return;
+        }
+        state.display_pending = None;
+        state.section = section;
+        if section == Section::Display {
+            state.display_status = None;
+            state.display_signal = None;
+            state.display_eligible = None;
+        }
+    }
+
     fn render_settings_general(&mut self, ui: &mut egui::Ui) {
         let strings = crate::i18n::strings(self.lang);
         heading(ui, strings.settings_section_general);
@@ -495,7 +632,8 @@ impl ToolkitApp {
         // Round-15 machine status dashboard — the Tesla Vehicle-Info move:
         // the home section opens on what the machine IS doing, live, before
         // any setting. Data rides the 1 Hz settings cadence; every cell
-        // degrades independently and nothing is invented.
+        // degrades independently and nothing is invented. The accent edge
+        // follows the active power mode.
         {
             let battery = self.settings.as_ref().and_then(|state| state.live_battery);
             let cpu_percent = self.settings.as_ref().and_then(|state| state.live_cpu_percent);
@@ -503,7 +641,8 @@ impl ToolkitApp {
             let fan = self.hw_snapshot.as_ref().map(|snapshot| snapshot.fan.clone());
             let effective_mode = self.effective_mode;
             let switching_to = self.switching_to;
-            settings_card(ui, |ui| {
+            let accent = effective_mode.or(switching_to).map(theme::mode_accent);
+            settings_card_accent(ui, accent, |ui| {
                 paint_machine_status(
                     ui,
                     strings,
@@ -516,6 +655,73 @@ impl ToolkitApp {
                 );
             });
         }
+
+        // Honest telemetry state: an unreachable service or a missing
+        // snapshot gets a warning that leads somewhere; a snapshot still in
+        // flight gets a quiet loading line instead of alarm.
+        let hw_missing = self.hw_snapshot.is_none()
+            && !self.hw_snapshot_loading
+            && self.hw_snapshot_error.is_some();
+        let hw_loading = self.hw_snapshot.is_none() && self.hw_snapshot_loading;
+        let agent_on = self.store.config.agent_mode;
+        if hw_missing || hw_loading || agent_on {
+            settings_card(ui, |ui| {
+                if hw_loading {
+                    ui.label(
+                        egui::RichText::new(strings.ov_hw_loading)
+                            .size(11.0)
+                            .color(theme::text_secondary()),
+                    );
+                }
+                if hw_missing {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(strings.ov_hw_missing)
+                                .size(11.0)
+                                .color(Color32::from_rgb(235, 170, 90)),
+                        );
+                        if ui
+                            .link(egui::RichText::new(strings.settings_section_hardware).size(11.0))
+                            .clicked()
+                        {
+                            self.navigate_settings_section(Section::Hardware);
+                        }
+                    });
+                }
+                if agent_on {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(strings.ov_agent_lid_notice)
+                                .size(11.0)
+                                .color(theme::text_secondary()),
+                        );
+                        if ui
+                            .link(egui::RichText::new(strings.settings_section_agent).size(11.0))
+                            .clicked()
+                        {
+                            self.navigate_settings_section(Section::AgentDisplay);
+                        }
+                    });
+                }
+            });
+        }
+
+        // Section shortcuts: the three destinations a returning user most
+        // often opens the window for.
+        settings_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (section, label) in [
+                    (Section::Hardware, strings.settings_section_hardware),
+                    (Section::Display, strings.settings_section_display),
+                    (Section::Modes, strings.settings_section_modes),
+                ] {
+                    if ui.link(egui::RichText::new(label).size(11.5)).clicked() {
+                        self.navigate_settings_section(section);
+                    }
+                    ui.add_space(10.0);
+                }
+            });
+        });
 
         settings_card(ui, |ui| {
             let mut autostart = self.store.config.autostart;
@@ -2718,131 +2924,250 @@ impl ToolkitApp {
     /// expectation table. Read-only diagnosis — scanning runs on workers,
     /// the render consumes immutable snapshots exactly like the sleep sections.
     // ---------------------------------------------------------------------
-    // Round 16: display refresh-rate unlock ladder
+    // ---------------------------------------------------------------------
+    // Display page: the factory 60 Hz profile — install, trial, startup pin
     // ---------------------------------------------------------------------
 
-    /// Refresh the cached display status. Registry + enumeration reads —
-    /// cheap, but only done on section entry and after operations, never
-    /// on a timer.
+    /// Re-read every cached display fact: registry status, live topology
+    /// signal, write eligibility and whether the stored override bytes are
+    /// the toolkit's own factory pair. Called on section entry and after
+    /// each operation — never per frame.
     fn refresh_display_status(&mut self) {
+        let signal = crate::displayctl::panel_signal();
+        let status = crate::displayunlock::status();
+        let eligible = crate::displayctl::require_stock_panel();
+        let factory_active = crate::displayunlock::factory_override_active();
+        // The driver version rendered on the card must re-collect too —
+        // the operation this page just ran can change it.
+        self.sysinfo_cache = None;
         if let Some(state) = self.settings.as_mut() {
-            state.display_status = Some(crate::displayunlock::status());
+            state.display_signal = Some(signal);
+            state.display_status = Some(status);
+            state.display_eligible = Some(eligible);
+            state.display_factory_active = factory_active;
         }
     }
 
-    /// Begin a refresh-rate trial. Order is the whole safety story: the
-    /// guard process must exist and be counting BEFORE the mode changes,
-    /// so even a crash inside apply_hz leaves the rollback armed.
-    fn start_display_trial(&mut self, rate: u32) {
-        let current = match crate::displayctl::current_mode() {
-            Ok(mode) => mode,
+    /// Config writes that belong to the display surface, with rollback:
+    /// the change is applied, saved, and reverted in memory if saving
+    /// fails — the file stays the truth, and a failed save must never
+    /// leave the UI believing a write it cannot prove.
+    fn save_display_change(
+        &mut self,
+        change: impl FnOnce(&mut crate::config::DisplayUnlockConfig),
+    ) -> bool {
+        let old = self.store.config.display_unlock.clone();
+        change(&mut self.store.config.display_unlock);
+        if self.save_config() {
+            return true;
+        }
+        self.store.config.display_unlock = old;
+        if let Some(s) = self.settings.as_mut() {
+            s.display_op_error = Some(crate::i18n::strings(self.lang).disp_save_error.to_owned());
+        }
+        false
+    }
+
+    /// Begin the 60 Hz trial. Order is the whole safety story: the guard
+    /// process must exist and be counting BEFORE the mode changes, so even
+    /// a crash inside apply_hz leaves the rollback armed. spawn_guard
+    /// itself blocks on the child's readiness token, so "armed" is proven
+    /// rather than hoped for.
+    fn start_display_trial(&mut self) {
+        // One guard owns the marker path at a time — never arm a second.
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.display_trial.is_some() || s.display_op.is_some())
+        {
+            return;
+        }
+        // Live re-validation at click time — nothing cached counts here:
+        // the 60 mode must enumerate in a FRESH status read.
+        let ready = crate::displayctl::require_stock_panel().is_ok()
+            && crate::displayunlock::factory_override_active()
+            && crate::displayunlock::status().enumerated_rates.contains(&60);
+        if !ready {
+            if let Some(state) = self.settings.as_mut() {
+                state.display_op_error =
+                    Some(crate::i18n::strings(self.lang).disp_unavailable.to_owned());
+            }
+            self.refresh_display_status();
+            return;
+        }
+        // A prior boot pin must be gone — and the removal must have saved —
+        // before the trial begins; an unconfirmed trial cannot inherit a pin.
+        if self.store.config.display_unlock.boot_hz != 0
+            && !self.save_display_change(|c| c.boot_hz = 0)
+        {
+            return;
+        }
+        let keep_file =
+            crate::refreshguard::keep_marker_path(crate::refreshguard::next_id());
+        // The countdown clock starts immediately before the spawn — the
+        // handshake plus a slow apply eat trial time, never add it.
+        let started = std::time::Instant::now();
+        if let Err(err) = crate::refreshguard::spawn_guard(50, &keep_file) {
+            if let Some(state) = self.settings.as_mut() {
+                state.display_op_error = Some(err);
+            }
+            return;
+        }
+        match crate::displayctl::apply_hz(60, false) {
+            Ok(()) => {
+                if let Some(state) = self.settings.as_mut() {
+                    state.display_op_error = None;
+                    state.display_trial = Some(DisplayTrialState { started, keep_file });
+                }
+            }
             Err(err) => {
+                // The mode never engaged — but only stand the guard down
+                // when 50 Hz is verified live; an unverified readback means
+                // the watchdog stays armed to finish the recovery itself.
+                if crate::displayctl::panel_signal().is_ok_and(|s| s.solo() && s.factory_at(50)) {
+                    let _ = crate::refreshguard::neutralize_guard(&keep_file);
+                }
                 if let Some(state) = self.settings.as_mut() {
                     state.display_op_error = Some(err);
                 }
-                return;
             }
+        }
+    }
+
+    /// Confirm the trial: "this session" keeps 60 until reboot, "at Toolkit
+    /// startup" additionally pins it for sign-in restore. Re-validates the
+    /// live state at click time — a stale or changed signal is never
+    /// confirmed, and the guard stays armed to finish the revert itself.
+    fn keep_display_trial(&mut self, at_startup: bool) {
+        let Some((keep_file, started)) = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.display_trial.as_ref())
+            .map(|t| (t.keep_file.clone(), t.started))
+        else {
+            return;
         };
-        if current.hz == rate {
+        let live = crate::displayctl::panel_signal().is_ok_and(|s| s.solo() && s.factory_at(60))
+            && crate::displayunlock::factory_override_active()
+            && started.elapsed() < crate::refreshguard::TRIAL_TIMEOUT;
+        if !live {
+            // No marker written — the guard reverts at its own deadline.
+            if let Some(state) = self.settings.as_mut() {
+                state.display_trial = None;
+                state.display_op_error =
+                    Some(crate::i18n::strings(self.lang).disp_trial_stale.to_owned());
+            }
+            self.refresh_display_status();
             return;
         }
-        let keep_file = std::env::temp_dir().join(format!(
-            "mbt-refresh-keep-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ));
-        crate::refreshguard::cleanup_keep_file(&keep_file);
-        if let Err(err) = crate::refreshguard::spawn_guard(current.hz, &keep_file) {
+        if let Err(err) = crate::refreshguard::neutralize_guard(&keep_file) {
+            // The guard could not be signalled — it is still armed and the
+            // user must know rather than believe it stood down.
             if let Some(state) = self.settings.as_mut() {
                 state.display_op_error = Some(err);
             }
             return;
         }
-        match crate::displayctl::apply_hz(rate, false) {
-            Ok(()) => {
-                if let Some(state) = self.settings.as_mut() {
-                    state.display_trial = Some(DisplayTrialState {
-                        rate,
-                        restore_hz: current.hz,
-                        started: std::time::Instant::now(),
-                        keep_file,
-                    });
-                }
+        if started.elapsed() >= crate::refreshguard::TRIAL_TIMEOUT {
+            // Raced the deadline: the marker was written and the guard will
+            // consume it, but a trial that outlived itself is not confirmed.
+            if let Some(state) = self.settings.as_mut() {
+                state.display_trial = None;
+                state.display_op_error =
+                    Some(crate::i18n::strings(self.lang).disp_trial_stale.to_owned());
             }
-            Err(err) => {
-                // The mode never engaged — stand the guard down immediately.
-                crate::refreshguard::neutralize_guard(&keep_file);
-                crate::refreshguard::cleanup_keep_file(&keep_file);
-                if let Some(state) = self.settings.as_mut() {
-                    state.display_op_error = Some(format!("{} Hz: {}", rate, err));
-                }
-            }
-        }
-    }
-
-    /// User confirmed the trial: persist the rate — the ONLY place in the
-    /// feature where the registry is written for a refresh mode — and
-    /// record the confirmation so the ladder remembers.
-    fn keep_display_trial(&mut self) {
-        let Some((rate, keep_file)) = self
-            .settings
-            .as_ref()
-            .and_then(|s| s.display_trial.as_ref())
-            .map(|t| (t.rate, t.keep_file.clone()))
-        else {
+            self.refresh_display_status();
             return;
-        };
-        let persist_result = crate::displayctl::apply_hz(rate, true);
-        crate::refreshguard::neutralize_guard(&keep_file);
-        crate::refreshguard::cleanup_keep_file(&keep_file);
+        }
         if let Some(state) = self.settings.as_mut() {
             state.display_trial = None;
-            if let Err(err) = persist_result {
-                state.display_op_error = Some(err);
-            }
         }
-        self.store.config.display_unlock.mark_confirmed(rate);
-        self.save_config();
+        self.save_display_change(|c| c.confirm_factory_trial(at_startup));
+        self.refresh_display_status();
     }
 
-    /// User reverted manually: the panel showed artifacts or they simply
-    /// disliked it. Remember the rejection so the ladder stops suggesting
-    /// a retest of a rate this unit cannot do.
+    /// Manual revert: applies 50 Hz and verifies the readback BEFORE
+    /// standing the watchdog down — if the revert cannot be proven the
+    /// guard stays armed and the failure is reported.
     fn revert_display_trial(&mut self) {
-        let Some((rate, restore_hz, keep_file)) = self
+        let Some(keep_file) = self
             .settings
             .as_ref()
             .and_then(|s| s.display_trial.as_ref())
-            .map(|t| (t.rate, t.restore_hz, t.keep_file.clone()))
+            .map(|t| t.keep_file.clone())
         else {
             return;
         };
-        let _ = crate::displayctl::apply_hz(restore_hz, false);
-        crate::refreshguard::neutralize_guard(&keep_file);
-        crate::refreshguard::cleanup_keep_file(&keep_file);
+        let verified = crate::displayctl::apply_hz(50, false).is_ok()
+            && crate::displayctl::panel_signal().is_ok_and(|s| s.solo() && s.factory_at(50));
+        if !verified {
+            if let Some(state) = self.settings.as_mut() {
+                state.display_op_error =
+                    Some(crate::i18n::strings(self.lang).disp_revert_failed.to_owned());
+            }
+            return;
+        }
+        let _ = crate::refreshguard::neutralize_guard(&keep_file);
         if let Some(state) = self.settings.as_mut() {
             state.display_trial = None;
         }
-        self.store.config.display_unlock.mark_rejected(rate);
-        self.save_config();
+        self.save_display_change(|c| c.mark_rejected(60));
+        self.refresh_display_status();
     }
 
-    /// Launch the elevated override operation (one UAC consent), then poll
-    /// its result file once per frame inside the section render.
-    fn start_display_op(
-        &mut self,
-        operation: crate::displayunlock::OverrideOperation,
-        family: crate::edidgen::TimingFamily,
-    ) {
-        let job_dir = std::env::temp_dir().join(format!("mbt-edidop-{}", std::process::id()));
+    /// Stock recovery outside the trial: the boot pin is cleared BEFORE
+    /// the mode is touched (a pinned restore must never survive a
+    /// deliberate return to stock), then volatile 50 Hz applies and is
+    /// verified — an explicit return to stock ends every convergence.
+    fn return_to_stock_50(&mut self) {
+        if self.store.config.display_unlock.boot_hz != 0 {
+            self.save_display_change(|c| c.boot_hz = 0);
+        }
+        let verified = crate::displayctl::apply_hz(50, false).is_ok()
+            && crate::displayctl::panel_signal().is_ok_and(|s| s.solo() && s.factory_at(50));
+        if !verified {
+            if let Some(state) = self.settings.as_mut() {
+                state.display_op_error =
+                    Some(crate::i18n::strings(self.lang).disp_revert_failed.to_owned());
+            }
+            self.refresh_display_status();
+            return;
+        }
+        self.refresh_display_status();
+    }
+
+    /// Launch the elevated override operation (one UAC consent) after the
+    /// two-click confirm. Any prior pin/installation memory is cleared
+    /// first — through a checked save, so a config that cannot persist
+    /// fails closed before privilege is ever spent.
+    fn start_display_op(&mut self, operation: crate::displayunlock::OverrideOperation) {
+        if crate::config::validation_safe_mode() {
+            return;
+        }
+        // One display operation at a time — a trial's guard owns its
+        // marker path, and a second helper would poll wrong.
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.display_op.is_some() || s.display_trial.is_some())
+        {
+            return;
+        }
+        if !self.save_display_change(|c| c.clear_installation()) {
+            return;
+        }
+        let job_dir = std::env::temp_dir().join(format!(
+            "mbt-edidop-{}-{}",
+            std::process::id(),
+            crate::refreshguard::next_id()
+        ));
         let _ = std::fs::create_dir_all(&job_dir);
         let job_path = job_dir.join("job.txt");
         crate::displayunlock::cleanup_job(&job_path);
-        if let Err(err) = crate::displayunlock::write_job_file(&job_path, operation, family.wire()) {
+        // The only payload the helper accepts is the literal "factory".
+        if let Err(err) = crate::displayunlock::write_job_file(&job_path, operation, "factory") {
             if let Some(state) = self.settings.as_mut() {
+                state.display_pending = None;
                 state.display_op_error = Some(err);
             }
             return;
@@ -2850,18 +3175,19 @@ impl ToolkitApp {
         match crate::displayunlock::launch_elevated_helper(&job_path) {
             Ok(()) => {
                 if let Some(state) = self.settings.as_mut() {
+                    state.display_pending = None;
                     state.display_op = Some(DisplayOpState {
                         job_path,
                         operation,
-                        family,
                         started: std::time::Instant::now(),
                     });
                     state.display_op_error = None;
                 }
             }
             Err(err) => {
-                crate::displayunlock::cleanup_job(&job_path);
+                cleanup_ui_job_dir(&job_path);
                 if let Some(state) = self.settings.as_mut() {
+                    state.display_pending = None;
                     state.display_op_error = Some(err);
                 }
             }
@@ -2871,45 +3197,50 @@ impl ToolkitApp {
     /// Frame-driven polling of the elevated helper's terminal result.
     /// Returns true while an operation is still in flight.
     fn poll_display_op(&mut self) -> bool {
-        let Some((job_path, started, operation, family)) = self
+        let Some((job_path, started, operation)) = self
             .settings
             .as_ref()
             .and_then(|s| s.display_op.as_ref())
-            .map(|o| (o.job_path.clone(), o.started, o.operation, o.family))
+            .map(|o| (o.job_path.clone(), o.started, o.operation))
         else {
             return false;
         };
         let terminal = crate::displayunlock::read_result(&job_path)
             .filter(|r| r.status == "ok" || r.status == "error" || r.status == "rolled-back");
-        let mut note_install_family: Option<crate::edidgen::TimingFamily> = None;
         if let Some(result) = terminal {
             let apply_error_label = crate::i18n::strings(self.lang).disp_apply_error;
             let rolled_back_label = crate::i18n::strings(self.lang).disp_rolled_back;
+            let mut applied = false;
+            let mut removed = false;
             if let Some(state) = self.settings.as_mut() {
                 state.display_op = None;
                 match result.status.as_str() {
                     "ok" => {
                         state.display_op_error = None;
-                        if matches!(operation, crate::displayunlock::OverrideOperation::Apply) {
-                            note_install_family = Some(family);
-                        }
+                        applied = matches!(operation, crate::displayunlock::OverrideOperation::Apply);
+                        removed = !applied;
                     }
                     // The safety system concluding the experiment negatively
                     // is information, not failure — shown as its own message.
-                    "rolled-back" => state.display_op_error = Some(rolled_back_label.to_owned()),
+                    "rolled-back" => {
+                        removed = true;
+                        state.display_op_error = Some(rolled_back_label.to_owned())
+                    }
                     _ => {
-                        state.display_op_error =
-                            Some(format!("{}: {}", apply_error_label, result.detail))
+                        state.display_op_error = Some(format!(
+                            "{}: {}",
+                            apply_error_label,
+                            ellipsize_str(&result.detail, 160)
+                        ))
                     }
                 }
             }
-            crate::displayunlock::cleanup_job(&job_path);
-            if let Some(family) = note_install_family {
-                self.store
-                    .config
-                    .display_unlock
-                    .note_installation(family.wire());
-                self.save_config();
+            cleanup_ui_job_dir(&job_path);
+            if applied {
+                self.save_display_change(|c| c.note_installation("factory"));
+            }
+            if removed {
+                self.save_display_change(|c| c.clear_installation());
             }
             self.refresh_display_status();
             return false;
@@ -2920,9 +3251,10 @@ impl ToolkitApp {
         if started.elapsed() > std::time::Duration::from_secs(120) {
             if let Some(state) = self.settings.as_mut() {
                 state.display_op = None;
-                state.display_op_error = Some("helper timed out".to_owned());
+                state.display_op_error =
+                    Some(crate::i18n::strings(self.lang).disp_apply_error.to_owned());
             }
-            crate::displayunlock::cleanup_job(&job_path);
+            cleanup_ui_job_dir(&job_path);
             return false;
         }
         true
@@ -2933,12 +3265,12 @@ impl ToolkitApp {
         heading(ui, strings.settings_section_display);
         caption(ui, strings.disp_intro);
 
-        // Section entry refresh: the first render after the status cache
-        // is empty performs the discovery.
+        // Section entry refresh: the first render with an empty cache
+        // performs the discovery.
         if self
             .settings
             .as_ref()
-            .map(|s| s.display_status.is_none())
+            .map(|s| s.display_status.is_none() || s.display_signal.is_none())
             .unwrap_or(true)
         {
             self.refresh_display_status();
@@ -2951,32 +3283,48 @@ impl ToolkitApp {
                 .request_repaint_after(std::time::Duration::from_millis(300));
         }
 
-        // --- trial card: the safety-critical surface, rendered first ----
         let trial_active = self
             .settings
             .as_ref()
             .map(|s| s.display_trial.is_some())
             .unwrap_or(false);
+        let op_error = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.display_op_error.clone());
+
+        // --- trial card: the safety-critical surface, rendered first ----
         if trial_active {
             // Fast cadence for the countdown.
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
-            let Some((rate, elapsed)) = self
+            let elapsed = self
                 .settings
                 .as_ref()
                 .and_then(|s| s.display_trial.as_ref())
-                .map(|t| (t.rate, t.started.elapsed()))
-            else {
-                return;
-            };
+                .map(|t| t.started.elapsed())
+                .unwrap_or_default();
             let timeout = crate::refreshguard::TRIAL_TIMEOUT;
             if elapsed >= timeout {
                 // The guard has reverted or is reverting independently —
                 // the app only tidies its own state. No config mark: an
                 // expired trial is neither confirmation nor rejection.
                 if let Some(state) = self.settings.as_mut() {
-                    if let Some(trial) = state.display_trial.take() {
-                        crate::refreshguard::cleanup_keep_file(&trial.keep_file);
+                    state.display_trial = None;
+                }
+                // Verify rather than claim: if the panel is still on the
+                // experimental rate, attempt the explicit revert now —
+                // apply_hz is topology-gated either way.
+                if crate::displayctl::panel_signal().is_ok_and(|s| s.solo() && s.hz == 60) {
+                    let recovered = crate::displayctl::apply_hz(50, false).is_ok()
+                        && crate::displayctl::panel_signal()
+                            .is_ok_and(|s| s.solo() && s.factory_at(50));
+                    if !recovered {
+                        if let Some(state) = self.settings.as_mut() {
+                            state.display_op_error = Some(
+                                crate::i18n::strings(self.lang).disp_revert_failed.to_owned(),
+                            );
+                        }
                     }
                 }
                 self.refresh_display_status();
@@ -2985,255 +3333,419 @@ impl ToolkitApp {
                 let secs = remaining.as_secs() + 1;
                 settings_card_accent(ui, Some(theme::ui_accent()), |ui| {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{} Hz — {}",
-                            rate, strings.disp_trial_question
-                        ))
-                        .color(theme::text_primary())
-                        .strong(),
+                        egui::RichText::new(format!("60 Hz — {}", strings.disp_trial_question))
+                            .color(theme::text_primary())
+                            .strong(),
                     );
                     ui.add_space(6.0);
-                    // Countdown bar draining toward the automatic revert.
                     let fraction = remaining.as_secs_f32() / timeout.as_secs_f32();
                     let bar = egui::ProgressBar::new(fraction)
                         .fill(theme::ui_accent())
                         .text(strings.disp_countdown.replace("{s}", &secs.to_string()));
                     ui.add(bar);
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(strings.disp_keep).clicked() {
-                            self.keep_display_trial();
-                        }
-                        if ui.button(strings.disp_revert).clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        // Revert is first: it is the action that must be
+                        // reachable while artifacts may be on screen.
+                        if ui.button(strings.disp_revert_50).clicked() {
                             self.revert_display_trial();
                         }
+                        if ui.button(strings.disp_keep_session).clicked() {
+                            self.keep_display_trial(false);
+                        }
+                        if ui.button(strings.disp_keep_startup).clicked() {
+                            self.keep_display_trial(true);
+                        }
                     });
+                    if let Some(err) = &op_error {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(ellipsize_str(err, 200))
+                                .color(Color32::from_rgb(235, 170, 90))
+                                .small(),
+                        );
+                    }
                 });
+                // While a trial is live nothing else on this page is
+                // interactive — the watchdog owns the clock.
+                return;
             }
         }
 
-        // --- status / ladder card ---------------------------------------
+        // --- signal status card -----------------------------------------
+        let signal = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.display_signal.clone());
         let status = self
             .settings
             .as_ref()
             .and_then(|s| s.display_status.clone());
-        let op_error = self
+        let eligible = self
             .settings
             .as_ref()
-            .and_then(|s| s.display_op_error.clone());
-        let current = crate::displayctl::current_mode().ok();
+            .and_then(|s| s.display_eligible.clone());
+        let factory_active = self
+            .settings
+            .as_ref()
+            .map(|s| s.display_factory_active)
+            .unwrap_or(false);
+        let pending = self.settings.as_ref().and_then(|s| s.display_pending);
+
+        let solo = signal
+            .as_ref()
+            .and_then(|s| s.as_ref().ok())
+            .is_some_and(|s| s.solo());
+
+        // Driver version for the status card rides the shared sysinfo
+        // cache — collected once, not per frame.
+        if self.sysinfo_cache.is_none() {
+            self.sysinfo_cache = Some(crate::sysinfo::collect());
+        }
 
         settings_card(ui, |ui| {
-            if let Some(mode) = current {
-                ui.horizontal(|ui| {
+            match &signal {
+                Some(Ok(sig)) => {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{} Hz", sig.hz))
+                                    .size(26.0)
+                                    .strong()
+                                    .color(theme::text_primary()),
+                            );
+                            ui.label(
+                                egui::RichText::new(strings.disp_rate_label)
+                                    .size(10.0)
+                                    .color(theme::text_faint()),
+                            );
+                        });
+                        ui.add_space(18.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{}×{}", sig.width, sig.height))
+                                    .size(14.0)
+                                    .color(theme::text_primary()),
+                            );
+                            ui.label(
+                                egui::RichText::new(strings.disp_signal_label)
+                                    .size(10.0)
+                                    .color(theme::text_faint()),
+                            );
+                            if let Some(version) = self
+                                .sysinfo_cache
+                                .as_ref()
+                                .map(|info| info.gpu.driver_version.clone())
+                                .filter(|v| !v.is_empty())
+                            {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {}",
+                                        strings.disp_driver_label, version
+                                    ))
+                                    .size(10.0)
+                                    .color(theme::text_faint()),
+                                );
+                            }
+                        });
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui.button(strings.disp_refresh).clicked() {
+                                    self.refresh_display_status();
+                                }
+                            },
+                        );
+                    });
+                    ui.add_space(2.0);
+                    egui::CollapsingHeader::new(strings.disp_signal_details)
+                        .id_salt("disp-signal-details")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    strings
+                                        .disp_signal_totals
+                                        .replace("{w}", &sig.total_width.to_string())
+                                        .replace("{h}", &sig.total_height.to_string())
+                                        .replace(
+                                            "{mhz}",
+                                            &format!("{:.2}", sig.pixel_hz as f64 / 1_000_000.0),
+                                        ),
+                                )
+                                .size(10.5)
+                                .color(theme::text_secondary()),
+                            );
+                        });
+                    if !sig.solo() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(strings.disp_multi_screen)
+                                .size(11.0)
+                                .color(Color32::from_rgb(235, 170, 90)),
+                        );
+                    }
+                }
+                Some(Err(err)) => {
                     ui.label(
-                        egui::RichText::new(strings.disp_current_mode)
-                            .color(theme::text_secondary())
-                            .small(),
+                        egui::RichText::new(strings.disp_status_unreadable)
+                            .color(theme::text_primary()),
                     );
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{}×{} @ {} Hz",
-                            mode.width, mode.height, mode.hz
-                        ))
-                        .color(theme::text_primary())
-                        .strong(),
+                        egui::RichText::new(ellipsize_str(err, 160))
+                            .size(10.5)
+                            .color(theme::text_secondary()),
                     );
-                });
-                ui.add_space(4.0);
-            }
-
-            if op_in_flight {
-                caption(ui, strings.disp_working);
-                return;
-            }
-
-            let Some(status) = status else {
-                caption(ui, strings.disp_working);
-                return;
-            };
-
-            if let Some(err) = op_error {
-                ui.label(egui::RichText::new(err).color(Color32::from_rgb(235, 170, 90)).small());
-                ui.add_space(4.0);
-            }
-
-            if !status.override_present {
-                // Stock state: the unlock offer, with the geometry choice
-                // that decides which timing family the ladder is generated
-                // from. The choice is sticky in config — the lab workflow
-                // is: try exact first, reinstall with cvt if it artifacts.
-                ui.label(
-                    egui::RichText::new(strings.disp_locked_explanation)
-                        .color(theme::text_secondary())
-                        .small(),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(strings.disp_family_label)
-                        .color(theme::text_primary())
-                        .small(),
-                );
-                let mut family = if self.store.config.display_unlock.preferred_family == "cvt" {
-                    crate::edidgen::TimingFamily::Cvt
-                } else {
-                    crate::edidgen::TimingFamily::Exact
-                };
-                let mut family_changed = false;
-                ui.horizontal(|ui| {
-                    family_changed |= ui
-                        .radio_value(&mut family, crate::edidgen::TimingFamily::Exact, strings.disp_family_exact)
-                        .changed();
-                });
-                ui.horizontal(|ui| {
-                    family_changed |= ui
-                        .radio_value(&mut family, crate::edidgen::TimingFamily::Cvt, strings.disp_family_cvt)
-                        .changed();
-                });
-                if family_changed {
-                    self.store.config.display_unlock.preferred_family = family.wire().to_owned();
-                    self.save_config();
+                    if ui.button(strings.disp_refresh).clicked() {
+                        self.refresh_display_status();
+                    }
                 }
-                ui.add_space(8.0);
-                if ui
-                    .add_enabled(!trial_active, egui::Button::new(strings.disp_unlock_button))
-                    .clicked()
-                {
-                    self.start_display_op(crate::displayunlock::OverrideOperation::Apply, family);
+                None => {
+                    caption(ui, strings.disp_working);
                 }
-                caption(ui, strings.disp_unlock_note);
-                ui.add_space(4.0);
+            }
+        });
+
+        if let Some(err) = op_error {
+            settings_card(ui, |ui| {
                 ui.label(
-                    egui::RichText::new(strings.disp_latch_note)
+                    egui::RichText::new(ellipsize_str(&err, 200))
                         .color(Color32::from_rgb(235, 170, 90))
                         .small(),
                 );
-            } else {
-                // Unlocked state: the ladder.
-                ui.label(egui::RichText::new(strings.disp_unlocked_rates).color(theme::text_primary()));
-                ui.add_space(4.0);
+            });
+        }
 
-                if status.enumerated_rates.iter().all(|r| *r == 50) {
-                    // Override written but nothing new enumerated — the
-                    // driver ignored it. Honest dead end with a way back.
+        if op_in_flight {
+            settings_card(ui, |ui| {
+                caption(ui, strings.disp_working);
+            });
+            return;
+        }
+
+        let writes_allowed = !crate::config::validation_safe_mode();
+        let boot_hz = self.store.config.display_unlock.boot_hz;
+        let confirmed_60 = self.store.config.display_unlock.is_confirmed(60);
+        let override_present = status
+            .as_ref()
+            .map(|s| s.override_present)
+            .unwrap_or(false);
+
+        // --- profile card: install / trial / remove ---------------------
+        // "Installed/not installed" is only ever claimed about the
+        // toolkit's OWN verified bytes: a missing panel or an override we
+        // cannot byte-verify reads as unverified, never as our profile.
+        let profile_unverified = status
+            .as_ref()
+            .map(|s| s.panel_instance.is_none())
+            .unwrap_or(true)
+            || (override_present && !factory_active);
+        settings_card(ui, |ui| {
+            let (label, color) = if profile_unverified {
+                (
+                    strings.disp_profile_unverified,
+                    Color32::from_rgb(235, 170, 90),
+                )
+            } else if override_present {
+                (strings.disp_profile_state_on, theme::text_primary())
+            } else {
+                (strings.disp_profile_state_off, theme::text_primary())
+            };
+            ui.label(egui::RichText::new(label).color(color));
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(strings.disp_profile_note)
+                    .size(11.0)
+                    .color(theme::text_secondary()),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(strings.disp_restart_note)
+                    .size(10.5)
+                    .color(theme::text_faint()),
+            );
+            ui.add_space(8.0);
+
+            // Two-click UAC operations: the named action arms an inline
+            // caution; Cancel/Confirm sit below it — never re-using the
+            // clicked position.
+            if let Some(op) = pending {
+                ui.label(
+                    egui::RichText::new(match op {
+                        crate::displayunlock::OverrideOperation::Apply => {
+                            strings.disp_install_caution
+                        }
+                        crate::displayunlock::OverrideOperation::Remove => {
+                            strings.disp_remove_caution
+                        }
+                    })
+                    .size(11.0)
+                    .color(Color32::from_rgb(235, 170, 90)),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button(strings.disp_cancel).clicked() {
+                        if let Some(state) = self.settings.as_mut() {
+                            state.display_pending = None;
+                        }
+                    }
+                    if ui.button(strings.disp_confirm).clicked() {
+                        self.start_display_op(op);
+                    }
+                });
+                return;
+            }
+
+            let can_install = writes_allowed
+                && solo
+                && eligible.as_ref().is_some_and(|e| e.is_ok())
+                && !override_present
+                && status
+                    .as_ref()
+                    .is_some_and(|s| s.panel_instance.is_some());
+            let can_trial = writes_allowed
+                && solo
+                && eligible.as_ref().is_some_and(|e| e.is_ok())
+                && factory_active
+                && status
+                    .as_ref()
+                    .is_some_and(|s| s.enumerated_rates.contains(&60));
+            // Removal is recovery: it stays possible while cloned or on an
+            // unreadable panel — the helper only touches registry bytes it
+            // recognizes. The caution text carries the driver-restart note.
+            let can_remove = writes_allowed && override_present;
+
+            if !can_install && !override_present && writes_allowed && solo {
+                if let Some(Err(err)) = &eligible {
                     ui.label(
-                        egui::RichText::new(strings.disp_rates_missing)
-                            .color(Color32::from_rgb(235, 170, 90))
-                            .small(),
+                        egui::RichText::new(ellipsize_str(err, 160))
+                            .size(10.5)
+                            .color(theme::text_faint()),
                     );
                     ui.add_space(4.0);
                 }
+            }
 
-                let unlock = self.store.config.display_unlock.clone();
-                for rate in [50u32, 60, 90] {
-                    if !status.enumerated_rates.contains(&rate) {
-                        continue;
-                    }
-                    ui.horizontal(|ui| {
-                        let is_current = current.as_ref().map(|m| m.hz) == Some(rate);
-                        let label = format!("{} Hz", rate);
-                        if is_current {
-                            ui.label(egui::RichText::new(label).color(theme::ui_accent()).strong());
-                        } else {
-                            ui.label(egui::RichText::new(label).color(theme::text_primary()));
-                        }
-                        if rate == 50 {
-                            ui.label(
-                                egui::RichText::new(strings.disp_stock_rate_note)
-                                    .color(theme::text_secondary())
-                                    .small(),
-                            );
-                        } else if unlock.is_confirmed(rate) {
-                            ui.label(
-                                egui::RichText::new(strings.disp_status_confirmed)
-                                    .color(theme::ui_accent())
-                                    .small(),
-                            );
-                        } else if unlock.is_rejected(rate) {
-                            ui.label(
-                                egui::RichText::new(strings.disp_status_rejected)
-                                    .color(Color32::from_rgb(235, 170, 90))
-                                    .small(),
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new(strings.disp_status_experimental)
-                                    .color(theme::text_secondary())
-                                    .small(),
-                            );
-                        }
-                        if !is_current && rate != 50 {
-                            if ui
-                                .add_enabled(!trial_active, egui::Button::new(strings.disp_test_button).small())
-                                .clicked()
-                            {
-                                self.start_display_trial(rate);
-                            }
-                        }
-                        // Returning to a confirmed or stock rate needs no
-                        // trial ceremony — the rate is already proven on
-                        // this exact panel unit.
-                        if !is_current && (rate == 50 || unlock.is_confirmed(rate)) {
-                            if ui
-                                .add_enabled(!trial_active, egui::Button::new(strings.disp_keep).small())
-                                .clicked()
-                            {
-                                let _ = crate::displayctl::apply_hz(rate, true);
-                            }
-                        }
-                    });
-                }
-
-                ui.add_space(6.0);
-                caption(ui, strings.disp_lottery_note);
-                ui.add_space(6.0);
-                // Geometry badge + iteration path: if the rates tested so
-                // far artifacted, the other family is the documented next
-                // step — reinstalling regenerates the override in place.
-                let installed = self.store.config.display_unlock.installed_family.clone();
-                let installed_family = crate::edidgen::TimingFamily::parse(&installed)
-                    .unwrap_or(crate::edidgen::TimingFamily::Exact);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(
-                            strings
-                                .disp_family_installed
-                                .replace("{family}", installed_family.wire()),
-                        )
-                        .color(theme::text_secondary())
-                        .small(),
-                    );
+            ui.horizontal_wrapped(|ui| {
+                if !override_present {
                     if ui
-                        .add_enabled(
-                            !trial_active,
-                            egui::Button::new(strings.disp_family_switch).small(),
-                        )
+                        .add_enabled(can_install, egui::Button::new(strings.disp_install))
                         .clicked()
                     {
-                        self.start_display_op(
-                            crate::displayunlock::OverrideOperation::Apply,
-                            installed_family.other(),
-                        );
+                        if let Some(state) = self.settings.as_mut() {
+                            state.display_pending =
+                                Some(crate::displayunlock::OverrideOperation::Apply);
+                        }
                     }
-                });
+                } else {
+                    if ui
+                        .add_enabled(can_trial, egui::Button::new(strings.disp_trial_button))
+                        .clicked()
+                    {
+                        self.start_display_trial();
+                    }
+                    ui.label(
+                        egui::RichText::new(strings.disp_experimental_badge)
+                            .size(10.0)
+                            .color(theme::text_faint()),
+                    );
+                    if ui
+                        .add_enabled(can_remove, egui::Button::new(strings.disp_remove))
+                        .clicked()
+                    {
+                        if let Some(state) = self.settings.as_mut() {
+                            state.display_pending =
+                                Some(crate::displayunlock::OverrideOperation::Remove);
+                        }
+                    }
+                }
+            });
+
+            if override_present
+                && status.as_ref().is_some_and(|s| {
+                    !s.enumerated_rates.is_empty()
+                        && s.enumerated_rates.iter().all(|r| *r == 50)
+                })
+            {
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(strings.disp_latch_note)
-                        .color(Color32::from_rgb(235, 170, 90))
-                        .small(),
+                    egui::RichText::new(strings.disp_rates_missing)
+                        .size(11.0)
+                        .color(Color32::from_rgb(235, 170, 90)),
                 );
-                ui.add_space(6.0);
-                if ui
-                    .add(egui::Button::new(
-                        egui::RichText::new(strings.disp_remove_unlock).small(),
-                    ))
-                    .clicked()
-                {
-                    self.start_display_op(
-                        crate::displayunlock::OverrideOperation::Remove,
-                        installed_family,
-                    );
+            }
+        });
+
+        // --- startup pin: config-only, only for a proven 60 -------------
+        // A pin is only offerable from a verified, non-rejected trial of
+        // OUR factory installation — never from cached state alone.
+        let verified_trial = self.store.config.display_unlock.installed_family == "factory"
+            && confirmed_60
+            && !self.store.config.display_unlock.is_rejected(60);
+        let pinned = boot_hz == 60;
+        let live_factory_60 = solo
+            && signal
+                .as_ref()
+                .and_then(|s| s.as_ref().ok())
+                .is_some_and(|s| s.factory_at(60));
+        let can_enable_pin =
+            writes_allowed && verified_trial && live_factory_60 && factory_active;
+        // The card is shown whenever there is a pin to lift or a verified
+        // trial that could be pinned — with the checkbox disabled it still
+        // shows the honest "off" state instead of vanishing entirely.
+        if pinned || boot_hz != 0 || verified_trial {
+            settings_card(ui, |ui| {
+                let mut want = pinned || boot_hz != 0;
+                // Unpin is always possible — even when the live conditions
+                // that would allow pinning are gone.
+                let enabled = want || can_enable_pin;
+                let mut toggled = false;
+                ui.add_enabled_ui(enabled, |ui| {
+                    toggled = checkbox(ui, &mut want, strings.disp_startup_label);
+                });
+                if toggled {
+                    if want {
+                        // Toggling on re-verifies live at click time — the
+                        // rendered gate may be a frame stale.
+                        let still_valid = crate::displayctl::panel_signal()
+                            .is_ok_and(|s| s.solo() && s.factory_at(60))
+                            && crate::displayunlock::factory_override_active()
+                            && verified_trial;
+                        if still_valid {
+                            self.save_display_change(|c| c.boot_hz = 60);
+                        } else if let Some(state) = self.settings.as_mut() {
+                            state.display_op_error =
+                                Some(strings.disp_unavailable.to_owned());
+                        }
+                    } else {
+                        self.save_display_change(|c| c.boot_hz = 0);
+                    }
+                    self.refresh_display_status();
                 }
+                caption(ui, strings.disp_startup_note);
+            });
+        }
+
+        // --- recovery ----------------------------------------------------
+        settings_card(ui, |ui| {
+            subheading(ui, strings.disp_recovery_header);
+            ui.label(
+                egui::RichText::new(strings.disp_recovery_note)
+                    .size(11.0)
+                    .color(theme::text_secondary()),
+            );
+            ui.add_space(6.0);
+            let can_return_50 = writes_allowed
+                && solo
+                && signal
+                    .as_ref()
+                    .and_then(|s| s.as_ref().ok())
+                    .is_some_and(|s| !s.factory_at(50));
+            if ui
+                .add_enabled(can_return_50, egui::Button::new(strings.disp_return_50))
+                .clicked()
+            {
+                self.return_to_stock_50();
             }
         });
     }
@@ -3564,7 +4076,40 @@ impl ToolkitApp {
         // (caps labels left, values right, hairline separators) instead of
         // loose prose lines. Every row is a cheap available truth.
         let service_connected = self.hw_snapshot.is_some();
-        let config_path = self.store.path().display().to_string();
+        // The machine name comes from sysinfo, not a baked-in string —
+        // the About page reports what the product actually runs on.
+        if self.sysinfo_cache.is_none() {
+            self.sysinfo_cache = Some(crate::sysinfo::collect());
+        }
+        let machine_name = self
+            .sysinfo_cache
+            .as_ref()
+            .map(|info| {
+                let product = info.machine_product.trim();
+                if product.is_empty() {
+                    "—".to_owned()
+                } else {
+                    product.to_owned()
+                }
+            })
+            .unwrap_or_else(|| "—".to_owned());
+        // Config path: the default location is rendered as the %APPDATA%
+        // form so the account name stays out of screenshots; a custom path
+        // still shows in full.
+        let config_path = {
+            let actual = self.store.path().to_path_buf();
+            let default = std::env::var_os("APPDATA")
+                .map(|appdata| {
+                    std::path::PathBuf::from(appdata)
+                        .join("minibook-toolkit")
+                        .join("config.toml")
+                });
+            if default.as_ref().is_some_and(|d| d == &actual) {
+                r"%APPDATA%\minibook-toolkit\config.toml".to_owned()
+            } else {
+                actual.display().to_string()
+            }
+        };
         settings_card(ui, |ui| {
         ui.label(
             egui::RichText::new(format!("MiniBook Toolkit {}", env!("CARGO_PKG_VERSION")))
@@ -3577,7 +4122,7 @@ impl ToolkitApp {
         let rows: [(String, String, Color32); 3] = [
             (
                 strings.settings_about_machine.to_uppercase(),
-                "MiniBook X".to_owned(),
+                machine_name,
                 theme::text_primary(),
             ),
             (
@@ -3595,34 +4140,28 @@ impl ToolkitApp {
             ),
             (
                 strings.settings_about_config_path.to_uppercase(),
-                config_path.clone(),
+                config_path,
                 theme::text_secondary(),
             ),
         ];
-        let width = ui.available_width();
-        for (index, (label, value, color)) in rows.iter().enumerate() {
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), egui::Sense::hover());
-            let painter = ui.painter();
+        for (index, (label, value, color)) in rows.into_iter().enumerate() {
             if index > 0 {
-                painter.hline(
-                    rect.min.x..=rect.max.x,
-                    rect.min.y,
+                ui.add_space(4.0);
+                ui.painter().hline(
+                    ui.min_rect().min.x..=ui.min_rect().max.x,
+                    ui.cursor().top(),
                     egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
                 );
+                ui.add_space(4.0);
             }
-            painter.text(
-                Pos2::new(rect.min.x, rect.center().y),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::proportional(8.5),
-                crate::viz::label_color(),
+            ui.label(
+                egui::RichText::new(label)
+                    .size(8.5)
+                    .color(crate::viz::label_color()),
             );
-            painter.text(
-                Pos2::new(rect.max.x, rect.center().y),
-                Align2::RIGHT_CENTER,
-                ellipsize_str(value, 64),
-                FontId::proportional(11.0),
-                *color,
+            // Values wrap — a long name or path must never be clipped.
+            ui.add(
+                egui::Label::new(egui::RichText::new(value).size(11.0).color(color)).wrap(),
             );
         }
 
@@ -3889,7 +4428,11 @@ fn paint_machine_status(
     use crate::viz;
 
     let width = ui.available_width();
-    let height = 128.0;
+    // Below 410 pt the four readouts squeeze into unreadability — reflow to
+    // a 2×2 grid; the card grows by one cell row.
+    let narrow = width < 410.0;
+    let cols = if narrow { 2.0 } else { 4.0 };
+    let height = if narrow { 176.0 } else { 128.0 };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
     let painter = ui.painter();
     let left = rect.min.x;
@@ -3924,23 +4467,25 @@ fn paint_machine_status(
         viz::label_color(),
     );
 
-    // --- four big-readout cells -------------------------------------------
+    // --- big-readout cells: 1×4 wide, 2×2 narrow --------------------------
     let grid_top = rect.min.y + 30.0;
-    let cell = width / 4.0;
-    let centers = [
-        left + cell * 0.5,
-        left + cell * 1.5,
-        left + cell * 2.5,
-        left + cell * 3.5,
-    ];
+    let cell = width / cols;
+    let cell_center = |index: usize| -> Pos2 {
+        let (row, col) = (index / cols as usize, index % cols as usize);
+        Pos2::new(
+            left + cell * (col as f32 + 0.5),
+            grid_top + row as f32 * 48.0,
+        )
+    };
 
     // battery
     let batt_present = battery.is_some_and(|b| b.present);
     let batt_pct = battery.and_then(|b| b.percent);
+    let c0 = cell_center(0);
     viz::paint_big_readout(
         painter,
-        centers[0],
-        grid_top,
+        c0.x,
+        c0.y,
         &batt_pct.map_or_else(|| "—".to_owned(), |p| p.to_string()),
         "%",
         strings.settings_stat_battery,
@@ -3948,10 +4493,11 @@ fn paint_machine_status(
     );
 
     // cpu load
+    let c1 = cell_center(1);
     viz::paint_big_readout(
         painter,
-        centers[1],
-        grid_top,
+        c1.x,
+        c1.y,
         &cpu_percent.map_or_else(|| "—".to_owned(), |p| format!("{p:.0}")),
         "%",
         strings.panel_cpu,
@@ -3963,10 +4509,11 @@ fn paint_machine_status(
         .as_ref()
         .and_then(|fan| fan.temperature_centic)
         .map(|centic| centic as f32 / 100.0);
+    let c2 = cell_center(2);
     viz::paint_big_readout(
         painter,
-        centers[2],
-        grid_top,
+        c2.x,
+        c2.y,
         &celsius.map_or_else(|| "—".to_owned(), |c| format!("{c:.0}")),
         "°C",
         strings.settings_stat_temp,
@@ -3975,10 +4522,11 @@ fn paint_machine_status(
 
     // fan rpm
     let rpm = fan.as_ref().and_then(|fan| fan.rpm);
+    let c3 = cell_center(3);
     viz::paint_big_readout(
         painter,
-        centers[3],
-        grid_top,
+        c3.x,
+        c3.y,
         &rpm.map_or_else(|| "—".to_owned(), |r| r.to_string()),
         strings.unit_rpm,
         strings.settings_stat_fan,
@@ -3986,21 +4534,9 @@ fn paint_machine_status(
     );
 
     // --- battery proportion bar with power flow ----------------------------
-    let bar_y = rect.min.y + 104.0;
+    let bar_y = rect.min.y + height - 24.0;
     if batt_present {
         let fill = batt_pct.unwrap_or(0) as f32 / 100.0;
-        let bar_rect = egui::Rect::from_min_size(
-            Pos2::new(left, bar_y),
-            Vec2::new(width - 92.0, 5.0),
-        );
-        let bar_color = if battery.is_some_and(|b| b.charging) {
-            Color32::from_rgb(126, 200, 132)
-        } else {
-            theme::ui_accent()
-        };
-        viz::paint_proportion_bar(painter, bar_rect, fill, bar_color);
-        // Power flow fact at the right end: watts plus direction, or the
-        // plain charging/on-battery word when rate is unavailable.
         let flow = battery.and_then(|b| {
             b.rate_mw.map(|rate| {
                 let watts = rate.abs() as f32 / 1000.0;
@@ -4019,6 +4555,21 @@ fn paint_machine_status(
             };
             state_word.to_owned()
         });
+        // The bar yields to the measured power text — never the reverse.
+        let flow_width = painter
+            .layout_no_wrap(flow.clone(), FontId::proportional(9.5), theme::text_secondary())
+            .size()
+            .x;
+        let bar_rect = egui::Rect::from_min_size(
+            Pos2::new(left, bar_y),
+            Vec2::new((width - flow_width - 10.0).max(40.0), 5.0),
+        );
+        let bar_color = if battery.is_some_and(|b| b.charging) {
+            Color32::from_rgb(126, 200, 132)
+        } else {
+            theme::ui_accent()
+        };
+        viz::paint_proportion_bar(painter, bar_rect, fill, bar_color);
         painter.text(
             Pos2::new(rect.max.x, bar_y - 1.0),
             Align2::RIGHT_CENTER,
@@ -4028,12 +4579,11 @@ fn paint_machine_status(
         );
     }
 
-    // Fan duty context as a quiet right-side addition under the grid when
-    // known — the fourth cell's label already says FAN; duty completes the
-    // story without another digit row.
+    // Fan duty context as a quiet addition under its own cell — the label
+    // already says FAN; duty completes the story without another digit row.
     if let Some(duty) = fan.as_ref().and_then(|fan| fan.duty_raw) {
         painter.text(
-            Pos2::new(centers[3], grid_top + 42.0),
+            Pos2::new(c3.x, c3.y + 42.0),
             Align2::CENTER_TOP,
             format!("{} {duty}/255", strings.panel_hw_fan_duty_label),
             FontId::proportional(8.0),
@@ -4043,7 +4593,7 @@ fn paint_machine_status(
     // CPU frequency rides the CPU cell the same way.
     if let Some(mhz) = cpu_mhz {
         painter.text(
-            Pos2::new(centers[1], grid_top + 42.0),
+            Pos2::new(c1.x, c1.y + 42.0),
             Align2::CENTER_TOP,
             format!("{:.1} GHz", mhz as f32 / 1000.0),
             FontId::proportional(8.0),
@@ -4815,7 +5365,7 @@ fn subheading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new(text.to_uppercase())
-            .size(10.5)
+            .size(11.5)
             .strong()
             .color(theme::ui_accent().gamma_multiply(1.35)),
     );
@@ -4842,7 +5392,7 @@ fn heading(ui: &mut egui::Ui, text: &str) {
         ui.add_space(2.0);
         ui.label(
             egui::RichText::new(text)
-                .size(18.5)
+                .size(20.0)
                 .strong()
                 .color(theme::text_primary()),
         );
@@ -4854,7 +5404,7 @@ fn heading(ui: &mut egui::Ui, text: &str) {
 fn caption(ui: &mut egui::Ui, text: &str) {
     ui.label(
         egui::RichText::new(text)
-            .size(11.0)
+            .size(12.0)
             .color(theme::text_secondary()),
     );
 }
@@ -4910,7 +5460,17 @@ fn checkbox(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
             clicked = true;
         }
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(label).color(theme::text_primary()));
+        // The label is part of the toggle affordance — it is clickable and
+        // wraps instead of truncating on narrow layouts.
+        let label_response = ui.add(
+            egui::Label::new(egui::RichText::new(label).color(theme::text_primary()))
+                .wrap()
+                .sense(egui::Sense::click()),
+        );
+        if label_response.clicked() {
+            *value = !*value;
+            clicked = true;
+        }
     });
     clicked
 }
