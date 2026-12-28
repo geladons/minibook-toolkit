@@ -448,8 +448,16 @@ impl ToolkitApp {
             Pos2::new(full.min.x + 170.0, full.min.y),
             full.max,
         );
+        // Round-24 readability: cap the document column. Full-bleed settings
+        // text on a wide window reads as a stretched ribbon with dead space;
+        // every OS settings surface converged on a bounded measure.
+        let capped_width = content_rect.width().min(660.0);
+        let centered = egui::Rect::from_min_size(
+            content_rect.min,
+            Vec2::new(capped_width, content_rect.height()),
+        );
         let mut content_ui =
-            ui.new_child(egui::UiBuilder::new().max_rect(content_rect.shrink2(Vec2::new(18.0, 14.0))));
+            ui.new_child(egui::UiBuilder::new().max_rect(centered.shrink2(Vec2::new(18.0, 14.0))));
         egui::ScrollArea::vertical()
             .id_salt("settings-scroll")
             .show(&mut content_ui, |ui| {
@@ -4627,7 +4635,11 @@ fn settings_card_accent(
     accent: Option<Color32>,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    let base = Color32::from_rgb(31, 34, 44);
+    // Round-24 visibility repair: the card used to sit +3 RGB units over the
+    // window surface — present in code, invisible on screen. Windows-11-class
+    // separation (+11) plus a hairline edge, inside the same restraint budget:
+    // the grouping structure was always there, it is now actually readable.
+    let base = Color32::from_rgb(36, 40, 53);
     let fill = accent.map_or(base, |color| {
         let amount = 0.06_f32;
         let inv = 1.0 - amount;
@@ -4639,6 +4651,7 @@ fn settings_card_accent(
     });
     let frame = egui::Frame::new()
         .fill(fill)
+        .stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 13)))
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(16, 13))
         .show(ui, |ui| {
