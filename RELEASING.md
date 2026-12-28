@@ -1,5 +1,7 @@
 # Releasing
 
+Quick reference. The full release-preparation checklist lives in `docs/RELEASING.md` — read it before any actual rollout; this file is the bump/deploy cheat-sheet.
+
 ## Version bump locations — ALL of them, every time
 
 The version string lives in FIVE places. Missing any one produces a binary

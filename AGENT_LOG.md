@@ -7,7 +7,7 @@ Chronological engineering log for the clean-room `power-mode` implementation. En
 - Development machine: CHUWI MiniBook X, Windows 11, Intel U300 CPU (5 cores / 6 threads), nominal base frequency reported by Windows: about 900 MHz; battery present.
 - Rust: `rustc 1.100.1`, host toolchain `stable-x86_64-pc-windows-gnu`, edition 2021.
 - `x86_64-unknown-linux-gnu` Rust standard library was installed successfully with rustup for compile coverage.
-- Cargo/rustc are not in this machine's default `PATH`; build shells prepend `C:\Users\MiniBook\.cargo\bin`.
+- Cargo/rustc are not in this machine's default `PATH`; build shells prepend `C:\Users\<dev-user>\.cargo\bin`.
 - The rustup self-contained GNU directory contains `dlltool.exe` but not `as.exe`. Consequently `windows_x86_64_gnu` import-library generation initially failed with `dlltool ... CreateProcess`. A full MSYS2 `mingw-w64-x86_64-binutils` package plus its runtime DLL dependencies was downloaded and unpacked only into gitignored `target/tools/`; prepending that `bin` directory fixed the build. This is a machine toolchain setup fact, not a project source dependency.
 - Baseline active power scheme before backend experiments: Ultimate Performance, GUID `dc9c4ba4-ddae-4f9c-b6e4-fd78293d3b15`.
 - Stock Balanced scheme existed at GUID `381b4222-f694-41f0-9685-ff5bb260df2e`.
@@ -327,7 +327,7 @@ Sandbox worker timings/log facts: first display-off capture read 3 schemes and i
 
 Physical button pressing cannot be validated remotely. The validated fact is the externally read back Windows power-manager setting for every supported value in every PowerMode scheme; actual press behavior follows Windows' documented per-scheme semantics but is not claimed as a direct observation.
 
-After validation only the production `power-mode.exe` process remained; the dev process was killed. The production autostart registry value was explicitly checked/restored to `"C:\Users\MiniBook\AppData\Local\Programs\power-mode\power-mode.exe"` after sandboxing experiments.
+After validation only the production `power-mode.exe` process remained; the dev process was killed. The production autostart registry value was explicitly checked/restored to `"C:\Users\<dev-user>\AppData\Local\Programs\power-mode\power-mode.exe"` after sandboxing experiments.
 ### ThrottleStop companion implementation decisions
 
 1. **Scope and license truth:** ThrottleStop is a third-party product by TechPowerUp. power-mode never downloads, bundles, copies or impersonates it; the companion only reconfigures an installation the user already has. Interaction happens exclusively through the user's own installed files (the ini beside the executable), so the MIT clean-room posture is preserved.
@@ -1756,7 +1756,7 @@ while the corrected override layout is prepared.
 - helper stage logging to file — GUI-subsystem silence never again
 - --display-unlock-ceremony in-binary driver — correct protocol by construction
 - dlltool found in rustup self-contained dir (needed on PATH for new windows-crate
-  features): /c/Users/MiniBook/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained
+  features): /c/Users/<dev-user>/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/self-contained
 
 ### POST-EXPERIMENT INCIDENT — panel latch + botched modeset recovery
 After the CVT override removal the internal panel kept showing corruption

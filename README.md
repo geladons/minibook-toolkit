@@ -8,7 +8,7 @@ A lightweight, user-level Windows and Linux tray utility for switching between t
 
 ## Status
 
-Clean-room implementation (`0.11.0`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
+Clean-room implementation (`0.17.1`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
 
 ## Screenshots
 
@@ -58,11 +58,12 @@ The round-11 before-polish captures are preserved beside these files as `*-befor
 - **Global hotkeys** for mode switching, display-off, fan-override cycling and opening the panel: capture-based recording in settings, per-binding conflict detection against both internal duplicates and combos owned by other applications. Every binding defaults empty — no key is captured until the user binds one.
 - **Quick system controls in the panel**: WiFi/Bluetooth radio toggles, brightness and volume sliders — each row appears only when the capability actually exists on the machine, with write verification and honest error surfaces.
 - **Driver hub**: a device-health scan with problem-code explanations and an exportable report for forum help posts.
+- **Graphics driver health** (devices page): panel-risk assessment for firmware-driven panel machines, Windows-Update driver-replacement protection state, and two verified download channels — the Microsoft Update Catalog (SHA-256 published payloads) and the machine's factory driver package through the vendor's own support portal resolved by the device serial. Downloads are verified before they ever reach an install decision; installation itself remains a separate, explicitly consented step.
 - Generates all icons procedurally; there are no third-party image assets.
 
 ## Download and install (Windows)
 
-Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `minibook-toolkit-0.11.0-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
+Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `minibook-toolkit-0.17.1-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
 
 - files into `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - a Start Menu shortcut in `Programs\MiniBook Toolkit`,
