@@ -59,6 +59,7 @@ pub mod sleepmonitor;
 pub mod sleepremediate;
 pub mod sleepreport;
 pub mod sysmon;
+pub mod sysinfo;
 pub mod theme;
 pub mod throttlestop;
 pub mod tray;

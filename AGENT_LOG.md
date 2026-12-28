@@ -2021,3 +2021,30 @@ Linux cross-compile gate repaired the same round: the round-23/24 download
 workers referenced cfg(windows)-gated catalog/portal clients unconditionally;
 windows impls now gated, non-windows builds get honest "Windows-only feature"
 stubs. Full release matrix green: 447/447 tests, release build, linux check.
+
+### Round-25 hardware-page enrichment + service boot persistence
+User report: CPU temperature and fan speed show empty values on the settings
+hardware page; hardware information generally sparse. Root cause measured,
+not guessed: the minibook-toolkit-hw service was registered OnDemand and was
+STOPPED — after every boot the broker never ran, so the telemetry pipe was
+dead by design-default. Once started manually the full stack measured live:
+package 50°C / EC 49°C, fan 2994 rpm @ duty 46, PL1 20 W / PL2 40 W,
+package power 4.711 W (delta-based, correctly None on the first sample only).
+
+Design fix shipped: service start type is now AutoStart — the broker is the
+product's hardware backbone and the tray app autostarts anyway; a broker
+that dies at every boot is empty-telemetry-by-default, which is what the
+user hit. Deployed on the machine through the product's own repair path:
+`sc qc` now reports AUTO_START, service running, pipe live.
+
+New sysinfo module: static specification sheet — machine/BIOS facts from
+HKLM\HARDWARE\DESCRIPTION\System\BIOS, CPU brand from CentralProcessor\0,
+Windows build from NT\CurrentVersion, GPU driver version/date from the exact
+registry class subkey EnumDisplayDevicesW names in DeviceKey (never a
+positional guess on multi-adapter machines), fixed-volume storage survey via
+GetLogicalDrives/GetDiskFreeSpaceExW. Zero WMI dependency — the card renders
+instantly even when WMI is broken. Rendered as the first card of the
+hardware page (the machine introduces itself before the controls that act
+on it), Russian pluralization for thread counts handled by a Slavic-rules
+helper. About page gained the author card: NarihitoM with the GitHub
+profile link. 452/452 tests green, linux cross-compile gate green.

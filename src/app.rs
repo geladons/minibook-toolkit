@@ -481,6 +481,10 @@ pub struct ToolkitApp {
     pub(crate) hw_snapshot: Option<HwUiSnapshot>,
     pub(crate) hw_snapshot_error: Option<String>,
     pub(crate) hw_snapshot_loading: bool,
+    /// Static machine specification sheet, collected lazily on the first
+    /// hardware-page visit of a settings session. None means not yet
+    /// collected — the page fills it exactly once.
+    pub(crate) sysinfo_cache: Option<crate::sysinfo::SystemInfo>,
     /// SCM deployment truth: whether the service binary exists, the service
     /// is installed, and whether it runs. Refreshed together with every
     /// snapshot query — cheap, unprivileged, and never a poll of its own.
@@ -830,6 +834,7 @@ impl ToolkitApp {
             throttlestop_status: None,
             hw_snapshot: None,
             hw_snapshot_error: None,
+            sysinfo_cache: None,
             hw_snapshot_loading: false,
             hw_setup_state: None,
             hw_legacy_service_present: false,

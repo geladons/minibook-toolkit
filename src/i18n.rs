@@ -251,6 +251,16 @@ pub struct Strings {
 
     // -- hardware service / fan / RAPL settings (round 9) ------------------------
     pub settings_hw_intro: &'static str,
+    pub settings_hw_sysinfo_header: &'static str,
+    pub settings_hw_sys_machine: &'static str,
+    pub settings_hw_sys_cpu: &'static str,
+    pub settings_hw_sys_memory: &'static str,
+    pub settings_hw_sys_graphics: &'static str,
+    pub settings_hw_sys_bios: &'static str,
+    pub settings_hw_sys_windows: &'static str,
+    pub settings_hw_sys_display: &'static str,
+    pub settings_hw_sys_storage: &'static str,
+    pub settings_hw_sys_free: &'static str,
     pub settings_hw_service_unreachable: &'static str,
     pub settings_hw_service_present: &'static str,
     pub settings_hw_fan_header: &'static str,
@@ -623,6 +633,8 @@ pub struct Strings {
     pub onboarding_rerun_button: &'static str,
     pub onboarding_rerun_note: &'static str,
     pub settings_about_tagline: &'static str,
+    pub settings_about_author_header: &'static str,
+    pub settings_about_author_note: &'static str,
 }
 
 
@@ -963,6 +975,16 @@ pub const EN: Strings = Strings {
     disp_latch_note: "If a test ever leaves the picture corrupted even after reverting, power the machine fully off and back on: panel electronics reset completely on power loss and recover. Some units need a real power-off — sleep or reboot alone is not always enough.",
 
     settings_hw_intro: "Hardware control runs through the privileged minibook-toolkit-hw service; every write is verified by readback and fails closed.",
+    settings_hw_sysinfo_header: "System",
+    settings_hw_sys_machine: "Machine",
+    settings_hw_sys_cpu: "Processor",
+    settings_hw_sys_memory: "Memory",
+    settings_hw_sys_graphics: "Graphics",
+    settings_hw_sys_bios: "Firmware",
+    settings_hw_sys_windows: "Windows",
+    settings_hw_sys_display: "Display",
+    settings_hw_sys_storage: "Storage",
+    settings_hw_sys_free: "free",
     settings_hw_service_unreachable: "hardware service is unreachable — telemetry and controls are inactive. The service is installed and started separately, elevated.",
     settings_hw_service_present: "hardware service connected",
     settings_hw_fan_header: "Fan control",
@@ -1304,6 +1326,8 @@ pub const EN: Strings = Strings {
     onboarding_rerun_button: "Reopen first-run wizard",
     onboarding_rerun_note: "Manual re-entry for review; the automatic first-run prompt remains one-shot.",
     settings_about_tagline: "User-level Eco / Normal / Max power switching. Windows: powercfg schemes. Linux: power-profiles-daemon.",
+    settings_about_author_header: "Author",
+    settings_about_author_note: "Clean-room open source under the MIT license — engineered iteratively with the Devin AI software engineer, validated on the real MiniBook X hardware it runs on.",
 };
 
 pub const RU: Strings = Strings {
@@ -1476,6 +1500,16 @@ pub const RU: Strings = Strings {
     disp_latch_note: "Если после пробы картинка осталась испорченной даже после отката — полностью выключи машину и включи снова: электроника панели полностью сбрасывается при потере питания и восстанавливается. Некоторым экземплярам недостаточно сна или перезагрузки — помогает только полное выключение.",
 
     settings_hw_intro: "Управление оборудованием выполняет привилегированная служба minibook-toolkit-hw; каждая запись проверяется чтением и завершается безопасно.",
+    settings_hw_sysinfo_header: "Система",
+    settings_hw_sys_machine: "Модель",
+    settings_hw_sys_cpu: "Процессор",
+    settings_hw_sys_memory: "Память",
+    settings_hw_sys_graphics: "Графика",
+    settings_hw_sys_bios: "Прошивка",
+    settings_hw_sys_windows: "Windows",
+    settings_hw_sys_display: "Дисплей",
+    settings_hw_sys_storage: "Накопители",
+    settings_hw_sys_free: "свободно",
     settings_hw_service_unreachable: "служба оборудования недоступна — телеметрия и управление неактивны. Служба устанавливается и запускается отдельно, с повышением прав.",
     settings_hw_service_present: "служба оборудования подключена",
     settings_hw_fan_header: "Управление вентилятором",
@@ -1817,6 +1851,8 @@ pub const RU: Strings = Strings {
     onboarding_rerun_button: "Открыть мастер первого запуска",
     onboarding_rerun_note: "Ручной повторный просмотр; автоматический мастер первого запуска остаётся одноразовым.",
     settings_about_tagline: "Переключение режимов Эко / Нормальный / Максимум на уровне пользователя. Windows: схемы powercfg. Linux: power-profiles-daemon.",
+    settings_about_author_header: "Автор",
+    settings_about_author_note: "Чистая открытая разработка под лицензией MIT — спроектирована итеративно с ИИ-инженером Devin, проверена на реальном железе MiniBook X, для которого и создана.",
 };
 
 #[cfg(test)]
@@ -1841,5 +1877,41 @@ mod tests {
     fn explicit_language_config_wins() {
         assert_eq!(resolve(Language::Ru), Lang::Ru);
         assert_eq!(resolve(Language::En), Lang::En);
+    }
+}
+
+/// Russian three-way plural selection (one/few/many) for counted nouns.
+/// The rule is the standard Slavic form: 1/21/31 take the singular,
+/// 2-4 (except 12-14) take the few-form, everything else the many-form.
+pub fn ru_plural(n: u32, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    let rem100 = n % 100;
+    if (11..=14).contains(&rem100) {
+        return many;
+    }
+    match n % 10 {
+        1 => one,
+        2..=4 => few,
+        _ => many,
+    }
+}
+
+/// Russian word for logical-processor threads at count `n`.
+pub fn ru_threads(n: u32) -> &'static str {
+    ru_plural(n, "поток", "потока", "потоков")
+}
+
+#[cfg(test)]
+mod plural_tests {
+    #[test]
+    fn russian_plurals_follow_slavic_rules() {
+        use super::ru_threads;
+        assert_eq!(ru_threads(1), "поток");
+        assert_eq!(ru_threads(2), "потока");
+        assert_eq!(ru_threads(4), "потока");
+        assert_eq!(ru_threads(5), "потоков");
+        assert_eq!(ru_threads(8), "потоков");
+        assert_eq!(ru_threads(11), "потоков");
+        assert_eq!(ru_threads(21), "поток");
+        assert_eq!(ru_threads(22), "потока");
     }
 }

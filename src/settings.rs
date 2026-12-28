@@ -2088,6 +2088,129 @@ impl ToolkitApp {
             self.settings_actions.push(SettingsAction::RequestHwSnapshot);
         }
 
+        // --- system specification sheet ------------------------------------
+        // Static machine identity, deliberately the first card on the page:
+        // every control below acts on THIS machine, so the machine introduces
+        // itself first. Collected once per settings session — the facts are
+        // boot-static except storage free space, which a page re-enter
+        // refreshes cheaply.
+        if self.sysinfo_cache.is_none() {
+            self.sysinfo_cache = Some(crate::sysinfo::collect());
+        }
+        if let Some(info) = self.sysinfo_cache.clone() {
+            settings_card(ui, |ui| {
+                subheading(ui, strings.settings_hw_sysinfo_header);
+                egui::Grid::new("sysinfo_spec_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 5.0])
+                    .show(ui, |ui| {
+                        let row = |ui: &mut egui::Ui, label: &str, value: String| {
+                            if value.is_empty() {
+                                return;
+                            }
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .size(11.0)
+                                    .color(theme::text_secondary()),
+                            );
+                            ui.label(
+                                egui::RichText::new(value)
+                                    .size(11.0)
+                                    .color(theme::text_primary()),
+                            );
+                            ui.end_row();
+                        };
+                        let machine = format!(
+                            "{} {}",
+                            info.machine_manufacturer.trim(),
+                            info.machine_product.trim()
+                        )
+                        .trim()
+                        .to_owned();
+                        row(ui, strings.settings_hw_sys_machine, machine);
+                        let cpu_threads = if matches!(self.lang, crate::i18n::Lang::Ru) {
+                            format!("{} {}", info.logical_processors, crate::i18n::ru_threads(info.logical_processors))
+                        } else {
+                            format!("{} threads", info.logical_processors)
+                        };
+                        let cpu = if info.cpu_brand.is_empty() {
+                            String::new()
+                        } else if info.logical_processors > 0 {
+                            format!("{} · {cpu_threads}", info.cpu_brand)
+                        } else {
+                            info.cpu_brand.clone()
+                        };
+                        row(ui, strings.settings_hw_sys_cpu, cpu);
+                        let memory = if info.ram_total_bytes > 0 {
+                            format!("{} GB", crate::sysinfo::format_gb(info.ram_total_bytes))
+                        } else {
+                            String::new()
+                        };
+                        row(ui, strings.settings_hw_sys_memory, memory);
+                        let gpu = if info.gpu.description.is_empty() {
+                            String::new()
+                        } else if info.gpu.driver_version.is_empty() {
+                            info.gpu.description.clone()
+                        } else {
+                            format!(
+                                "{} · {} ({})",
+                                info.gpu.description, info.gpu.driver_version, info.gpu.driver_date
+                            )
+                        };
+                        row(ui, strings.settings_hw_sys_graphics, gpu);
+                        let bios = if info.bios_version.is_empty() {
+                            String::new()
+                        } else {
+                            let vendor = if info.bios_vendor.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{} ", info.bios_vendor.trim())
+                            };
+                            let date = if info.bios_date.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", info.bios_date)
+                            };
+                            format!("{vendor}{}{date}", info.bios_version.trim())
+                        };
+                        row(ui, strings.settings_hw_sys_bios, bios);
+                        let windows = if info.windows_product.is_empty() {
+                            String::new()
+                        } else {
+                            let edition = if info.windows_display_version.is_empty() {
+                                info.windows_product.clone()
+                            } else {
+                                format!("{} {}", info.windows_product, info.windows_display_version)
+                            };
+                            if info.windows_build.is_empty() {
+                                edition
+                            } else {
+                                format!("{edition} · {}", info.windows_build)
+                            }
+                        };
+                        row(ui, strings.settings_hw_sys_windows, windows);
+                        let display = info.display_mode.map_or(String::new(), |(w, h, hz)| {
+                            format!("{w}×{h} @ {hz} Hz")
+                        });
+                        row(ui, strings.settings_hw_sys_display, display);
+                        for volume in &info.volumes {
+                            row(
+                                ui,
+                                strings.settings_hw_sys_storage,
+                                format!(
+                                    "{} {} GB · {} GB {}",
+                                    volume.letter,
+                                    crate::sysinfo::format_gb(volume.total_bytes),
+                                    crate::sysinfo::format_gb(volume.free_bytes),
+                                    strings.settings_hw_sys_free
+                                ),
+                            );
+                        }
+                    });
+            });
+            ui.add_space(10.0);
+        }
+
         // --- service deployment card --------------------------------------
         // Two truths are rendered separately because they mean different
         // things: the SCM deployment state (installed? running?) and the
@@ -3507,6 +3630,25 @@ impl ToolkitApp {
         ui.label(
             egui::RichText::new(strings.settings_about_tagline)
                 .size(10.5)
+                .color(theme::text_faint()),
+        );
+        });
+        settings_card(ui, |ui| {
+        subheading(ui, strings.settings_about_author_header);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("NarihitoM")
+                    .size(12.0)
+                    .color(theme::text_primary()),
+            );
+            ui.hyperlink_to(
+                egui::RichText::new("github.com/NarihitoM").size(11.0),
+                "https://github.com/NarihitoM",
+            );
+        });
+        ui.label(
+            egui::RichText::new(strings.settings_about_author_note)
+                .size(10.0)
                 .color(theme::text_faint()),
         );
         });
