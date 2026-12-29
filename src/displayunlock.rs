@@ -261,12 +261,12 @@ fn factory_edid(original: &[u8]) -> Option<Vec<u8>> {
 /// Everything else — tampered bytes, foreign tools' overrides, malformed
 /// lengths — is unrecognized and must not be deleted or claimed.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn toolkit_override_block0(stored: &[u8], original: &[u8]) -> bool {
+fn toolkit_override_block0(stored: &[u8]) -> bool {
     use crate::edidgen::{
-        factory_scaled, ladder_timings_for_family, ladder_timings_for_family_depth,
-        patch_detailed_timings, Timing, TimingFamily,
+        factory_scaled, ladder_timings_for_family, ladder_timings_for_family_depth, write_dtd,
+        Timing, TimingFamily,
     };
-    if stored.len() != 128 || original.len() < 128 {
+    if stored.len() != 128 {
         return false;
     }
     let mut candidates: Vec<Vec<Timing>> = vec![
@@ -278,10 +278,26 @@ fn toolkit_override_block0(stored: &[u8], original: &[u8]) -> bool {
         (32u32..=512)
             .map(|depth| ladder_timings_for_family_depth(TimingFamily::FactoryScaled, Some(depth))),
     );
+    // Recognition is a fingerprint over the first two detailed timing
+    // slots, never a whole-block comparison: generation reads the panel's
+    // registry EDID, and Windows re-caches the EFFECTIVE EDID into that
+    // value once an override is active — so the relic bytes the patcher
+    // relocates past the ladder are unobservable on any machine that
+    // rebooted with an override present, and whole-block recognition
+    // would refuse to delete this toolkit's own bytes (round-31 finding,
+    // same root cause as the trial-gate failure). The first two slots
+    // are input-independent — always the ladder's own first two
+    // timings — and a foreign override carrying them byte-exact is not
+    // a plausible accident: the factory-geometry encoding exists only
+    // here.
     candidates.iter().any(|timings| {
-        patch_detailed_timings(original, timings)
-            .map(|generated| generated.len() >= 128 && generated[..128] == stored[..])
-            .unwrap_or(false)
+        if timings.len() < 2 {
+            return false;
+        }
+        let mut fingerprint = [0u8; 36];
+        write_dtd(&timings[0], &mut fingerprint[..18]);
+        write_dtd(&timings[1], &mut fingerprint[18..]);
+        stored[54..90] == fingerprint
     })
 }
 
@@ -333,12 +349,49 @@ fn read_override_block0(instance: &str) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+/// The security-relevant content of the factory override: the
+/// factory-geometry 50/60 Hz timing pair occupying the first two detailed
+/// timing slots (bytes 54..90 of the EDID block). Encoded exactly the way
+/// the install writer emits them — the comparison below is byte-strict
+/// over this fingerprint.
+fn factory_timing_fingerprint() -> [u8; 36] {
+    use crate::edidgen::{factory_scaled, write_dtd};
+    let mut out = [0u8; 36];
+    write_dtd(&factory_scaled(1200, 1920, 50), &mut out[..18]);
+    write_dtd(&factory_scaled(1200, 1920, 60), &mut out[18..]);
+    out
+}
+
+/// Pure comparison core of [`factory_override_active`], separated for
+/// tests: the override block carries the factory timing pair in its
+/// first two detailed timing slots.
+fn override_carries_factory_pair(block0: &[u8]) -> bool {
+    block0.len() >= 128 && block0[54..90] == factory_timing_fingerprint()
+}
+
 /// Whether the toolkit's factory override is active on the uniquely
-/// identified internal panel: the EDID_OVERRIDE block "0" byte-equal to
-/// a freshly generated factory EDID's first block, one block only. Every
-/// read error, absent key, extra value or subkey, and every byte of
-/// mismatch answers false — this gate decides whether 60 Hz may be
-/// applied, so it fails closed by construction.
+/// identified internal panel: the EDID_OVERRIDE block "0" carries the
+/// factory-geometry 50/60 Hz timing pair in its first two detailed
+/// timing slots, one block only. Every read error, absent key, extra
+/// value or subkey, and every fingerprint byte of mismatch answers
+/// false — this gate decides whether 60 Hz may be applied, so it fails
+/// closed by construction.
+///
+/// Why the fingerprint and not a whole-block comparison: the generation
+/// input — the panel's own registry EDID — is pristine only before the
+/// first override activation. Windows re-caches the EFFECTIVE EDID into
+/// the very value generation reads, so on any machine that has rebooted
+/// with the override active the relic the patcher relocates into the
+/// third timing slot is no longer observable: the input's first slot by
+/// then carries the ladder's own 50 Hz timing, not the stock VGA relic.
+/// A whole-block comparison therefore cannot ever pass again after one
+/// reboot — measured exactly so in round 31, where the byte-correct
+/// current-generation override failed its own gate. The timing pair is
+/// the bytes that decide which 60 Hz mode the driver offers, and a
+/// foreign override cannot carry the toolkit's factory-geometry pair
+/// except by having been written here — the fingerprint keeps the gate's
+/// protective intent while surviving the cache behavior of the operating
+/// system it runs on.
 #[cfg(windows)]
 pub fn factory_override_active() -> bool {
     let Some(instance) = active_panel_instance() else {
@@ -347,13 +400,7 @@ pub fn factory_override_active() -> bool {
     let Ok(Some(block0)) = read_override_block0(&instance) else {
         return false;
     };
-    let Ok(original) = read_original_edid(&instance) else {
-        return false;
-    };
-    let Some(generated) = factory_edid(&original) else {
-        return false;
-    };
-    generated.len() >= 128 && block0 == generated[..128]
+    override_carries_factory_pair(&block0)
 }
 
 #[cfg(not(windows))]
@@ -678,18 +725,18 @@ fn write_override_blocks(instance: &str, edid: &[u8]) -> Result<(), String> {
 }
 
 /// Delete the override — only after re-reading the stored block and
-/// verifying it is something this toolkit could have generated for the
-/// panel's own EDID. Callers must pass the original EDID; a registry
-/// that cannot be read or verified is never deleted blindly.
+/// verifying it carries the timing fingerprint of a generation this
+/// toolkit ships. A registry that cannot be read or verified is never
+/// deleted blindly.
 #[cfg(windows)]
-fn delete_override(instance: &str, original: &[u8]) -> Result<(), String> {
+fn delete_override(instance: &str) -> Result<(), String> {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS};
     match read_override_block0(instance)? {
         None => Err(format!("no override present on {instance}")),
         Some(block0) => {
-            if !toolkit_override_block0(&block0, original) {
+            if !toolkit_override_block0(&block0) {
                 return Err(format!(
-                    "the override on {instance} is not byte-identical to anything this toolkit generates — refusing to delete foreign registry state"
+                    "the override on {instance} carries no timing fingerprint this toolkit generates — refusing to delete foreign registry state"
                 ));
             }
             let params_path = format!(
@@ -714,8 +761,7 @@ fn delete_override(instance: &str, original: &[u8]) -> Result<(), String> {
 /// rollback of a just-written key.
 #[cfg(windows)]
 fn verified_delete_override(instance: &str) -> Result<(), String> {
-    let original = read_original_edid(instance)?;
-    delete_override(instance, &original)
+    delete_override(instance)
 }
 
 /// Elevated write or removal for the self-discovered panel instance.
@@ -1281,7 +1327,10 @@ mod tests {
 
     /// Remove recognizes exactly what this toolkit could have written —
     /// current factory pair or an earlier shipped ladder — and nothing
-    /// else. Byte drift, foreign tools and malformed shapes are refused.
+    /// else. Fingerprint drift, foreign tools and malformed shapes are
+    /// refused; drift outside the timing pair is irrelevant by design,
+    /// because Windows re-caches the effective EDID over the generation
+    /// input and the relic bytes are therefore not stable identity.
     #[test]
     fn override_block_recognition_is_exact() {
         use crate::edidgen::*;
@@ -1289,25 +1338,59 @@ mod tests {
         original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
         // Current factory pair — recognized.
         let generated = factory_edid(&original).unwrap();
-        assert!(toolkit_override_block0(&generated[..128], &original));
+        assert!(toolkit_override_block0(&generated[..128]));
         // Earlier shipped ladders — recognized too (users must be able to
         // remove what older builds installed).
         for family in [TimingFamily::Exact, TimingFamily::Cvt, TimingFamily::FactoryScaled] {
             let g = patch_detailed_timings(&original, &ladder_timings_for_family(family)).unwrap();
             assert!(
-                toolkit_override_block0(&g[..128], &original),
+                toolkit_override_block0(&g[..128]),
                 "legacy {:?} ladder must be removable", family
             );
         }
-        // One byte of drift → foreign, never deleted.
+        // One byte of drift inside the timing fingerprint → foreign,
+        // never deleted.
         let mut tampered = generated[..128].to_vec();
         tampered[60] ^= 0xff;
-        assert!(!toolkit_override_block0(&tampered, &original));
+        assert!(!toolkit_override_block0(&tampered));
+        // Drift in the relocation relic region (past the second timing
+        // slot) does NOT defeat recognition: those bytes depend on a
+        // generation input the operating system overwrites, so they
+        // cannot serve as identity — the round-31 pollution finding.
+        let mut relic_drift = generated[..128].to_vec();
+        relic_drift[100] ^= 0xff;
+        assert!(
+            toolkit_override_block0(&relic_drift),
+            "relic-region drift must not strand a toolkit override on the machine"
+        );
         // Arbitrary foreign bytes → refused.
-        assert!(!toolkit_override_block0(&[0xABu8; 128], &original));
+        assert!(!toolkit_override_block0(&[0xABu8; 128], ));
         // Wrong length → refused.
-        assert!(!toolkit_override_block0(&generated[..64], &original));
-        assert!(!toolkit_override_block0(&[], &original));
+        assert!(!toolkit_override_block0(&generated[..64]));
+        assert!(!toolkit_override_block0(&[]));
+    }
+
+    /// The trial gate fingerprint matches the factory pair exactly — and
+    /// survives relic-region variance, the property that makes the gate
+    /// work at all on a machine rebooted with the override active.
+    #[test]
+    fn factory_pair_fingerprint_is_pollution_immune() {
+        let mut original = [0u8; 256];
+        original[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        let generated = factory_edid(&original).unwrap();
+        assert!(override_carries_factory_pair(&generated[..128]));
+        // A byte-changed relic (what pollution-mediated regeneration
+        // would produce) still carries the pair.
+        let mut relic_drift = generated[..128].to_vec();
+        relic_drift[95] ^= 0xff;
+        assert!(override_carries_factory_pair(&relic_drift));
+        // A mutated 60 Hz slot byte breaks the fingerprint — the gate
+        // never opens for a foreign timing geometry.
+        let mut timing_drift = generated[..128].to_vec();
+        timing_drift[75] ^= 0xff;
+        assert!(!override_carries_factory_pair(&timing_drift));
+        // Truncated blocks never pass.
+        assert!(!override_carries_factory_pair(&generated[..64]));
     }
 
     #[test]
