@@ -2286,3 +2286,12 @@ Full-repo verification pass ordered by the user before calling 0.17.2 released.
   runtime paths do not use them.
 - LICENSE copyright line: `geladons` per owner decision; README gained an
   Author section crediting geladons with the clean-room AI-assisted method.
+
+### User-observed panel recovery (round 28 addendum)
+
+At ~15:30 the user inspected the internal panel directly: stock 50 Hz, no
+flicker, no artifacts, sustained observation. Combined with the full day's
+uptime this is the evidence that the morning artifacting was induced by the
+wrong computed timings (exact family, re-applied in error against the round-16
+record) and not hardware damage: the panel recovered fully once left at the
+factory timing. The exact/cvt families remain forbidden in code.
