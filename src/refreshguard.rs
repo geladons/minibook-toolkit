@@ -368,59 +368,81 @@ pub fn scan_outcomes() -> Vec<(PathBuf, String, String)> {
 pub fn converge_trial_outcomes(config: &mut crate::config::DisplayUnlockConfig) -> bool {
     let mut changed = false;
     for (path, token, detail) in scan_outcomes() {
-        match token.as_str() {
-            OUTCOME_KEPT_SESSION => {
-                config.confirm_factory_trial(false);
-                changed = true;
-                crate::logging::log_line(
-                    "display convergence: trial kept for the session — 60 Hz confirmed",
-                );
-            }
-            OUTCOME_KEPT_STARTUP => {
-                config.confirm_factory_trial(true);
-                changed = true;
-                crate::logging::log_line(
-                    "display convergence: trial kept with the startup pin — 60 Hz confirmed",
-                );
-            }
-            OUTCOME_REVERTED_USER => {
-                config.mark_rejected(60);
-                changed = true;
-                crate::logging::log_line(
-                    "display convergence: user reverted the trial — 60 Hz marked rejected",
-                );
-            }
-            OUTCOME_REVERTED_TIMEOUT => {
-                // An expired trial is neither confirmation nor rejection:
-                // the user may simply not have been looking.
-                crate::logging::log_line(
-                    "display convergence: trial expired unanswered — no verdict recorded",
-                );
-            }
-            OUTCOME_REVERT_FAILED => {
-                crate::logging::log_line(&format!(
-                    "display convergence: WARNING — the trial revert itself failed: {detail}"
-                ));
-            }
-            OUTCOME_APPLY_FAILED => {
-                crate::logging::log_line(&format!(
-                    "display convergence: trial never engaged — 60 Hz apply failed: {detail}"
-                ));
-            }
-            other => {
-                crate::logging::log_line(&format!(
-                    "display convergence: unknown outcome token '{other}' — ignored"
-                ));
-            }
-        }
+        changed |= apply_outcome_verdict(config, &token, &detail);
         let _ = std::fs::remove_file(&path);
     }
     changed
 }
 
+/// Pure verdict application, separated from the filesystem scan so the
+/// token-to-config mapping is unit-testable without temp-dir races.
+/// Returns true when the verdict mutated the config.
+fn apply_outcome_verdict(
+    config: &mut crate::config::DisplayUnlockConfig,
+    token: &str,
+    detail: &str,
+) -> bool {
+    match token {
+        OUTCOME_KEPT_SESSION => {
+            config.confirm_factory_trial(false);
+            crate::logging::log_line(
+                "display convergence: trial kept for the session — 60 Hz confirmed",
+            );
+            true
+        }
+        OUTCOME_KEPT_STARTUP => {
+            config.confirm_factory_trial(true);
+            crate::logging::log_line(
+                "display convergence: trial kept with the startup pin — 60 Hz confirmed",
+            );
+            true
+        }
+        OUTCOME_REVERTED_USER => {
+            config.mark_rejected(60);
+            crate::logging::log_line(
+                "display convergence: user reverted the trial — 60 Hz marked rejected",
+            );
+            true
+        }
+        OUTCOME_REVERTED_TIMEOUT => {
+            // An expired trial is neither confirmation nor rejection:
+            // the user may simply not have been looking.
+            crate::logging::log_line(
+                "display convergence: trial expired unanswered — no verdict recorded",
+            );
+            false
+        }
+        OUTCOME_REVERT_FAILED => {
+            crate::logging::log_line(&format!(
+                "display convergence: WARNING — the trial revert itself failed: {detail}"
+            ));
+            false
+        }
+        OUTCOME_APPLY_FAILED => {
+            crate::logging::log_line(&format!(
+                "display convergence: trial never engaged — 60 Hz apply failed: {detail}"
+            ));
+            false
+        }
+        other => {
+            crate::logging::log_line(&format!(
+                "display convergence: unknown outcome token '{other}' — ignored"
+            ));
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Outcome files live in the shared machine temp dir, and the converge
+    /// path consumes whatever it finds there — so every test that writes
+    /// outcome files must serialize against the others, or the consumer
+    /// eats a file mid-assertion (measured: parallel runs failed exactly
+    /// that way).
+    static OUTCOME_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// The CLI refuses malformed base paths, out-of-range timeouts,
     /// unknown languages and garbage parent pids before it creates
@@ -519,6 +541,7 @@ mod tests {
     /// parents are invisible.
     #[test]
     fn scan_outcomes_reads_only_the_protocol_shape() {
+        let _io = OUTCOME_IO.lock().unwrap();
         let base = keep_marker_path(u64::from(line!()) + 2000);
         let outcome = base.with_extension("outcome");
         std::fs::write(&outcome, b"kept-session\n").unwrap();
@@ -545,6 +568,7 @@ mod tests {
     /// into token + detail, and a bare token yields an empty detail.
     #[test]
     fn scan_outcomes_splits_token_and_detail() {
+        let _io = OUTCOME_IO.lock().unwrap();
         let base = keep_marker_path(u64::from(line!()) + 3000);
         let outcome = base.with_extension("outcome");
         std::fs::write(&outcome, b"apply-failed driver rejected (code -5)\n").unwrap();
@@ -554,5 +578,54 @@ mod tests {
         assert_eq!(ours[0].1, "apply-failed");
         assert_eq!(ours[0].2, "driver rejected (code -5)");
         let _ = std::fs::remove_file(&outcome);
+    }
+
+    /// The verdict mapping is exact: each token mutates the config in
+    /// precisely its documented way — confirmation with and without the
+    /// pin, rejection, or no verdict at all. Pure-function coverage, no
+    /// filesystem involvement.
+    #[test]
+    fn outcome_verdicts_map_to_config_exactly() {
+        let mut config = crate::config::DisplayUnlockConfig::default();
+        assert!(apply_outcome_verdict(&mut config, OUTCOME_KEPT_STARTUP, ""));
+        assert!(config.is_confirmed(60), "kept-startup must confirm 60");
+        assert_eq!(config.boot_hz, 60, "kept-startup must pin boot restore");
+
+        let mut config = crate::config::DisplayUnlockConfig::default();
+        assert!(apply_outcome_verdict(&mut config, OUTCOME_KEPT_SESSION, ""));
+        assert!(config.is_confirmed(60));
+        assert_eq!(config.boot_hz, 0, "kept-session must not pin");
+
+        let mut config = crate::config::DisplayUnlockConfig::default();
+        assert!(apply_outcome_verdict(&mut config, OUTCOME_REVERTED_USER, ""));
+        assert!(config.is_rejected(60), "user revert must reject 60");
+        assert!(!config.is_confirmed(60));
+
+        for neutral in [OUTCOME_REVERTED_TIMEOUT, OUTCOME_REVERT_FAILED, OUTCOME_APPLY_FAILED] {
+            let mut config = crate::config::DisplayUnlockConfig::default();
+            assert!(
+                !apply_outcome_verdict(&mut config, neutral, "detail"),
+                "{neutral} must not mutate the config"
+            );
+            assert!(!config.is_rejected(60) && !config.is_confirmed(60));
+            assert_eq!(config.boot_hz, 0);
+        }
+
+        let mut config = crate::config::DisplayUnlockConfig::default();
+        assert!(!apply_outcome_verdict(&mut config, "foreign-token", ""));
+    }
+
+    /// The scanning driver consumes outcome files exactly once: applied,
+    /// then deleted, so a reboot loop never re-applies a stale verdict.
+    #[test]
+    fn convergence_consumes_outcome_files() {
+        let _io = OUTCOME_IO.lock().unwrap();
+        let base = keep_marker_path(u64::from(line!()) + 5000);
+        let outcome = base.with_extension("outcome");
+        std::fs::write(&outcome, b"reverted-timeout
+").unwrap();
+        let mut config = crate::config::DisplayUnlockConfig::default();
+        let _ = converge_trial_outcomes(&mut config);
+        assert!(!outcome.exists(), "consumed outcome file must be deleted");
     }
 }

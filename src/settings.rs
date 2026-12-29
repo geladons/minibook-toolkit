@@ -2946,7 +2946,7 @@ impl ToolkitApp {
         // The guard is the orchestrator: it applies 60 Hz itself, owns the
         // native countdown window (which cannot die with this process's GL
         // context), writes the outcome file and relaunches the toolkit.
-        // Everything after a successful spawn isexit-shaped: this process
+        // Everything after a successful spawn is exit-shaped: this process
         // must be gone before the mode write it cannot survive.
         let lang = crate::i18n::lang_code(self.lang);
         match crate::refreshguard::spawn_guard(50, &keep_file, lang) {

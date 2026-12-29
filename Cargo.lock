@@ -1692,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "minibook-toolkit"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "dirs",
  "eframe",
