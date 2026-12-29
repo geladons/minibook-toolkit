@@ -57,10 +57,11 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
         GetMessageW, GetSystemMetrics, PostQuitMessage, RegisterClassW, SendMessageW,
-        SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, TranslateMessage, HMENU, MSG,
-        SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND,
-        WM_DESTROY, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME,
-        WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
+        TranslateMessage, HMENU, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOZORDER, SW_SHOW,
+        WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WM_TIMER, WNDCLASSW,
+        WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU,
+        WS_TABSTOP, WS_VISIBLE,
     };
 
     /// One dialog ever runs per guard process, so the window procedure can
@@ -229,13 +230,15 @@ mod imp {
 
         // Fixed-size dialog centred on the primary display — the trial only
         // ever runs with the internal panel as the active topology, so the
-        // primary display is the panel the user is judging.
-        let width = 470;
-        let height = 200;
+        // primary display is the panel the user is judging. The base size is
+        // a 96-DPI design size scaled below: the font is DPI-scaled, so the
+        // geometry must scale with it or text outgrows its controls exactly
+        // proportional to the panel's display scaling (measured clipped at
+        // 175% in the round-30 probe).
         let (screen_w, screen_h) =
             unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        let x = ((screen_w - width) / 2).max(0);
-        let y = ((screen_h - height) / 3).max(0);
+        let x = ((screen_w - 580) / 2).max(0);
+        let y = ((screen_h - 200) / 3).max(0);
         let title = wide(&strings.title);
         let hwnd = unsafe {
             CreateWindowExW(
@@ -245,8 +248,8 @@ mod imp {
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                 x,
                 y,
-                width,
-                height,
+                580,
+                200,
                 None,
                 None,
                 Some(hinstance),
@@ -260,10 +263,21 @@ mod imp {
             return GuardChoice::Timeout;
         }
 
+        // Resize the just-created window to the DPI-scaled design size
+        // before any control exists. GetSystemMetrics is physical pixels
+        // under SYSTEM_AWARE, so the centering is in the same unit space.
+        let dpi = unsafe { GetDpiForWindow(hwnd) } as i32;
+        let scale = move |v: i32| v * dpi / 96;
+        let width = scale(580);
+        let height = scale(200);
+        let x = ((screen_w - width) / 2).max(0);
+        let y = ((screen_h - height) / 3).max(0);
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER);
+        }
         // Segoe UI scaled to the window's DPI — sharp text on the panel's
         // 175% scaling instead of the bitmap stock font. Failure is not
         // fatal: controls then render with their default font.
-        let dpi = unsafe { GetDpiForWindow(hwnd) } as i32;
         let facename = wide("Segoe UI");
         let font = unsafe {
             CreateFontW(
@@ -284,39 +298,67 @@ mod imp {
             )
         };
 
-        let margin = 16;
-        let ctl_width = width - margin * 2 - 16;
+        let margin = scale(16);
+        let ctl_width = width - margin * 2 - scale(16);
         // Question text (two lines tall), countdown line, then the buttons.
         let question = wide(&strings.question);
         create_control(
-            hwnd, "STATIC", &question, margin, 14, ctl_width, 42, 0, hinstance,
+            hwnd,
+            "STATIC",
+            &question,
+            margin,
+            scale(14),
+            ctl_width,
+            scale(42),
+            0,
+            hinstance,
         );
         let initial = wide(
             &strings
                 .countdown
                 .replace("{n}", &timeout.as_secs().to_string()),
         );
-        let countdown_ctl =
-            create_control(hwnd, "STATIC", &initial, margin, 62, ctl_width, 22, 0, hinstance);
+        let countdown_ctl = create_control(
+            hwnd,
+            "STATIC",
+            &initial,
+            margin,
+            scale(62),
+            ctl_width,
+            scale(22),
+            0,
+            hinstance,
+        );
         if let Ok(mut slot) = COUNTDOWN_HWND.lock() {
             *slot = countdown_ctl.0 as isize;
         }
 
-        let bw = (ctl_width - 16) / 3;
+        let bw = (ctl_width - scale(16)) / 3;
+        let gap = scale(8);
+        let btn_y = scale(100);
+        let btn_h = scale(34);
         let keep_s = wide(&strings.keep_session);
         let keep_st = wide(&strings.keep_startup);
         let revert = wide(&strings.revert);
         create_control(
-            hwnd, "BUTTON", &keep_s, margin, 100, bw, 34, ID_KEEP_SESSION, hinstance,
+            hwnd,
+            "BUTTON",
+            &keep_s,
+            margin,
+            btn_y,
+            bw,
+            btn_h,
+            ID_KEEP_SESSION,
+            hinstance,
         );
         create_control(
             hwnd,
             "BUTTON",
             &keep_st,
-            margin + bw + 8,
-            100,
+            margin + bw + gap,
+            btn_y,
             bw,
-            34,
+            btn_h,
             ID_KEEP_STARTUP,
             hinstance,
         );
@@ -324,10 +366,10 @@ mod imp {
             hwnd,
             "BUTTON",
             &revert,
-            margin + (bw + 8) * 2,
-            100,
+            margin + (bw + gap) * 2,
+            btn_y,
             bw,
-            34,
+            btn_h,
             ID_REVERT,
             hinstance,
         );
