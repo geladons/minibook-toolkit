@@ -16,7 +16,7 @@
 
 ## Status
 
-Implementação clean-room do zero, `0.17.2`, licenciada sob MIT, sem código ou recursos de produtos de terceiros. Windows é a plataforma principal testada — desenvolvido e validado em um CHUWI MiniBook X (Intel U300) real usado diariamente, com cada medição observável externamente registrada em [`AGENT_LOG.md`](AGENT_LOG.md). O backend de Linux está implementado contra `power-profiles-daemon` e passa por verificação de compilação, mas ainda não foi executado em hardware Linux físico. **478 testes automatizados passam no commit da release**, e a cadeia do instalador foi verificada empiricamente: instalação silenciosa, atualização sobre a aplicação em execução e desinstalação com limpeza completa.
+Implementação clean-room do zero, `0.17.3`, licenciada sob MIT, sem código ou recursos de produtos de terceiros. Windows é a plataforma principal testada — desenvolvido e validado em um CHUWI MiniBook X (Intel U300) real usado diariamente, com cada medição observável externamente registrada em [`AGENT_LOG.md`](AGENT_LOG.md). O backend de Linux está implementado contra `power-profiles-daemon` e passa por verificação de compilação, mas ainda não foi executado em hardware Linux físico. **479 testes automatizados aprovados.** O instalador 0.17.3 foi testado sobre uma cópia do aplicativo em execução.
 
 ## Capturas de tela
 
@@ -60,7 +60,7 @@ O painel desdobrável é ancorado à borda da bandeja por meio do documentado `S
 - **Telemetria ao vivo da máquina** — porcentagem/saúde/desgaste/ciclos da bateria, watts de carga/descarga, carga/frequência/temperatura da CPU, potência do pacote, rpm e ciclo de trabalho do ventilador — no painel e na visão geral das configurações.
 - **Limites de potência RAPL e controle da política do ventilador** por meio de um protocolo IPC versionado de lista branca para um serviço privilegiado que carrega apenas módulos PawnIO fixados por hash e com assinatura verificada. Baselines capturadas antes da escrita, verificação por releitura, recusa de escritas externas e restauração verificada ao estado de fábrica são impostos no código — consulte a [seção do serviço de hardware](#serviço-de-controle-de-hardware-arquitetura-da-rodada-9-implantação-endurecida-da-rodada-11) e [`docs/HW_VALIDATION_VERDICT.md`](docs/HW_VALIDATION_VERDICT.md) para saber exatamente o que "validado" cobre.
 - **Central de drivers** — varredura de integridade dos dispositivos com explicações dos códigos de problema, avaliação de risco do driver gráfico e canais de download verificados (Microsoft Update Catalog com payloads verificados por SHA-256; o pacote de drivers de fábrica resolvido pelo portal do próprio fornecedor). Os downloads são verificados antes de qualquer decisão de instalação; instalar continua sendo uma etapa separada e explicitamente consentida.
-- **Perfil experimental de tela de 60 Hz** — construído estritamente a partir dos *timings de fábrica do próprio painel*, nunca de timings calculados: verificação ao vivo de elegibilidade (o painel precisa ser a única tela ativa, operando exatamente com a geometria de fábrica), teste de 15 segundos com reversão automática independente, nada persistente no Windows além da baseline de 50 Hz. Detalhes e limites honestos na [seção da tela](#perfil-de-taxa-de-atualização-da-tela-experimental-windows-chuwi-minibook-x).
+- **Perfil experimental de tela de 60 Hz** — usa os timings de fábrica do painel e exige que o painel interno seja a única tela ativa. Um processo separado conduz o teste de 15 segundos e tenta restaurar 50 Hz ao expirar. Detalhes e limites honestos na [seção da tela](#perfil-de-taxa-de-atualização-da-tela-experimental-windows-chuwi-minibook-x).
 
 **Qualidade no uso cotidiano**
 
@@ -76,7 +76,7 @@ Tudo acima está presente no build atual. Os mecanismos exatos, as evidências n
 
 ## Download e instalação (Windows)
 
-As versões são distribuídas com um instalador [Inno Setup](https://jrsoftware.org/), por exemplo `minibook-toolkit-0.17.2-setup.exe`. Ele instala apenas para o usuário atual — sem direitos de administrador, sem aviso de UAC:
+As versões são distribuídas com um instalador [Inno Setup](https://jrsoftware.org/), por exemplo `minibook-toolkit-0.17.3-setup.exe`. Ele instala apenas para o usuário atual — sem direitos de administrador, sem aviso de UAC:
 
 - arquivos em `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - um atalho no Menu Iniciar em `Programs\MiniBook Toolkit`,
@@ -225,8 +225,8 @@ O procedimento é deliberadamente fechado:
 
 1. **A elegibilidade é verificada ao vivo.** A página lê a topologia de vídeo ativa por meio da API documentada `QueryDisplayConfig` e exige o painel de fábrica do CHUWI MiniBook X (U300) como o **único** caminho ativo — os controles de instalação e teste ficam desativados enquanto uma segunda tela estiver espelhada ou estendida, e o caminho de recuperação Remover permanece disponível para que um usuário em um monitor externo sempre consiga voltar ao estado de fábrica.
 2. **A instalação é uma ação explícita de dois cliques** por meio de uma cópia de curta duração do mesmo binário, com consentimento de UAC. Ela grava um único bloco `EDID_OVERRIDE` sob a instância de dispositivo do próprio painel, não prossegue se já existir qualquer override ali, reinicia o adaptador gráfico e depois verifica novamente os bytes gravados — revertendo o próprio override se a verificação falhar. Uma reinicialização do driver apaga momentaneamente **todas** as telas conectadas.
-3. **Testar 60 Hz** inicia um teste de 15 segundos. Se a imagem estiver instável, selecione **Voltar para 50 Hz**. Um processo independente também tenta restaurar 50 Hz no tempo limite, mesmo se o aplicativo terminar. Mantenha o painel interno como a única tela ativa durante todo o teste. Se a imagem estiver limpa, escolha **Esta sessão** ou **Na inicialização do Toolkit**. A segunda opção reaplica a taxa confirmada uma vez por execução do aplicativo; a restauração ao entrar na sessão exige a inicialização automática do Toolkit.
-4. **Remover** exclui o override e pede que o driver gráfico reinicie — e só exclui bytes que o MiniBook Toolkit consegue verificar byte a byte como seu próprio perfil gerado, o que também explica por que ele pode ser executado com várias telas conectadas. A própria solicitação de reinicialização não garante que o painel chegue a 50 Hz; o caminho de reversão da seção de recuperação é o caminho verificado para voltar.
+3. **Try 60 Hz** fecha o Toolkit após a confirmação. Mantenha apenas a tela interna ativa. Uma caixa de diálogo separada do Windows dá 15 segundos para você decidir. Se a imagem estiver instável, selecione **Revert to 50 Hz**. Sem resposta, o processo de proteção tenta restaurar 50 Hz. **This session only** não define preferência de inicialização, mas o Windows pode lembrar o modo. **After reboots too** pede ao Toolkit para restaurar 60 Hz ao iniciar; a restauração ao entrar na sessão exige inicialização automática. O Toolkit reabre automaticamente.
+4. **Remove the Toolkit profile** verifica o layout do registro e os dois primeiros descritores de timing contra perfis conhecidos do Toolkit, e não todo o EDID. Ele remove um override reconhecido e solicita uma reinicialização do driver. Para voltar a 50 Hz, use primeiro **Return to stock 50 Hz**.
 
 Limitações honestas: o override de EDID **persiste entre reinicializações e entre desinstalações** até ser removido em Configurações → Tela; remova-o antes de desinstalar se você quiser um sistema completamente no estado de fábrica. Modos de tela ficam no território de firmware/driver, e nenhum resultado é garantido — se o painel mostrar faixas ou estiver piscando em 60 Hz, volte para 50 Hz, remova o perfil e, se a imagem ainda parecer errada, faça um desligamento completo (Shift + Desligar depois de salvar o trabalho). Veja a lista de limitações para o restante.
 
@@ -433,7 +433,7 @@ max_scheme = "..."
 # 05923c5a-.... = [1, 0]
 # Estado do perfil de taxa de atualização da tela, gerenciado por Configurações → Tela
 # e normalmente ausente. boot_hz = 60 reaplica uma taxa confirmada somente na inicialização
-# do Toolkit — nunca é um modo de inicialização do Windows.
+# do Toolkit — o Windows também pode lembrar o último modo independentemente.
 # [display_unlock]
 # installed_family = "factory"
 # confirmed_rates = [60]

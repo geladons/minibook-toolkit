@@ -53,9 +53,7 @@ pub fn relaunch_app() {
 }
 
 /// Wait until the process `pid` no longer exists, up to `timeout`.
-/// Returns true when the process is confirmed gone. A timeout is not an
-/// error for the callers — the trial proceeds either way — but the wait
-/// must end somewhere bounded.
+/// Returns false on timeout so the caller can decide whether to abort.
 #[cfg(windows)]
 pub fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
     use windows::Win32::Foundation::CloseHandle;
@@ -87,7 +85,7 @@ pub fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
         }
         if start.elapsed() >= timeout {
             crate::logging::log_line(&format!(
-                "phoenix: parent {pid} still alive after {:.0}s — proceeding anyway",
+                "phoenix: parent {pid} still alive after {:.0}s",
                 timeout.as_secs()
             ));
             return false;

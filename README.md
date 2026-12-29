@@ -16,7 +16,7 @@
 
 ## Status
 
-Clean-room implementation, `0.17.2`, MIT-licensed, no third-party product code or assets. Windows is the primary tested platform — developed and validated on a real CHUWI MiniBook X (Intel U300) daily driver, with every externally observable measurement recorded in [`AGENT_LOG.md`](AGENT_LOG.md). The Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not yet run on physical Linux hardware. **478 automated tests pass on the release commit**, and the installer chain was verified empirically: silent install, update-over-running and uninstall with complete cleanup.
+Clean-room implementation, `0.17.3`, MIT-licensed, no third-party product code or assets. Windows is the primary tested platform — developed and validated on a real CHUWI MiniBook X (Intel U300) daily driver, with every externally observable measurement recorded in [`AGENT_LOG.md`](AGENT_LOG.md). The Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not yet run on physical Linux hardware. **479 automated tests passed.** The 0.17.3 installer was tested over a running copy of the app.
 
 ## Screenshots
 
@@ -60,7 +60,7 @@ The flyout panel anchors to the tray edge through the documented `Shell_NotifyIc
 - **Live machine telemetry** — battery percent/health/wear/cycles, charge/discharge watts, CPU load/frequency/temperature, package power, fan rpm and duty — in the panel and the settings overview.
 - **RAPL power limits and fan policy control** through a versioned whitelist IPC protocol into a privileged service that loads only hash-pinned, signature-verified PawnIO modules. Capture-before-write baselines, readback verification, foreign-write refusal and verified restore-to-stock are enforced in code — see the [hardware service section](#hardware-control-service-round-9-architecture-round-11-hardened-deployment) and [`docs/HW_VALIDATION_VERDICT.md`](docs/HW_VALIDATION_VERDICT.md) for exactly what "validated" covers.
 - **Driver hub** — device-health scan with problem-code explanations, graphics-driver risk assessment, and verified download channels (Microsoft Update Catalog with SHA-256-checked payloads; the factory driver package resolved through the vendor's own portal). Downloads are verified before any install decision; installing remains a separate, explicitly consented step.
-- **Experimental 60 Hz display profile** — built strictly from the panel's *own factory timings*, never computed ones: live eligibility gating (the panel must be the only active display, scanning the exact stock geometry), a 15-second trial with an independent automatic revert, nothing persistent in Windows beyond the 50 Hz baseline. Details and honest limits in the [display section](#display-refresh-profile-experimental-windows-chuwi-minibook-x).
+- **Experimental 60 Hz display profile** — uses factory panel timings and requires the internal panel to be the only active display. A separate process handles the 15-second trial and attempts to restore 50 Hz on timeout. Details and honest limits in the [display section](#display-refresh-profile-experimental-windows-chuwi-minibook-x).
 
 **Everyday quality**
 
@@ -76,7 +76,7 @@ Everything above ships in the current build. The exact mechanisms, negative evid
 
 ## Download and install (Windows)
 
-Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `minibook-toolkit-0.17.2-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
+Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `minibook-toolkit-0.17.3-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
 
 - files into `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - a Start Menu shortcut in `Programs\MiniBook Toolkit`,
@@ -225,8 +225,8 @@ The procedure is deliberately closed:
 
 1. **Eligibility is checked live.** The page reads the active display topology through the documented `QueryDisplayConfig` API and requires the stock CHUWI MiniBook X (U300) panel as the **only** active path — install and trial controls are disabled while a second display is mirrored or extended, and the recovery Remove path stays available so a user on an external monitor can always get back to stock.
 2. **Install is a two-click explicit action** through a short-lived UAC-consented copy of the same binary. It writes a single `EDID_OVERRIDE` block under the panel's own device instance, refuses if any override already exists there, restarts the graphics adapter, then re-verifies the written bytes — rolling the override back itself if verification fails. A driver restart blanks **all** attached screens for a moment.
-3. **Try 60 Hz** starts a 15-second trial. If the picture is unstable, select **Revert to 50 Hz**. An independent process also attempts to restore 50 Hz on timeout, even if the app exits. Leave the internal panel as the only active display throughout the trial. If the picture is clean, choose **This session** or **At Toolkit startup**. The latter restores the confirmed rate once per app launch; sign-in restoration requires Toolkit autostart.
-4. **Remove** deletes the override and asks the graphics driver to restart — and only ever deletes bytes MiniBook Toolkit can byte-verify as its own generated profile, which is also why it can run while multiple displays are attached. The restart request itself does not guarantee the panel lands on 50 Hz; the recovery section's revert path is the verified way back.
+3. **Try 60 Hz** closes Toolkit after confirmation. Keep only the internal display active. A separate Windows dialog gives you 15 seconds to decide. If the picture is unstable, select **Revert to 50 Hz**. With no answer the guard attempts to restore 50 Hz. **This session only** sets no startup preference, but Windows may remember the mode. **After reboots too** asks Toolkit to restore 60 Hz on launch; sign-in restoration requires autostart. Toolkit reopens automatically.
+4. **Remove the Toolkit profile** checks the registry layout and the first two timing descriptors against known Toolkit profiles, not the entire EDID. It removes a recognized override and requests a driver restart. To switch back to 50 Hz, use **Return to stock 50 Hz** first.
 
 Honest limitations: the EDID override **persists across reboots and across uninstall** until it is removed from Settings → Display; remove it before uninstalling if you want a fully stock system. Display modes live in firmware/driver territory and no outcome is guaranteed — if the panel shows stripes or flicker at 60 Hz, revert to 50 Hz, remove the profile, and if the picture still looks wrong do a full shutdown (Shift + Shut down after saving work). See the limitations list for the rest.
 
@@ -431,7 +431,7 @@ max_scheme = "..."
 # 05923c5a-.... = [1, 0]
 # Display refresh profile state, managed by Settings → Display and normally
 # absent. boot_hz = 60 re-applies a confirmed rate at Toolkit startup only —
-# it is never a Windows startup mode.
+# Windows may also remember the last mode independently.
 # [display_unlock]
 # installed_family = "factory"
 # confirmed_rates = [60]

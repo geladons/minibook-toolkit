@@ -16,7 +16,7 @@
 
 ## Status
 
-Clean-Room-Implementierung von Grund auf, `0.17.2`, MIT-lizenziert, ohne fremden Code oder fremde Assets. Windows ist die primäre, verifizierte Plattform: Entwicklung und Validierung erfolgten auf einem realen, alltäglich genutzten CHUWI MiniBook X (Intel U300), und jede extern beobachtbare Messung ist in [`AGENT_LOG.md`](AGENT_LOG.md) dokumentiert. Das Linux-Backend ist gegen `power-profiles-daemon` implementiert und kompiliert geprüft, wurde aber noch nicht auf physischer Linux-Hardware ausgeführt. **478 automatisierte Tests sind auf dem Release-Commit grün**, und die Installer-Kette ist empirisch validiert: stille Installation, Update über eine laufende App und Deinstallation mit vollständiger Bereinigung.
+Clean-Room-Implementierung von Grund auf, `0.17.3`, MIT-lizenziert, ohne fremden Code oder fremde Assets. Windows ist die primäre, verifizierte Plattform: Entwicklung und Validierung erfolgten auf einem realen, alltäglich genutzten CHUWI MiniBook X (Intel U300), und jede extern beobachtbare Messung ist in [`AGENT_LOG.md`](AGENT_LOG.md) dokumentiert. Das Linux-Backend ist gegen `power-profiles-daemon` implementiert und kompiliert geprüft, wurde aber noch nicht auf physischer Linux-Hardware ausgeführt. **479 automatisierte Tests bestanden.** Der 0.17.3-Installer wurde über einer laufenden Kopie der App getestet.
 
 ## Screenshots
 
@@ -60,7 +60,7 @@ Das Flyout-Panel dockt über den dokumentierten `Shell_NotifyIconGetRect` an der
 - **Live-Maschinentelemetrie** — Akku-Prozent/Gesundheit/Verschleiß/Zyklen, Lade-/Entlade-Watt, CPU-Last/Takt/Temperatur, Paketleistung, Lüfterdrehzahl und -tastverhältnis — im Panel und in der Einstellungen-Übersicht.
 - **RAPL-Leistungslimits und Lüfterrichtlinien** über ein versioniertes Whitelist-IPC-Protokoll in einen privilegierten Dienst, der nur hash-pinnierte, signaturgeprüfte PawnIO-Module lädt. Baseline-Erfassung vor dem Schreiben, Readback-Verifizierung, Konfliktverweigerung bei fremden Schreibern und nachgewiesene Rückkehr zum Werkszustand — im Code erzwungen; was genau die „Validierung" abdeckt, steht im [Dienst-Abschnitt](#hardwarekontrolldienst-architektur-aus-runde-9-gehärtetes-deployment-aus-runde-11) und in [`docs/HW_VALIDATION_VERDICT.md`](docs/HW_VALIDATION_VERDICT.md).
 - **Treiber-Hub** — Scan des Gerätezustands mit Erklärungen zu Problem-Codes, Risikobewertung des Grafiktreibers und zwei validierte Download-Wege (Microsoft Update Catalog mit SHA-256-Prüfung; Werkseitiges Treiberpaket über das eigene Herstellerportal per Seriennummer). Downloads werden vor jeder Installationsentscheidung verifiziert; die Installation ist ein separater, ausdrücklich eingewilligter Schritt.
-- **Experimentelles 60-Hz-Displayprofil** — ausschließlich aus den *eigenen werkseitigen Timings des Panels* erzeugt, niemals aus berechneten: Live-Eignungsprüfung (das Panel muss das einzige aktive Display sein und exakt die Werksgeometrie abtasten), 15-sekündiger Probelauf mit unabhängiger Auto-Rückkehr, nichts Persistentes in Windows über die werksseitigen 50 Hz hinaus. Details und ehrliche Grenzen im [Display-Abschnitt](#display-aktualisierungsratenprofil-experimentell-windows-chuwi-minibook-x).
+- **Experimentelles 60-Hz-Displayprofil** — nutzt die werksseitigen Panel-Timings und erfordert, dass das interne Panel das einzige aktive Display ist. Ein separater Prozess übernimmt den 15-sekündigen Probelauf und versucht bei Ablauf die Rückkehr zu 50 Hz. Details und ehrliche Grenzen im [Display-Abschnitt](#display-aktualisierungsratenprofil-experimentell-windows-chuwi-minibook-x).
 
 **Alltagsqualität**
 
@@ -76,7 +76,7 @@ Alles oben Genannte ist in der aktuellen Build vorhanden. Die genauen Mechanisme
 
 ## Download und Installation (Windows)
 
-Releases werden als [Inno-Setup](https://jrsoftware.org/)-Installer verbreitet, z. B. `minibook-toolkit-0.17.2-setup.exe`. Die Installation gilt nur für den aktuellen Benutzer — keine Adminrechte und keine UAC-Abfragen:
+Releases werden als [Inno-Setup](https://jrsoftware.org/)-Installer verbreitet, z. B. `minibook-toolkit-0.17.3-setup.exe`. Die Installation gilt nur für den aktuellen Benutzer — keine Adminrechte und keine UAC-Abfragen:
 
 - Dateien unter `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - Startmenü-Eintrag unter `Programs\MiniBook Toolkit`,
@@ -225,8 +225,8 @@ Die Prozedur ist bewusst geschlossen:
 
 1. **Die Eignung wird live geprüft.** Die Seite liest die aktive Display-Topologie über die dokumentierte `QueryDisplayConfig`-API und verlangt das werksseitige CHUWI-MiniBook-X-Panel (U300) als **einzigen** aktiven Pfad — Installations- und Probe-Controls sind deaktiviert, solange ein zweites Display gespiegelt oder erweitert ist, während der Remove-Wiederherstellungspfad verfügbar bleibt, damit ein Benutzer an einem externen Monitor immer zum Werkszustand zurückkehren kann.
 2. **Die Installation ist eine ausdrückliche Zwei-Klick-Aktion** über eine kurzlebige UAC-eingewilligte Kopie derselben Binärdatei. Sie schreibt genau einen `EDID_OVERRIDE`-Block unter die eigene Panel-Instanz, verweigert, wenn dort bereits irgendein Override existiert, startet den Grafikadapter neu und re-verifiziert dann die geschriebenen Bytes — wobei sie das Override selbst zurückrollt, falls die Verifizierung fehlschlägt. Der Treiberneustart blendet **alle** angeschlossenen Bildschirme für einen Moment aus.
-3. **60 Hz testen** startet einen 15-sekündigen Probelauf. Wenn das Bild instabil ist, wählen Sie **Zurück zu 50 Hz**. Ein unabhängiger Prozess versucht ebenfalls, 50 Hz nach Ablauf wiederherzustellen, selbst wenn die App beendet wird. Lassen Sie das interne Panel das einzige aktive Display für den gesamten Probelauf. Wenn das Bild sauber ist, wählen Sie **Diese Sitzung** oder **Beim Toolkit-Start**. Letzteres stellt die bestätigte Rate einmal pro App-Start wieder her; die Wiederherstellung bei der Anmeldung erfordert Toolkit-Autostart.
-4. **Entfernen** löscht das Override und bittet den Grafiktreiber um einen Neustart — und entfernt immer nur Bytes, die MiniBook Toolkit byteweise als sein eigenes generiertes Profil verifizieren kann, weshalb es auch bei mehreren angeschlossenen Displays ausgeführt werden kann. Die Neustartanfrage selbst garantiert nicht, dass das Panel bei 50 Hz landet; der Rückkehrpfad im Abschnitt ist der geprüfte Weg zurück.
+3. **Try 60 Hz** schließt Toolkit nach einer Bestätigung. Halten Sie nur das interne Display aktiv. Ein separates Windows-Dialogfenster gibt Ihnen 15 Sekunden für die Entscheidung. Ist das Bild instabil, wählen Sie **Revert to 50 Hz**. Ohne Antwort versucht die Schutzinstanz, 50 Hz wiederherzustellen. **This session only** setzt keine Startvorgabe, Windows kann sich den Modus aber merken. **After reboots too** lässt Toolkit 60 Hz beim Start wiederherstellen; die Wiederherstellung bei der Anmeldung erfordert den Autostart. Toolkit öffnet sich automatisch wieder.
+4. **Remove the Toolkit profile** prüft das Registry-Layout und die ersten beiden Timing-Deskriptoren gegen bekannte Toolkit-Profile, nicht die gesamte EDID. Es entfernt ein erkanntes Override und fordert einen Treiberneustart an. Um zurück zu 50 Hz zu wechseln, nutzen Sie zuerst **Return to stock 50 Hz**.
 
 Ehrliche Grenzen: Das EDID-Override **überlebt Neustarts und Programmentfernung**, bis es über Einstellungen → Anzeige entfernt wird; entfernen Sie es vor der Deinstallation, wenn Sie ein vollständig werksseitiges System wollen. Display-Modi sind Firmware-/Treiberterritorium, und kein Ergebnis ist garantiert — wenn das Panel bei 60 Hz Streifen oder Flimmern zeigt, kehren Sie zu 50 Hz zurück, entfernen Sie das Profil, und wenn das Bild immer noch falsch aussieht, führen Sie ein vollständiges Herunterfahren durch (Umschalt + Herunterfahren nach dem Speichern der Arbeit). Der Rest steht in der Einschränkungsliste.
 
@@ -437,8 +437,8 @@ max_scheme = "..."
 # 05923c5a-.... = [1, 0]
 # Display-Aktualisierungsratenprofil-Zustand, verwaltet über Einstellungen →
 # Anzeige und üblicherweise nicht vorhanden. boot_hz = 60 wendet die
-# bestätigte Rate nur beim Toolkit-Start erneut an — es ist niemals ein
-# Windows-Startmodus.
+# bestätigte Rate nur beim Toolkit-Start erneut an — Windows kann sich den
+# letzten Modus unabhängig merken.
 # [display_unlock]
 # installed_family = "factory"
 # confirmed_rates = [60]

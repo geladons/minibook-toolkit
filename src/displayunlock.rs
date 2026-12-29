@@ -255,11 +255,9 @@ fn factory_edid(original: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
-/// Whether `stored` is a base block this toolkit could have written for
-/// `original`: either the current factory pair or an earlier shipped
-/// ladder (exact, cvt, and the round-21 factory vblank sweep range).
-/// Everything else — tampered bytes, foreign tools' overrides, malformed
-/// lengths — is unrecognized and must not be deleted or claimed.
+/// Recognize a 128-byte base block by the first two timing slots of the
+/// factory pair or an earlier toolkit ladder. This is not a comparison of
+/// the whole block: the original registry EDID may already reflect the override.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn toolkit_override_block0(stored: &[u8]) -> bool {
     use crate::edidgen::{
@@ -354,6 +352,7 @@ fn read_override_block0(instance: &str) -> Result<Option<Vec<u8>>, String> {
 /// timing slots (bytes 54..90 of the EDID block). Encoded exactly the way
 /// the install writer emits them — the comparison below is byte-strict
 /// over this fingerprint.
+#[cfg(any(windows, test))]
 fn factory_timing_fingerprint() -> [u8; 36] {
     use crate::edidgen::{factory_scaled, write_dtd};
     let mut out = [0u8; 36];
@@ -365,6 +364,7 @@ fn factory_timing_fingerprint() -> [u8; 36] {
 /// Pure comparison core of [`factory_override_active`], separated for
 /// tests: the override block carries the factory timing pair in its
 /// first two detailed timing slots.
+#[cfg(any(windows, test))]
 fn override_carries_factory_pair(block0: &[u8]) -> bool {
     block0.len() >= 128 && block0[54..90] == factory_timing_fingerprint()
 }
@@ -755,10 +755,8 @@ fn delete_override(instance: &str) -> Result<(), String> {
     }
 }
 
-/// Verified deletion: re-read the panel's EDID and the stored override
-/// block, then delete only recognized toolkit bytes — never foreign or
-/// unreadable registry state. Used identically for user Remove and for
-/// rollback of a just-written key.
+/// Remove and rollback both re-read the override and check its registry
+/// layout and timing fingerprint without regenerating the original EDID.
 #[cfg(windows)]
 fn verified_delete_override(instance: &str) -> Result<(), String> {
     delete_override(instance)

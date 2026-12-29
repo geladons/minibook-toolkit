@@ -16,7 +16,7 @@
 
 ## État
 
-Implémentation clean-room, `0.17.2`, sous licence MIT, sans code ni ressources provenant de produits tiers. Windows est la principale plateforme testée — développement et validation ont été réalisés sur un vrai CHUWI MiniBook X (Intel U300) utilisé quotidiennement, et chaque mesure observable depuis l'extérieur est consignée dans [`AGENT_LOG.md`](AGENT_LOG.md). Le backend Linux est implémenté contre `power-profiles-daemon` et vérifié à la compilation, mais n'a pas encore été exécuté sur du matériel Linux physique. **478 tests automatisés passent sur le commit de publication**, et la chaîne d'installation a été vérifiée empiriquement : installation silencieuse, mise à jour sur une application en cours d'exécution et désinstallation avec nettoyage complet.
+Implémentation clean-room, `0.17.3`, sous licence MIT, sans code ni ressources provenant de produits tiers. Windows est la principale plateforme testée — développement et validation ont été réalisés sur un vrai CHUWI MiniBook X (Intel U300) utilisé quotidiennement, et chaque mesure observable depuis l'extérieur est consignée dans [`AGENT_LOG.md`](AGENT_LOG.md). Le backend Linux est implémenté contre `power-profiles-daemon` et vérifié à la compilation, mais n'a pas encore été exécuté sur du matériel Linux physique. **479 tests automatisés réussis.** L'installeur 0.17.3 a été testé sur une copie de l'application en cours d'exécution.
 
 ## Captures d'écran
 
@@ -60,7 +60,7 @@ Le panneau déroulant s'ancre au bord de la zone de notification grâce à l'API
 - **Télémétrie en direct de la machine** — pourcentage/santé/usure/cycles de la batterie, watts de charge/décharge, charge/fréquence/température du CPU, puissance du package, régime et rapport cyclique du ventilateur — dans le panneau et la vue d'ensemble des paramètres.
 - **Limites de puissance RAPL et contrôle de la politique du ventilateur** via un protocole IPC versionné à liste blanche vers un service privilégié qui ne charge que des modules PawnIO épinglés par hachage et vérifiés par signature. La capture des références avant écriture, la vérification par relecture, le refus d'écritures étrangères et la restauration vérifiée aux valeurs d'usine sont imposés dans le code — voir la [section du service matériel](#service-de-contrôle-matériel-architecture-de-la-passe-9-déploiement-durci-de-la-passe-11) et [`docs/HW_VALIDATION_VERDICT.md`](docs/HW_VALIDATION_VERDICT.md) pour ce que recouvre exactement le terme "validé".
 - **Centre de pilotes** — analyse de santé des périphériques avec explication des codes de problème, évaluation du risque du pilote graphique et canaux de téléchargement vérifiés (Microsoft Update Catalog avec charges utiles contrôlées par SHA-256 ; le paquet de pilotes d'usine résolu via le portail du fournisseur). Les téléchargements sont vérifiés avant toute décision d'installation ; l'installation reste une étape séparée et explicitement consentie.
-- **Profil d'affichage expérimental à 60 Hz** — construit strictement à partir des *timings d'usine propres à la dalle*, jamais de timings calculés : contrôle d'éligibilité en direct (la dalle doit être le seul écran actif, avec exactement la géométrie de balayage d'origine), essai de 15 secondes avec retour automatique indépendant, rien de persistant dans Windows au-delà de la référence de 50 Hz. Détails et limites honnêtes dans la [section écran](#profil-de-fréquence-de-rafraîchissement-expérimental-windows-chuwi-minibook-x).
+- **Profil d'affichage expérimental à 60 Hz** — utilise les timings d'usine de la dalle et exige que la dalle interne soit le seul écran actif. Un processus distinct gère l'essai de 15 secondes et tente de restaurer 50 Hz à l'expiration. Détails et limites honnêtes dans la [section écran](#profil-de-fréquence-de-rafraîchissement-expérimental-windows-chuwi-minibook-x).
 
 **Qualité quotidienne**
 
@@ -76,7 +76,7 @@ Tout ce qui précède est livré dans le build actuel. Les mécanismes exacts, l
 
 ## Téléchargement et installation (Windows)
 
-Les releases fournissent un installeur [Inno Setup](https://jrsoftware.org/), par exemple `minibook-toolkit-0.17.2-setup.exe`. Il s'installe uniquement pour l'utilisateur actuel — sans droits administrateur et sans invite UAC :
+Les releases fournissent un installeur [Inno Setup](https://jrsoftware.org/), par exemple `minibook-toolkit-0.17.3-setup.exe`. Il s'installe uniquement pour l'utilisateur actuel — sans droits administrateur et sans invite UAC :
 
 - fichiers dans `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - raccourci du menu Démarrer dans `Programs\MiniBook Toolkit`,
@@ -225,8 +225,8 @@ La procédure est volontairement verrouillée :
 
 1. **L'éligibilité est vérifiée en direct.** La page lit la topologie d'affichage active via l'API documentée `QueryDisplayConfig` et exige la dalle d'origine du CHUWI MiniBook X (U300) comme **seul** chemin actif — les contrôles d'installation et d'essai sont désactivés pendant qu'un second écran est dupliqué ou étendu, et le chemin de suppression de la section de récupération reste disponible afin qu'un utilisateur sur moniteur externe puisse toujours revenir à la configuration d'origine.
 2. **L'installation est une action explicite en deux clics** via une copie de courte durée du même binaire, lancée avec consentement UAC. Elle écrit un seul bloc `EDID_OVERRIDE` sous l'instance de périphérique propre à la dalle, refuse si un remplacement existe déjà à cet endroit, redémarre l'adaptateur graphique, puis revérifie les octets écrits — en annulant elle-même le remplacement si la vérification échoue. Un redémarrage de pilote éteint brièvement **tous** les écrans connectés.
-3. **Essayer 60 Hz** démarre un essai de 15 secondes. Si l'image est instable, sélectionnez **Revenir à 50 Hz**. Un processus indépendant tente aussi de restaurer 50 Hz à l'expiration du délai, même si l'application se termine. Laissez la dalle interne comme seul écran actif pendant tout l'essai. Si l'image est propre, choisissez **Cette session** ou **Au démarrage de Toolkit**. Ce dernier restaure la fréquence confirmée une fois par lancement de l'application ; la restauration à l'ouverture de session exige le démarrage automatique de Toolkit.
-4. **Supprimer** retire le remplacement et demande au pilote graphique de redémarrer — et ne supprime que des octets que MiniBook Toolkit peut vérifier octet par octet comme son propre profil généré, ce qui explique aussi pourquoi il peut fonctionner lorsque plusieurs écrans sont connectés. La demande de redémarrage elle-même ne garantit pas que la dalle retombe sur 50 Hz ; le chemin de retour en arrière de la section de récupération est la voie vérifiée.
+3. **Try 60 Hz** ferme Toolkit après confirmation. Ne gardez active que la dalle interne. Une boîte de dialogue Windows distincte vous laisse 15 secondes pour décider. Si l'image est instable, sélectionnez **Revert to 50 Hz**. Sans réponse, le processus de protection tente de restaurer 50 Hz. **This session only** ne définit aucune préférence de démarrage, mais Windows peut mémoriser le mode. **After reboots too** demande à Toolkit de restaurer 60 Hz au lancement ; la restauration à l'ouverture de session exige le démarrage automatique. Toolkit se rouvre automatiquement.
+4. **Remove the Toolkit profile** vérifie la structure du registre et les deux premiers descripteurs de timing par rapport aux profils Toolkit connus, et non l'EDID entier. Il retire un remplacement reconnu et demande un redémarrage du pilote. Pour revenir à 50 Hz, utilisez d'abord **Return to stock 50 Hz**.
 
 Limites honnêtes : le remplacement EDID **persiste après les redémarrages et après la désinstallation** jusqu'à ce qu'il soit supprimé depuis Paramètres → Écran ; retirez-le avant la désinstallation si vous voulez un système entièrement d'origine. Les modes d'affichage relèvent du micrologiciel/pilote et aucun résultat n'est garanti — si la dalle montre des bandes ou du scintillement à 60 Hz, revenez à 50 Hz, retirez le profil, et si l'image semble toujours incorrecte effectuez un arrêt complet (Maj + Arrêter après avoir enregistré votre travail). Voir la liste des limites pour le reste.
 
@@ -439,8 +439,8 @@ max_scheme = "..."
 # 05923c5a-.... = [1, 0]
 # État du profil de fréquence de rafraîchissement, géré par Paramètres → Écran
 # et normalement absent. boot_hz = 60 réapplique une fréquence confirmée au
-# démarrage de Toolkit uniquement — ce n'est jamais un mode de démarrage de
-# Windows.
+# démarrage de Toolkit uniquement — Windows peut aussi mémoriser le dernier
+# mode indépendamment.
 # [display_unlock]
 # installed_family = "factory"
 # confirmed_rates = [60]
