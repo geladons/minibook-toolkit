@@ -3,10 +3,10 @@
 # probe up to 3 times on transient precondition failures, holds a system-
 # awake power request for the duration (auto-released with the process),
 # and keeps the window open with the verdict at the end.
-$repo = "C:\Users\MiniBook\Desktop\Agents_Workspace\powermode-r12"
+$repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
-$exe = ".\target\debug\examples\fan_envelope_qual.exe"
-$logFile = "C:\Users\MiniBook\AppData\Local\Temp\fan-qual-console.log"
+$exe = Join-Path $repo "target\debug\examples\fan_envelope_qual.exe"
+$logFile = Join-Path $env:TEMP "fan-qual-console.log"
 
 if (-not (Test-Path $exe)) {
     Write-Host "PROBE BINARY MISSING: $exe - build it first" -ForegroundColor Red

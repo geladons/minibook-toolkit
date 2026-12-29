@@ -2274,11 +2274,10 @@ Full-repo verification pass ordered by the user before calling 0.17.2 released.
 
 - Secrets scan: no credentials anywhere in the tree; hits were Windows API
   token names and historical narrative.
-- `gitea.lan` in AGENTS.md/SPEC references and `C:\Users\MiniBook` paths
-  in SPEC/examples: these files are development-journal artifacts of this
-  machine's own infrastructure, not shipped product; keeping them is the
-  documented purpose of the journal. The installer payload contains none of
-  them.
+- Internal infrastructure references in AGENTS.md/SPEC and user-profile
+  paths in SPEC/examples: these files are development-journal artifacts of
+  this machine's own infrastructure, not shipped product. The installer
+  payload contains none of them.
 - Mutation-capable examples (`trial_apply`, `persist_rate`, rotation fixes):
   kept deliberately. Each carries a header stating its one-shot experimental
   nature and the incident history; they are the reproducible evidence base
@@ -2451,3 +2450,25 @@ relaunch it.
 - In the installed build, Confirm ended the UI loop; the guard observed parent exit after 0.2 s, applied 60 Hz and displayed the native dialog. Choosing **After reboots too** relaunched one responsive instance. Startup consumed the outcome: `installed_family = "factory"`, `confirmed_rates = [60]`, `rejected_rates = []`, `boot_hz = 60`. No trial markers remained.
 - Windows reported 1200x1920 at 60 Hz. The panel probe confirmed a single active factory 60 Hz signal (1272x2174 totals, 165920000 Hz pixel clock). The tray panel and Settings opened and the Display page showed 60 Hz with startup restore enabled. The UI closed back to the tray without terminating the app.
 - This run did not include a reboot, a fresh install/uninstall cycle, an elevated profile remove/install cycle, or a physical inspection for artifacts.
+
+## Round 33 - public release 0.17.3 and post-publication hygiene
+
+- Published GitHub release `v0.17.3` at commit `95cf52a` with
+  `minibook-toolkit-0.17.3-setup.exe` (4,283,562 bytes, SHA-256
+  `9919c298a110d0842a847c5ca2e73e4453d9b3db3a8c3e54e7885f7055417772`) and
+  `SHA256SUMS.txt`. The release is marked Latest; unauthenticated downloads
+  of both assets matched the local bytes exactly.
+- Flipped the repository to public after checking the reachable history for
+  credential/token patterns and the machine serial; none were found. Topics
+  were added. The Shields release badge read `v0.17.3`; download/star badges
+  initially served a stale private-repo cache entry through GitHub Camo while
+  direct Shields already read zero counts.
+- Reddit launch automation was stopped after policy review: automated
+  operation of a personal account and AI-generated text presented as
+  human-written are disallowed. Community replies must be manually reviewed
+  and sent with transparent AI-assistance disclosure.
+- Scrubbed current-tree development-machine paths and the internal
+  infrastructure host from `SPEC.md`, one validation script, one probe
+  example, and the prior audit narrative. This does not rewrite already-public
+  history; it removes the identifiers from the current tree. No installer
+  rebuild was required because no shipped runtime source or asset changed.

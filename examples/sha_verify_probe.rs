@@ -1,6 +1,9 @@
 fn main() {
-    let path = std::path::Path::new(r"C:\Users\MiniBook\Desktop\Agents_Workspace\driver-candidates\gfx6987.cab");
-    match minibook_toolkit::driverfetch::sha256_file_base64(path) {
+    let Some(path) = std::env::args_os().nth(1).map(std::path::PathBuf::from) else {
+        eprintln!("usage: sha_verify_probe <path-to-gfx6987.cab>");
+        std::process::exit(2);
+    };
+    match minibook_toolkit::driverfetch::sha256_file_base64(&path) {
         Ok(h) => {
             println!("actual  : {h}");
             println!("expected: SfMVCjJbS4WpBkSXytvnu3uwLB5NlcftaPMhGabi0LI=");

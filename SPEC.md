@@ -37,7 +37,7 @@
 - **Язык: Rust** (stable, edition 2021).
 - **Тулчейн на этой машине: `stable-x86_64-pc-windows-gnu`** — Visual Studio
   Build Tools НЕТ и качать нельзя (медленный канал). Проверяй, что все зависимости
-  собираются под gnu. Cargo бинарники: `C:\Users\MiniBook\.cargo\bin\`.
+  собираются под gnu. Cargo бинарники: `%USERPROFILE%\.cargo\bin\`.
 - Tray: crate `tray-icon` (cross-platform, tauri-происхождение).
 - Виджет: `eframe`/`egui` в reactive-режиме (winit ControlFlow::Wait — repaint
   только по событиям, иначе CPU не уснёт). Если сборка под windows-gnu падает
@@ -112,7 +112,7 @@ PROCTHROTTLEMAX 99 (отключает турбо на большинстве In
 - `src/` + `Cargo.toml` (release-профиль: lto, strip, opt-level "z" или "s" —
   баланс скорости/размера обосновать), `Cargo.lock`
 - `README.md` — по стандарту экосистемы: сначала прочитай
-  `http://gitea.lan:3000/geladons/agents/raw/branch/main/readme-standard.md`
+  `http://<internal-host>/geladons/agents/raw/branch/main/readme-standard.md`
   (анонимно доступно) и следуй ему. Скриншоты/описание/установка/сборка/
   конфиг/hooks/roadmap. На английском (публичный репо!) — с русским разделом
   можно, но основной английский.
@@ -125,7 +125,7 @@ PROCTHROTTLEMAX 99 (отключает турбо на большинстве In
 
 ## Окружение разработки
 
-- Рабочая директория: `C:\Users\MiniBook\Desktop\Agents_Workspace\powermode-dev`
+- Рабочая директория: `<workspace>\powermode-dev`
 - Rust тулчейн ставится в фоне прямо сейчас — проверь `rustc --version`;
   если ещё не готов, пиши код и Cargo.toml, компилируй когда встанет.
 - НЕ коммить в репо артефакты сборки (target/ в .gitignore).
