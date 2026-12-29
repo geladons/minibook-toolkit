@@ -2295,3 +2295,31 @@ uptime this is the evidence that the morning artifacting was induced by the
 wrong computed timings (exact family, re-applied in error against the round-16
 record) and not hardware damage: the panel recovered fully once left at the
 factory timing. The exact/cvt families remain forbidden in code.
+
+## Round 29 (2026-12-28, evening) — public-release preparation: README, screenshots, identity scrub
+
+The owner decided the repository goes to GitHub (private first, public after
+his review). Preparations, in order:
+
+- Fresh current-UI screenshots captured from isolated validation instances
+  (safe-mode env pair, in-memory backend, production untouched) using a
+  DPI-aware PrintWindow pipeline: physical-pixel captures of the flyout panel
+  (single-column canonical look, live telemetry visible: battery 91% at
+  10.0 W discharge, fan 3036 rpm), the settings Overview page, the floating
+  widget and the onboarding welcome page. The pre-round-26 historical
+  captures and the round-11 before-polish comparisons were removed from the
+  tree; they remain in git history.
+- README restructured for first impression: hero panel capture up top,
+  status facts (478 tests, installer chain validation), compact scannable
+  feature groups replacing the wall-of-text bullet essays, deep-dive sections
+  preserved below unchanged. All internal file links and screenshot paths
+  verified mechanically after the splice.
+- AGENTS.md decoupled from the private ecosystem navigator: the project
+  rules stand on their own for public readers.
+- Identity scrub across the entire git history before the first public
+  push, per the owner's explicit decision: the self-hosted infrastructure
+  address is masked as a non-resolvable placeholder and the owner's identity
+  is unified to the public geladons name. Content of measurements is
+  untouched — only infrastructure identifiers and authorship metadata.
+  The scrub is deliberately performed BEFORE the first GitHub push so no
+  force-push is ever needed there.
