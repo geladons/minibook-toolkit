@@ -2323,3 +2323,12 @@ his review). Preparations, in order:
   untouched — only infrastructure identifiers and authorship metadata.
   The scrub is deliberately performed BEFORE the first GitHub push so no
   force-push is ever needed there.
+
+Completion verification, same evening: the scrubbed history (all 227 commits)
+was force-synchronized to the self-hosted mirror and pushed to the freshly
+created private GitHub repository geladons/minibook-toolkit. Remote branch
+head verified byte-identical to local (feb75e6). Exhaustive scan of all 879
+rewritten blobs found zero residual infrastructure identifiers; the initial
+commit is now authored by the owner's public identity. The pre-rewrite
+mirror backup is retained on the validation machine until the owner confirms
+the public flip.
