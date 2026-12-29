@@ -2435,3 +2435,10 @@ relaunch it.
 - RTSSHooks64.dll (RivaTuner) was observed injected into the crashed
   process; noted as context, not proven causal, and the phoenix design is
   robust either way because it does not depend on GL surviving anything.
+
+## Round 31 - Phoenix validation on the MiniBook X (0.17.3)
+
+- The stock-mode worker restored 50 Hz and relaunched the app. A guard with a live parent refused to write after 10 seconds. In a separate run, parent exit followed by a rejected 60 Hz write produced an apply-failure outcome consumed at relaunch.
+- The installed override and a regenerated block matched at bytes 54..90 (the exact factory 50/60 Hz timing pair) but differed at 13 other bytes. The registry EDID no longer behaved like the original input. Compare the pair directly instead of regenerating the entire block. The live probe then recognized the profile and enumerated 50 and 60 Hz. All 479 tests passed at this stage.
+- In the real Settings trial, Confirm closed the child viewport only. The guard logged a live parent and aborted without changing the display. Target the root viewport explicitly, with a two-second process-exit fallback after the save attempt.
+- The release build and installer compiled. Setup was interrupted; the installed GUI was updated separately and matched the release SHA-256. The hardware helper was not updated in that step. The app and service responded at 50 Hz. The full installer update, post-fix 60 Hz confirmation, startup pin, reboot and elevated profile remove/install cycle remain unverified on this build.
