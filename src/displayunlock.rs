@@ -409,6 +409,41 @@ fn read_key_value_file(path: &Path) -> Result<std::collections::BTreeMap<String,
     Ok(map)
 }
 
+/// Whether  is exactly the job-file shape the install/remove flow
+/// owns:  with numeric parts. The
+/// phoenix watcher is a CLI-facing process that decides file deletion and
+/// application relaunching from this path — a foreign shape must never
+/// pass, same paranoia as the refresh guard's marker validation.
+pub fn is_job_path_shape(job_path: &Path) -> bool {
+    if job_path.file_name().and_then(|n| n.to_str()) != Some("job.txt") {
+        return false;
+    }
+    let temp = std::env::temp_dir();
+    let Some(dir) = job_path.parent() else {
+        return false;
+    };
+    if dir.parent() != Some(temp.as_path()) {
+        return false;
+    }
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(rest) = name.strip_prefix("mbt-edidop-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let numeric = |part: Option<&str>| {
+        part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    numeric(parts.next()) && numeric(parts.next()) && parts.next().is_none()
+}
+
+/// Public sibling lookup for the phoenix watcher: where the terminal
+/// result file for this job will appear.
+pub fn result_path_for(job_path: &Path) -> PathBuf {
+    result_path_for_job(job_path)
+}
+
 fn result_path_for_job(job_path: &Path) -> PathBuf {
     job_path.with_extension("result")
 }
@@ -464,6 +499,82 @@ pub fn read_result(job_path: &Path) -> Option<HelperResult> {
 pub fn cleanup_job(job_path: &Path) {
     let _ = std::fs::remove_file(job_path);
     let _ = std::fs::remove_file(result_path_for_job(job_path));
+}
+
+/// Scan temp for terminal results of elevated operations that completed
+/// while the application was dead — the normal phoenix case. Yields the
+/// job path and parsed result for every job-shaped directory carrying a
+/// result file.
+pub fn scan_operation_results() -> Vec<(PathBuf, HelperResult)> {
+    let temp = std::env::temp_dir();
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&temp) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let job_path = entry.path().join("job.txt");
+        if !is_job_path_shape(&job_path) {
+            continue;
+        }
+        if let Some(result) = read_result(&job_path) {
+            if result.status == "ok" || result.status == "error" || result.status == "rolled-back" {
+                found.push((job_path, result));
+            }
+        }
+    }
+    found
+}
+
+/// Startup convergence for install/remove operations: apply every
+/// terminal helper result to the config exactly once, then clean the job
+/// directory up. The operation itself is already complete — this is only
+/// the bookkeeping the dead application could not do. Returns true when
+/// the config changed.
+pub fn converge_operation_results(config: &mut crate::config::DisplayUnlockConfig) -> bool {
+    let mut changed = false;
+    for (job_path, result) in scan_operation_results() {
+        let job_text = std::fs::read_to_string(&job_path).unwrap_or_default();
+        let is_apply = job_text.lines().any(|l| l == "operation=apply");
+        match result.status.as_str() {
+            "ok" => {
+                if is_apply {
+                    config.note_installation("factory");
+                    crate::logging::log_line(
+                        "display convergence: override installation completed — factory recorded",
+                    );
+                } else {
+                    config.clear_installation();
+                    crate::logging::log_line(
+                        "display convergence: override removal completed — installation cleared",
+                    );
+                }
+                changed = true;
+            }
+            "rolled-back" => {
+                config.clear_installation();
+                changed = true;
+                crate::logging::log_line(
+                    "display convergence: the safety system rolled the override back",
+                );
+            }
+            _ => {
+                crate::logging::log_line(&format!(
+                    "display convergence: elevated operation failed: {}",
+                    result.detail
+                ));
+            }
+        }
+        // Cleanup mirrors what the live app used to do: job file, result
+        // file, the helper's log, then the empty directory — never a
+        // recursive delete.
+        cleanup_job(&job_path);
+        let _ = std::fs::remove_file(job_path.with_extension("log"));
+        let _ = std::fs::remove_file(job_path.with_file_name("job.log"));
+        if let Some(dir) = job_path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+    changed
 }
 
 // ---------------------------------------------------------------------------
@@ -801,6 +912,12 @@ fn verify_or_rollback(
 /// Expect a brief black flash; that is the driver reload, not a failure.
 #[cfg(windows)]
 fn restart_graphics_adapter(instance: &str) -> Result<String, String> {
+    // Pre-restart settling pause: the phoenix architecture has the parent
+    // application exit before this point, because the adapter bounce is
+    // lethal to any live GL context — round-30 measured exactly that.
+    // Three seconds covers a slow graceful shutdown; the ceremony driver
+    // (whose parent stays alive) pays the same small cost.
+    std::thread::sleep(std::time::Duration::from_secs(3));
     let full_id = format!("PCI\\{}", instance);
     // PowerShell PnpDevice cmdlets rather than pnputil: on this machine
     // pnputil prints usage even for plain /enum-devices (measured) and

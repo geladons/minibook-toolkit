@@ -37,6 +37,17 @@ pub enum Section {
     About,
 }
 
+/// The armed two-click display action. Install and remove are the
+/// elevated override operations; the trial is the guard-orchestrated
+/// 60 Hz experiment. All three close the application — the caution copy
+/// says so, which is why the two-click pattern extends to the trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingDisplayAction {
+    Apply,
+    Remove,
+    Trial,
+}
+
 pub struct SettingsState {
     pub open: bool,
     pub section: Section,
@@ -104,35 +115,12 @@ pub struct SettingsState {
     /// Whether the registry override bytes verify as the toolkit's own
     /// factory pair (stricter than `status.override_present`).
     pub display_factory_active: bool,
-    /// In-progress elevated override operation (apply or remove): the job
-    /// path whose result file is polled once per frame while the helper
-    /// works. The screen may flash black during this — the UI shows the
-    /// working line so the flash never reads as a crash.
-    pub display_op: Option<DisplayOpState>,
-    /// Two-click arming for the UAC operation: the user clicked the named
-    /// action once; the card now shows caution + Cancel/Confirm in its
-    /// place. Cleared whenever the section changes.
-    pub display_pending: Option<crate::displayunlock::OverrideOperation>,
+    /// Two-click arming for the destructive-or-exiting actions: the user
+    /// clicked the named action once; the card now shows caution +
+    /// Cancel/Confirm in its place. Cleared whenever the section changes.
+    pub display_pending: Option<PendingDisplayAction>,
     /// Last elevated-operation failure, kept visible until the next try.
     pub display_op_error: Option<String>,
-    /// Active 60 Hz trial, if any. Drives both the countdown UI and the
-    /// faster repaint cadence the countdown needs.
-    pub display_trial: Option<DisplayTrialState>,
-}
-
-/// Elevated display-unlock operation in flight. The payload is always the
-/// factory family — the only installable profile.
-pub struct DisplayOpState {
-    pub job_path: std::path::PathBuf,
-    pub operation: crate::displayunlock::OverrideOperation,
-    pub started: std::time::Instant,
-}
-
-/// Refresh-rate trial in flight: the guard process is already armed and
-/// counting when this exists. The guard always restores the stock 50 Hz.
-pub struct DisplayTrialState {
-    pub started: std::time::Instant,
-    pub keep_file: std::path::PathBuf,
 }
 
 /// Remove the UI-side elevated job directory after its terminal result:
@@ -171,10 +159,8 @@ impl SettingsState {
             display_signal: None,
             display_eligible: None,
             display_factory_active: false,
-            display_op: None,
             display_pending: None,
             display_op_error: None,
-            display_trial: None,
         }
     }
 
@@ -230,32 +216,9 @@ impl ToolkitApp {
     }
 
     pub fn close_settings(&mut self, ctx: &egui::Context) {
-        // An in-flight helper op is polled only from the display page —
-        // closing would orphan the result. Refuse and keep the window.
-        if self
-            .settings
-            .as_ref()
-            .is_some_and(|state| state.display_op.is_some())
-        {
-            ctx.send_viewport_cmd_to(
-                egui::ViewportId::from_hash_of(SETTINGS_VIEWPORT_ID),
-                egui::ViewportCommand::CancelClose,
-            );
-            return;
-        }
-        // Closing mid-trial is an explicit revert: apply 50 and stand the
-        // guard down when it verifies; if it cannot be proven the guard
-        // keeps its deadline independently, so closing is safe either way.
-        if self
-            .settings
-            .as_ref()
-            .is_some_and(|state| state.display_trial.is_some())
-        {
-            self.revert_display_trial();
-            if let Some(state) = self.settings.as_mut() {
-                state.display_trial = None;
-            }
-        }
+        // Display operations never run in-process anymore — the phoenix
+        // design exits the whole application before they begin — so no
+        // close-time guards exist for them here.
         // A window closing mid-capture must resume global registration —
         // the capture state dies with the window, so the suspended hotkeys
         // would otherwise stay dead for the rest of the session.
@@ -598,9 +561,6 @@ impl ToolkitApp {
             return;
         };
         if state.section == section {
-            return;
-        }
-        if state.display_op.is_some() || state.display_trial.is_some() {
             return;
         }
         state.display_pending = None;
@@ -2960,15 +2920,7 @@ impl ToolkitApp {
     /// a crash inside apply_hz leaves the rollback armed. spawn_guard
     /// itself blocks on the child's readiness token, so "armed" is proven
     /// rather than hoped for.
-    fn start_display_trial(&mut self) {
-        // One guard owns the marker path at a time — never arm a second.
-        if self
-            .settings
-            .as_ref()
-            .is_some_and(|s| s.display_trial.is_some() || s.display_op.is_some())
-        {
-            return;
-        }
+    fn start_display_trial(&mut self, ctx: &egui::Context) {
         // Live re-validation at click time — nothing cached counts here:
         // the 60 mode must enumerate in a FRESH status read.
         let ready = crate::displayctl::require_stock_panel().is_ok()
@@ -2991,29 +2943,51 @@ impl ToolkitApp {
         }
         let keep_file =
             crate::refreshguard::keep_marker_path(crate::refreshguard::next_id());
-        // The countdown clock starts immediately before the spawn — the
-        // handshake plus a slow apply eat trial time, never add it.
-        let started = std::time::Instant::now();
-        if let Err(err) = crate::refreshguard::spawn_guard(50, &keep_file) {
-            if let Some(state) = self.settings.as_mut() {
-                state.display_op_error = Some(err);
+        // The guard is the orchestrator: it applies 60 Hz itself, owns the
+        // native countdown window (which cannot die with this process's GL
+        // context), writes the outcome file and relaunches the toolkit.
+        // Everything after a successful spawn isexit-shaped: this process
+        // must be gone before the mode write it cannot survive.
+        let lang = crate::i18n::lang_code(self.lang);
+        match crate::refreshguard::spawn_guard(50, &keep_file, lang) {
+            Ok(()) => {}
+            Err(err) => {
+                if let Some(state) = self.settings.as_mut() {
+                    state.display_op_error = Some(err);
+                }
+                return;
             }
+        }
+        if let Some(state) = self.settings.as_mut() {
+            state.display_op_error = None;
+        }
+        self.request_exit_reason(ctx, "phoenix exit: 60 Hz trial guard armed");
+    }
+
+    /// Stock recovery outside the trial: the boot pin is cleared BEFORE
+    /// the mode is touched (a pinned restore must never survive a
+    /// deliberate return to stock), then volatile 50 Hz applies and is
+    /// verified — an explicit return to stock ends every convergence.
+    fn return_to_stock_50(&mut self, ctx: &egui::Context) {
+        // The pin dies first, through a checked save: a pinned restore must
+        // never survive a deliberate return to stock, and a config that
+        // cannot persist fails closed before the mode is touched.
+        if self.store.config.display_unlock.boot_hz != 0
+            && !self.save_display_change(|c| c.boot_hz = 0)
+        {
             return;
         }
-        match crate::displayctl::apply_hz(60, false) {
+        // Display-mode writes are potentially lethal to this process's GL
+        // context — the write runs in a detached worker after the app has
+        // exited; the worker then relaunches the toolkit.
+        match crate::phoenix::spawn_display_write_worker(50) {
             Ok(()) => {
                 if let Some(state) = self.settings.as_mut() {
                     state.display_op_error = None;
-                    state.display_trial = Some(DisplayTrialState { started, keep_file });
                 }
+                self.request_exit_reason(ctx, "phoenix exit: return-to-stock worker armed");
             }
             Err(err) => {
-                // The mode never engaged — but only stand the guard down
-                // when 50 Hz is verified live; an unverified readback means
-                // the watchdog stays armed to finish the recovery itself.
-                if crate::displayctl::panel_signal().is_ok_and(|s| s.solo() && s.factory_at(50)) {
-                    let _ = crate::refreshguard::neutralize_guard(&keep_file);
-                }
                 if let Some(state) = self.settings.as_mut() {
                     state.display_op_error = Some(err);
                 }
@@ -3021,123 +2995,16 @@ impl ToolkitApp {
         }
     }
 
-    /// Confirm the trial: "this session" keeps 60 until reboot, "at Toolkit
-    /// startup" additionally pins it for sign-in restore. Re-validates the
-    /// live state at click time — a stale or changed signal is never
-    /// confirmed, and the guard stays armed to finish the revert itself.
-    fn keep_display_trial(&mut self, at_startup: bool) {
-        let Some((keep_file, started)) = self
-            .settings
-            .as_ref()
-            .and_then(|s| s.display_trial.as_ref())
-            .map(|t| (t.keep_file.clone(), t.started))
-        else {
-            return;
-        };
-        let live = crate::displayctl::panel_signal().is_ok_and(|s| s.solo() && s.factory_at(60))
-            && crate::displayunlock::factory_override_active()
-            && started.elapsed() < crate::refreshguard::TRIAL_TIMEOUT;
-        if !live {
-            // No marker written — the guard reverts at its own deadline.
-            if let Some(state) = self.settings.as_mut() {
-                state.display_trial = None;
-                state.display_op_error =
-                    Some(crate::i18n::strings(self.lang).disp_trial_stale.to_owned());
-            }
-            self.refresh_display_status();
-            return;
-        }
-        if let Err(err) = crate::refreshguard::neutralize_guard(&keep_file) {
-            // The guard could not be signalled — it is still armed and the
-            // user must know rather than believe it stood down.
-            if let Some(state) = self.settings.as_mut() {
-                state.display_op_error = Some(err);
-            }
-            return;
-        }
-        if started.elapsed() >= crate::refreshguard::TRIAL_TIMEOUT {
-            // Raced the deadline: the marker was written and the guard will
-            // consume it, but a trial that outlived itself is not confirmed.
-            if let Some(state) = self.settings.as_mut() {
-                state.display_trial = None;
-                state.display_op_error =
-                    Some(crate::i18n::strings(self.lang).disp_trial_stale.to_owned());
-            }
-            self.refresh_display_status();
-            return;
-        }
-        if let Some(state) = self.settings.as_mut() {
-            state.display_trial = None;
-        }
-        self.save_display_change(|c| c.confirm_factory_trial(at_startup));
-        self.refresh_display_status();
-    }
-
-    /// Manual revert: applies 50 Hz and verifies the readback BEFORE
-    /// standing the watchdog down — if the revert cannot be proven the
-    /// guard stays armed and the failure is reported.
-    fn revert_display_trial(&mut self) {
-        let Some(keep_file) = self
-            .settings
-            .as_ref()
-            .and_then(|s| s.display_trial.as_ref())
-            .map(|t| t.keep_file.clone())
-        else {
-            return;
-        };
-        let verified = crate::displayctl::apply_hz(50, false).is_ok()
-            && crate::displayctl::panel_signal().is_ok_and(|s| s.solo() && s.factory_at(50));
-        if !verified {
-            if let Some(state) = self.settings.as_mut() {
-                state.display_op_error =
-                    Some(crate::i18n::strings(self.lang).disp_revert_failed.to_owned());
-            }
-            return;
-        }
-        let _ = crate::refreshguard::neutralize_guard(&keep_file);
-        if let Some(state) = self.settings.as_mut() {
-            state.display_trial = None;
-        }
-        self.save_display_change(|c| c.mark_rejected(60));
-        self.refresh_display_status();
-    }
-
-    /// Stock recovery outside the trial: the boot pin is cleared BEFORE
-    /// the mode is touched (a pinned restore must never survive a
-    /// deliberate return to stock), then volatile 50 Hz applies and is
-    /// verified — an explicit return to stock ends every convergence.
-    fn return_to_stock_50(&mut self) {
-        if self.store.config.display_unlock.boot_hz != 0 {
-            self.save_display_change(|c| c.boot_hz = 0);
-        }
-        let verified = crate::displayctl::apply_hz(50, false).is_ok()
-            && crate::displayctl::panel_signal().is_ok_and(|s| s.solo() && s.factory_at(50));
-        if !verified {
-            if let Some(state) = self.settings.as_mut() {
-                state.display_op_error =
-                    Some(crate::i18n::strings(self.lang).disp_revert_failed.to_owned());
-            }
-            self.refresh_display_status();
-            return;
-        }
-        self.refresh_display_status();
-    }
-
     /// Launch the elevated override operation (one UAC consent) after the
     /// two-click confirm. Any prior pin/installation memory is cleared
     /// first — through a checked save, so a config that cannot persist
     /// fails closed before privilege is ever spent.
-    fn start_display_op(&mut self, operation: crate::displayunlock::OverrideOperation) {
+    fn start_display_op(
+        &mut self,
+        ctx: &egui::Context,
+        operation: crate::displayunlock::OverrideOperation,
+    ) {
         if crate::config::validation_safe_mode() {
-            return;
-        }
-        // One display operation at a time — a trial's guard owns its
-        // marker path, and a second helper would poll wrong.
-        if self
-            .settings
-            .as_ref()
-            .is_some_and(|s| s.display_op.is_some() || s.display_trial.is_some())
-        {
             return;
         }
         if !self.save_display_change(|c| c.clear_installation()) {
@@ -3159,92 +3026,34 @@ impl ToolkitApp {
             }
             return;
         }
-        match crate::displayunlock::launch_elevated_helper(&job_path) {
-            Ok(()) => {
-                if let Some(state) = self.settings.as_mut() {
-                    state.display_pending = None;
-                    state.display_op = Some(DisplayOpState {
-                        job_path,
-                        operation,
-                        started: std::time::Instant::now(),
-                    });
-                    state.display_op_error = None;
-                }
-            }
-            Err(err) => {
-                cleanup_ui_job_dir(&job_path);
-                if let Some(state) = self.settings.as_mut() {
-                    state.display_pending = None;
-                    state.display_op_error = Some(err);
-                }
-            }
-        }
-    }
-
-    /// Frame-driven polling of the elevated helper's terminal result.
-    /// Returns true while an operation is still in flight.
-    fn poll_display_op(&mut self) -> bool {
-        let Some((job_path, started, operation)) = self
-            .settings
-            .as_ref()
-            .and_then(|s| s.display_op.as_ref())
-            .map(|o| (o.job_path.clone(), o.started, o.operation))
-        else {
-            return false;
-        };
-        let terminal = crate::displayunlock::read_result(&job_path)
-            .filter(|r| r.status == "ok" || r.status == "error" || r.status == "rolled-back");
-        if let Some(result) = terminal {
-            let apply_error_label = crate::i18n::strings(self.lang).disp_apply_error;
-            let rolled_back_label = crate::i18n::strings(self.lang).disp_rolled_back;
-            let mut applied = false;
-            let mut removed = false;
-            if let Some(state) = self.settings.as_mut() {
-                state.display_op = None;
-                match result.status.as_str() {
-                    "ok" => {
-                        state.display_op_error = None;
-                        applied = matches!(operation, crate::displayunlock::OverrideOperation::Apply);
-                        removed = !applied;
-                    }
-                    // The safety system concluding the experiment negatively
-                    // is information, not failure — shown as its own message.
-                    "rolled-back" => {
-                        removed = true;
-                        state.display_op_error = Some(rolled_back_label.to_owned())
-                    }
-                    _ => {
-                        state.display_op_error = Some(format!(
-                            "{}: {}",
-                            apply_error_label,
-                            ellipsize_str(&result.detail, 160)
-                        ))
-                    }
-                }
-            }
+        if let Err(err) = crate::displayunlock::launch_elevated_helper(&job_path) {
             cleanup_ui_job_dir(&job_path);
-            if applied {
-                self.save_display_change(|c| c.note_installation("factory"));
-            }
-            if removed {
-                self.save_display_change(|c| c.clear_installation());
-            }
-            self.refresh_display_status();
-            return false;
-        }
-        // The driver restart takes seconds; the UAC prompt itself was
-        // already past when the helper launched. Two minutes of silence
-        // means something wedged — fail honestly rather than spin forever.
-        if started.elapsed() > std::time::Duration::from_secs(120) {
             if let Some(state) = self.settings.as_mut() {
-                state.display_op = None;
-                state.display_op_error =
-                    Some(crate::i18n::strings(self.lang).disp_apply_error.to_owned());
+                state.display_pending = None;
+                state.display_op_error = Some(err);
             }
-            cleanup_ui_job_dir(&job_path);
-            return false;
+            return;
         }
-        true
+        // The driver restart inside the helper kills this process's GL
+        // context — the app exits now and the watcher relaunches it after
+        // the helper reaches its terminal state. A watcher that cannot
+        // spawn means no relaunch path: stay alive and say so honestly.
+        if let Err(err) = crate::phoenix::spawn_watcher(&job_path) {
+            if let Some(state) = self.settings.as_mut() {
+                state.display_pending = None;
+                state.display_op_error = Some(format!(
+                    "{} — {}",
+                    err,
+                    crate::i18n::strings(self.lang).disp_reopen_note
+                ));
+            }
+            return;
+        }
+        if let Some(state) = self.settings.as_mut() {
+            state.display_pending = None;
+            state.display_op_error = None;
+        }
+        self.request_exit_reason(ctx, "phoenix exit: elevated display helper launched");
     }
 
     fn render_settings_display(&mut self, ui: &mut egui::Ui) {
@@ -3263,102 +3072,10 @@ impl ToolkitApp {
             self.refresh_display_status();
         }
 
-        // Elevated operation polling rides the section's frames.
-        let op_in_flight = self.poll_display_op();
-        if op_in_flight {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(300));
-        }
-
-        let trial_active = self
-            .settings
-            .as_ref()
-            .map(|s| s.display_trial.is_some())
-            .unwrap_or(false);
         let op_error = self
             .settings
             .as_ref()
             .and_then(|s| s.display_op_error.clone());
-
-        // --- trial card: the safety-critical surface, rendered first ----
-        if trial_active {
-            // Fast cadence for the countdown.
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(100));
-            let elapsed = self
-                .settings
-                .as_ref()
-                .and_then(|s| s.display_trial.as_ref())
-                .map(|t| t.started.elapsed())
-                .unwrap_or_default();
-            let timeout = crate::refreshguard::TRIAL_TIMEOUT;
-            if elapsed >= timeout {
-                // The guard has reverted or is reverting independently —
-                // the app only tidies its own state. No config mark: an
-                // expired trial is neither confirmation nor rejection.
-                if let Some(state) = self.settings.as_mut() {
-                    state.display_trial = None;
-                }
-                // Verify rather than claim: if the panel is still on the
-                // experimental rate, attempt the explicit revert now —
-                // apply_hz is topology-gated either way.
-                if crate::displayctl::panel_signal().is_ok_and(|s| s.solo() && s.hz == 60) {
-                    let recovered = crate::displayctl::apply_hz(50, false).is_ok()
-                        && crate::displayctl::panel_signal()
-                            .is_ok_and(|s| s.solo() && s.factory_at(50));
-                    if !recovered {
-                        if let Some(state) = self.settings.as_mut() {
-                            state.display_op_error = Some(
-                                crate::i18n::strings(self.lang).disp_revert_failed.to_owned(),
-                            );
-                        }
-                    }
-                }
-                self.refresh_display_status();
-            } else {
-                let remaining = timeout - elapsed;
-                let secs = remaining.as_secs() + 1;
-                settings_card_accent(ui, Some(theme::ui_accent()), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("60 Hz — {}", strings.disp_trial_question))
-                            .color(theme::text_primary())
-                            .strong(),
-                    );
-                    ui.add_space(6.0);
-                    let fraction = remaining.as_secs_f32() / timeout.as_secs_f32();
-                    let bar = egui::ProgressBar::new(fraction)
-                        .fill(theme::ui_accent())
-                        .text(strings.disp_countdown.replace("{s}", &secs.to_string()));
-                    ui.add(bar);
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        // Revert is first: it is the action that must be
-                        // reachable while artifacts may be on screen.
-                        if ui.button(strings.disp_revert_50).clicked() {
-                            self.revert_display_trial();
-                        }
-                        if ui.button(strings.disp_keep_session).clicked() {
-                            self.keep_display_trial(false);
-                        }
-                        if ui.button(strings.disp_keep_startup).clicked() {
-                            self.keep_display_trial(true);
-                        }
-                    });
-                    if let Some(err) = &op_error {
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(ellipsize_str(err, 200))
-                                .color(Color32::from_rgb(235, 170, 90))
-                                .small(),
-                        );
-                    }
-                });
-                // While a trial is live nothing else on this page is
-                // interactive — the watchdog owns the clock.
-                return;
-            }
-        }
-
         // --- signal status card -----------------------------------------
         let signal = self
             .settings
@@ -3503,13 +3220,6 @@ impl ToolkitApp {
             });
         }
 
-        if op_in_flight {
-            settings_card(ui, |ui| {
-                caption(ui, strings.disp_working);
-            });
-            return;
-        }
-
         let writes_allowed = !crate::config::validation_safe_mode();
         let boot_hz = self.store.config.display_unlock.boot_hz;
         let confirmed_60 = self.store.config.display_unlock.is_confirmed(60);
@@ -3559,12 +3269,9 @@ impl ToolkitApp {
             if let Some(op) = pending {
                 ui.label(
                     egui::RichText::new(match op {
-                        crate::displayunlock::OverrideOperation::Apply => {
-                            strings.disp_install_caution
-                        }
-                        crate::displayunlock::OverrideOperation::Remove => {
-                            strings.disp_remove_caution
-                        }
+                        PendingDisplayAction::Apply => strings.disp_install_caution,
+                        PendingDisplayAction::Remove => strings.disp_remove_caution,
+                        PendingDisplayAction::Trial => strings.disp_trial_caution,
                     })
                     .size(11.0)
                     .color(Color32::from_rgb(235, 170, 90)),
@@ -3577,7 +3284,18 @@ impl ToolkitApp {
                         }
                     }
                     if ui.button(strings.disp_confirm).clicked() {
-                        self.start_display_op(op);
+                        let ctx = ui.ctx().clone();
+                        match op {
+                            PendingDisplayAction::Apply => self.start_display_op(
+                                &ctx,
+                                crate::displayunlock::OverrideOperation::Apply,
+                            ),
+                            PendingDisplayAction::Remove => self.start_display_op(
+                                &ctx,
+                                crate::displayunlock::OverrideOperation::Remove,
+                            ),
+                            PendingDisplayAction::Trial => self.start_display_trial(&ctx),
+                        }
                     }
                 });
                 return;
@@ -3620,8 +3338,7 @@ impl ToolkitApp {
                         .clicked()
                     {
                         if let Some(state) = self.settings.as_mut() {
-                            state.display_pending =
-                                Some(crate::displayunlock::OverrideOperation::Apply);
+                            state.display_pending = Some(PendingDisplayAction::Apply);
                         }
                     }
                 } else {
@@ -3629,7 +3346,9 @@ impl ToolkitApp {
                         .add_enabled(can_trial, egui::Button::new(strings.disp_trial_button))
                         .clicked()
                     {
-                        self.start_display_trial();
+                        if let Some(state) = self.settings.as_mut() {
+                            state.display_pending = Some(PendingDisplayAction::Trial);
+                        }
                     }
                     ui.label(
                         egui::RichText::new(strings.disp_experimental_badge)
@@ -3641,8 +3360,7 @@ impl ToolkitApp {
                         .clicked()
                     {
                         if let Some(state) = self.settings.as_mut() {
-                            state.display_pending =
-                                Some(crate::displayunlock::OverrideOperation::Remove);
+                            state.display_pending = Some(PendingDisplayAction::Remove);
                         }
                     }
                 }
@@ -3732,7 +3450,8 @@ impl ToolkitApp {
                 .add_enabled(can_return_50, egui::Button::new(strings.disp_return_50))
                 .clicked()
             {
-                self.return_to_stock_50();
+                let ctx = ui.ctx().clone();
+                self.return_to_stock_50(&ctx);
             }
         });
     }

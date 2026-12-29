@@ -41,6 +41,16 @@ fn main() -> eframe::Result<()> {
             std::path::Path::new(&args[2]),
         ));
     }
+    // Phoenix workers: the install/remove watcher that relaunches the app
+    // after the elevated helper finishes, and the display-write worker that
+    // performs recovery mode writes the GL process cannot survive. Same
+    // short-lived detached shape as every worker above.
+    if args.len() >= 2 && args[1] == minibook_toolkit::phoenix::watcher_cli_arg() {
+        std::process::exit(minibook_toolkit::phoenix::run_watcher_cli(&args));
+    }
+    if args.len() >= 2 && args[1] == minibook_toolkit::phoenix::display_write_cli_arg() {
+        std::process::exit(minibook_toolkit::phoenix::run_display_write_cli(&args));
+    }
 
     // Validation-ceremony driver: write job + launch + poll in-process so
     // the elevated helper path resolves to this binary by construction.
@@ -75,6 +85,39 @@ fn main() -> eframe::Result<()> {
             }
         };
         std::process::exit(minibook_toolkit::displayunlock::ceremony_cli(op, &family_wire));
+    }
+
+    // Single-instance gate. The phoenix design relaunches the application
+    // after display operations, so a user double-click during the relaunch
+    // window — or the watcher and a manual start racing — must collapse to
+    // one instance rather than two competing toolkits. Validation safe mode
+    // skips the gate entirely: validation instances run beside production
+    // by design. The mutex handle is intentionally leaked — held until the
+    // process dies, released by the kernel.
+    #[cfg(windows)]
+    if !minibook_toolkit::config::validation_safe_mode() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::CreateMutexW;
+        let name: Vec<u16> = "MiniBookToolkit-SingleInstance-v1\0"
+            .encode_utf16()
+            .collect();
+        unsafe {
+            if let Ok(handle) = CreateMutexW(
+                None,
+                false,
+                windows::core::PCWSTR(name.as_ptr()),
+            ) {
+                // ERROR_ALREADY_EXISTS (183): another instance holds it.
+                if windows::Win32::Foundation::GetLastError().0 == 183 {
+                    let _ = CloseHandle(handle);
+                    std::process::exit(0);
+                }
+                // HANDLE in the windows crate has no Drop — simply never
+                // closing it keeps the mutex held until process death.
+            }
+            // A mutex API failure fails open: the degraded old behavior of
+            // possible double instances beats a toolkit that cannot start.
+        }
     }
 
     // Round-11 rebrand migration is the very first filesystem touch of the
@@ -115,6 +158,41 @@ fn main() -> eframe::Result<()> {
         minibook_toolkit::logging::log_line(
             "validation safe mode: autostart reconciliation and legacy sweep skipped",
         );
+    }
+
+    // Display-operation convergence: the phoenix design means trials and
+    // install/remove operations complete while this process is dead, so
+    // their outcomes land here at the next start. Consumed exactly once —
+    // the files are single-use — and before the boot restore so a freshly
+    // confirmed pin is honored in the same launch.
+    if !validation_safe_mode {
+        let mut converged = minibook_toolkit::refreshguard::converge_trial_outcomes(
+            &mut store.config.display_unlock,
+        );
+        converged |= minibook_toolkit::displayunlock::converge_operation_results(
+            &mut store.config.display_unlock,
+        );
+        if converged {
+            if let Err(err) = store.save() {
+                minibook_toolkit::logging::log_line(&format!(
+                    "config save after display convergence failed: {err}"
+                ));
+            }
+        }
+    }
+
+    // Boot convergence for a pinned 60 Hz — BEFORE eframe creates the GL
+    // context. The round-30 incident established that display-mode writes
+    // can kill the Intel GL driver inside the writing process; writing
+    // here means no GL surface exists yet, so there is nothing to kill.
+    // One synchronous conditional restore, no retry: it either applies
+    // immediately or logs why it abstained.
+    if !validation_safe_mode && store.config.display_unlock.boot_rate() == Some(60) {
+        if let Err(err) = minibook_toolkit::displayctl::restore_confirmed_rate() {
+            minibook_toolkit::logging::log_line(&format!(
+                "display: skipped startup restore: {err}"
+            ));
+        }
     }
 
     let backend_result = create_backend(&mut store.config).map_err(|err| err.to_string());

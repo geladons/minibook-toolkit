@@ -21,6 +21,15 @@ pub enum Lang {
     En,
 }
 
+/// The two-letter code the detached guard/worker processes take on their
+/// command line — the wire form of the resolved language.
+pub fn lang_code(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Ru => "ru",
+        Lang::En => "en",
+    }
+}
+
 /// Resolve the effective language from config + OS. Pure function except for
 /// the documented OS-locale read on Windows in Auto mode.
 pub fn resolve(configured: Language) -> Lang {
@@ -237,6 +246,7 @@ pub struct Strings {
     pub disp_install: &'static str,
     pub disp_remove: &'static str,
     pub disp_install_caution: &'static str,
+    pub disp_trial_caution: &'static str,
     pub disp_remove_caution: &'static str,
     pub disp_confirm: &'static str,
     pub disp_cancel: &'static str,
@@ -246,6 +256,8 @@ pub struct Strings {
     pub disp_keep_session: &'static str,
     pub disp_keep_startup: &'static str,
     pub disp_countdown: &'static str,
+    pub disp_guard_title: &'static str,
+    pub disp_reopen_note: &'static str,
     pub disp_trial_stale: &'static str,
     pub disp_revert_failed: &'static str,
     pub disp_experimental_badge: &'static str,
@@ -979,8 +991,9 @@ pub const EN: Strings = Strings {
     disp_restart_note: "Installing and removing restart the graphics driver: every screen goes dark for a few seconds. Save your work first.",
     disp_install: "Install the 60 Hz profile",
     disp_remove: "Remove the Toolkit profile",
-    disp_install_caution: "Installing writes the profile and restarts the graphics driver — every screen will blink.",
-    disp_remove_caution: "Removal restarts the graphics driver and affects every connected screen.",
+    disp_install_caution: "Installing writes the profile and restarts the graphics driver — every screen will blink. The toolkit closes for this and reopens by itself.",
+    disp_trial_caution: "The toolkit closes, the rate switches and a small countdown window appears — answer it within 15 seconds or 50 Hz returns. The toolkit reopens by itself.",
+    disp_remove_caution: "Removal restarts the graphics driver and affects every connected screen. The toolkit closes for this and reopens by itself.",
     disp_confirm: "Confirm",
     disp_cancel: "Cancel",
     disp_trial_button: "Try 60 Hz",
@@ -989,6 +1002,8 @@ pub const EN: Strings = Strings {
     disp_keep_session: "This session",
     disp_keep_startup: "At Toolkit startup",
     disp_countdown: "reverts automatically in {s} s",
+    disp_guard_title: "MiniBook Toolkit — 60 Hz trial",
+    disp_reopen_note: "the operation is running — close and reopen the toolkit in a minute",
     disp_trial_stale: "The trial already ended or the signal changed — it cannot be confirmed.",
     disp_revert_failed: "Could not return to 50 Hz — check the screen and try again.",
     disp_experimental_badge: "experimental",
@@ -1521,8 +1536,9 @@ pub const RU: Strings = Strings {
     disp_restart_note: "Установка и удаление перезапускают графический драйвер: все экраны погаснут на несколько секунд. Сначала сохраните работу.",
     disp_install: "Установить профиль 60 Гц",
     disp_remove: "Удалить профиль Toolkit",
-    disp_install_caution: "Установка запишет профиль и перезапустит графический драйвер — все экраны мигнут.",
-    disp_remove_caution: "Удаление перезапускает графический драйвер и затрагивает все экраны.",
+    disp_install_caution: "Установка запишет профиль и перезапустит графический драйвер — все экраны мигнут. Тулкит на это время закроется и откроется сам.",
+    disp_trial_caution: "Тулкит закроется, частота переключится и появится маленькое окно с обратным отсчётом — ответьте в нём за 15 секунд, иначе вернётся 50 Гц. Тулкит откроется сам.",
+    disp_remove_caution: "Удаление перезапускает графический драйвер и затрагивает все экраны. Тулкит на это время закроется и откроется сам.",
     disp_confirm: "Подтвердить",
     disp_cancel: "Отмена",
     disp_trial_button: "Проба 60 Гц",
@@ -1531,6 +1547,8 @@ pub const RU: Strings = Strings {
     disp_keep_session: "До перезагрузки",
     disp_keep_startup: "При запуске Toolkit",
     disp_countdown: "автооткат через {s} с",
+    disp_guard_title: "MiniBook Toolkit — проба 60 Гц",
+    disp_reopen_note: "операция выполняется — закройте и откройте тулкит через минуту",
     disp_trial_stale: "Проба уже завершилась или сигнал изменился — подтверждение невозможно.",
     disp_revert_failed: "Не удалось вернуть 50 Гц — проверьте экран и повторите попытку.",
     disp_experimental_badge: "экспериментальная",

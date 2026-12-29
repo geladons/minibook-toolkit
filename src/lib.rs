@@ -11,6 +11,8 @@ pub mod chuwiportal;
 pub mod gfxhealth;
 pub mod edidgen;
 pub mod displayctl;
+pub mod guardui;
+pub mod phoenix;
 pub mod refreshguard;
 pub mod displayunlock;
 pub mod displayguard;

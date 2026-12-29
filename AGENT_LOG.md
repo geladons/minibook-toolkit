@@ -2332,3 +2332,106 @@ rewritten blobs found zero residual infrastructure identifiers; the initial
 commit is now authored by the owner's public identity. The pre-rewrite
 mirror backup is retained on the validation machine until the owner confirms
 the public flip.
+
+## Round 30 (2026-12-28, late night — 2026-12-29) — the GL-death incident and the phoenix rebuild
+
+### The incident
+
+First real-user run of the 60 Hz trial on the owner's machine: the user
+clicked the trial, the screen flashed, 60 Hz engaged — and the toolkit
+froze completely. The panel itself was healthy (zero artifacts, confirmed
+visually and by WMI: Intel UHD Graphics reporting CurrentRefreshRate=60 at
+1200x1920). The tray menu still responded to right-clicks (the native
+message loop lived), but selecting a mode crashed the process outright.
+
+### Crash forensics
+
+Two kernel dumps in `C:\Users\<dev-user>\AppData\Local\CrashDumps` were
+analyzed with a ctypes-based minidump parser (crashpad-style MINIDUMP
+format, modules + thread contexts extracted without external tools):
+
+- `minibook-toolkit.exe.1092.dmp` (night of the incident): exception
+  0xc0000005 ACCESS_VIOLATION, read of address 0x8, faulting IP inside
+  `igxelpicd64.dll+0x35d81e` — the Intel OpenGL ICD — on a worker thread,
+  not the main one.
+- `minibook-toolkit.exe.17888.dmp` (two days earlier, during validation):
+  the same signature — AV read 0x8 inside igxelpicd64.dll. The defect had
+  fired before; validation days simply never connected it to display work.
+
+Root cause: eframe renders through the glow/OpenGL backend with no
+device-loss recovery. Display operations — adapter restarts (the EDID
+override install) and, as the evidence chain established, bare mode
+switches on this driver — tear down Intel driver state inside every
+process holding GL resources. egui rendering dies silently while the
+native tray message loop survives, and subsequent GL calls crash inside
+the ICD on worker threads. No in-process care can fix this: once the
+driver state is gone, the process holding GL resources is doomed.
+
+### Evidence chain for the mode-switch lethality
+
+The night of the incident the elevated install did NOT run (proven
+negative: the helper's job directory with proof-of-life log would have
+survived in temp, because the frozen app could never execute its cleanup;
+no such directory existed). Therefore the freeze was caused by the trial
+path alone — a bare `ChangeDisplaySettingsEx` mode write. Additionally the
+guard never reverted at its 15-second deadline: the revert chain was
+defeated by topology gates (the solo-panel check inside both the guard's
+revert decision and `apply_hz` itself — a spacedesk virtual display
+adapter exists on this machine). Windows meanwhile persisted the
+volatile 60 Hz mode in its display database, so it became the boot mode.
+
+### Validation fact (positive)
+
+The morning after: the machine cold-booted into 60 Hz with zero artifacts —
+the panel hardware is proven stable at the overclocked rate across a full
+boot cycle. The defect is purely the application's GL death, never the
+panel.
+
+### The phoenix rebuild
+
+Architecture: the application exits before every display operation that
+can kill it, and independent non-GL workers complete the operation and
+relaunch it.
+
+- Trial flow: the refresh guard became the orchestrator. Spawned before
+  any modeset (readiness-token handshake, so "armed" is proven), it waits
+  for the parent to die, applies 60 Hz ITSELF, and shows a native Win32
+  countdown dialog — pure user32/GDI in `src/guardui.rs`, the same
+  machinery the Windows shell is built on, which demonstrably survives
+  mode switches because the desktop never disappears either. The dialog
+  handles keep-session / keep-startup / revert / timeout, writes a
+  single-use outcome file and relaunches the application. The egui app
+  never touches display-mode writes at all.
+- Install/remove flow: the app writes the job, launches the elevated
+  helper, spawns the phoenix watcher and exits; the watcher polls for the
+  helper's terminal result (with UAC-cancel fast detection via the
+  helper's proof-of-life log) and relaunches the app. The helper pauses
+  three seconds before the adapter restart so the parent is fully gone.
+- Revert permissiveness: 50 Hz recovery writes are no longer blocked by
+  solo-panel or extended-desktop gates anywhere — recovery must always be
+  possible; strict topology gates remain for the experimental 60 Hz write.
+- Startup convergence: outcome files (trial verdicts) and terminal helper
+  results (install/remove bookkeeping) are consumed exactly once at the
+  next application start — confirm/reject marks, boot pin, installation
+  records — then deleted.
+- Boot restore of a pinned 60 Hz moved out of `ToolkitApp::new` into
+  `main()` before `eframe::run_native`: the write happens before any GL
+  context exists in the process, so there is nothing to kill.
+- Single-instance named mutex (`MiniBookToolkit-SingleInstance-v1`):
+  phoenix relaunches racing manual starts collapse to one instance.
+  Validation safe mode skips the gate by design.
+- The in-app trial countdown UI, in-process helper polling and all
+  close/navigation interlocks for display operations were removed —
+  operations no longer exist inside the application process.
+
+### Design notes
+
+- The guard's revert is unconditional (it owns the write, so no re-proving
+  the experimental state is live), and the recovery direction is
+  topology-independent: a display attaching mid-trial must never defeat
+  the rollback — the exact hole that defeated the round-29 guard.
+- A dialog that cannot be created falls back to the timeout branch — the
+  safe direction is always the default.
+- RTSSHooks64.dll (RivaTuner) was observed injected into the crashed
+  process; noted as context, not proven causal, and the phoenix design is
+  robust either way because it does not depend on GL surviving anything.

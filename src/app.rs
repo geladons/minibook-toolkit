@@ -678,17 +678,9 @@ impl ToolkitApp {
             cc.egui_ctx.clone(),
         );
 
-        // Boot convergence for a pinned 60 Hz: one synchronous
-        // conditional restore, taken only when the config's full
-        // eligibility chain still holds and the live machine still looks
-        // like the approved installation. No spawn, no retry — the restore
-        // either applies immediately or logs why it abstained.
-        if !validation_safe_mode() && store.config.display_unlock.boot_rate() == Some(60) {
-            if let Err(err) = crate::displayctl::restore_confirmed_rate() {
-                crate::logging::log_line(&format!("display: skipped startup restore: {err}"));
-            }
-        }
-
+        // Boot convergence for a pinned 60 Hz lives in main.rs, BEFORE
+        // eframe creates this process's GL context — a display-mode write
+        // with live GL surfaces is precisely the round-30 fatality.
         // Global hotkeys (round 10): registration thread with the initial
         // effective binding set. Empty-by-default config means zero keys are
         // captured out of the box; rebinding flows through the handle on
@@ -4152,7 +4144,15 @@ impl ToolkitApp {
     }
 
     fn request_exit(&mut self, ctx: &egui::Context) {
-        crate::logging::log_line("exit requested from tray menu");
+        self.request_exit_reason(ctx, "exit requested from tray menu");
+    }
+
+    /// Graceful shutdown with an explicit log reason. The display-unlock
+    /// phoenix flow depends on this being a clean exit: every display-mode
+    /// write or driver restart happens only after this process — and its
+    /// OpenGL context — is fully gone.
+    pub(crate) fn request_exit_reason(&mut self, ctx: &egui::Context, reason: &str) {
+        crate::logging::log_line(reason);
         self.flush_pending_widget_position();
         self.save_config();
         self.exit_requested = true;
