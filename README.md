@@ -4,63 +4,69 @@
 [![Platform: Windows · Linux](https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-lightgrey.svg)](#status)
 [![Rust: edition 2021](https://img.shields.io/badge/rust-edition%202021-orange.svg)](#stack)
 
-A lightweight, user-level Windows and Linux tray utility built for the **CHUWI MiniBook X** — power modes, sleep-drain forensics, display and hardware care — that also works on other PCs as a general **Eco** / **Normal** / **Max** power-mode switcher.
+**The control center the CHUWI MiniBook X never shipped with — power modes, sleep-drain forensics, fan and battery telemetry, display care — in one tiny driverless tray app. It also works on any Windows PC as a fast Eco / Normal / Max power-mode switcher.**
+
+<p><img src="docs/screenshots/panel.png" height="540" alt="Flyout panel: mode cards, quick system controls, live battery/CPU/fan telemetry"></p>
 
 ## Status
 
-Clean-room implementation (`0.17.2`). Windows is the primary tested platform; the Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not been run on physical Linux hardware in this workspace.
+Clean-room implementation, `0.17.2`, MIT-licensed, no third-party product code or assets. Windows is the primary tested platform — developed and validated on a real CHUWI MiniBook X (Intel U300) daily driver, with every externally observable measurement recorded in [`AGENT_LOG.md`](AGENT_LOG.md). The Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not yet run on physical Linux hardware. **478 automated tests pass on the release commit**, and the installer chain was verified empirically: silent install, update-over-running and uninstall with complete cleanup.
 
 ## Screenshots
 
-The one-shot first-run wizard introduces the product honestly, scans the machine read-only, and offers only explicit next actions:
+The flyout panel anchors to the tray edge through the documented `Shell_NotifyIconGetRect` — left-click the icon. Live telemetry (battery watts, CPU, fan rpm) updates only while the panel is visible; on short, wide displays the panel reflows into two columns at the current Windows text scale:
+
+<table>
+<tr>
+<td><img src="docs/screenshots/widget.png" alt="Floating widget"></td>
+<td><img src="docs/screenshots/settings-overview.png" alt="Settings overview with live machine status" width="510"></td>
+</tr>
+<tr>
+<td align="center"><em>The frameless floating widget: three mode buttons, compact live row, Agent / Screen / Display-off chips.</em></td>
+<td align="center"><em>Settings → Overview: live machine status, autostart, language — one window for everything, no TOML editing required.</em></td>
+</tr>
+</table>
 
 ![first-run wizard](docs/screenshots/onboarding.png)
 
-The flyout panel (left-click the tray icon) and the optional floating widget, with aligned live telemetry and the same mode-card interaction language:
-
-![flyout panel](docs/screenshots/panel.png)
-![floating widget](docs/screenshots/widget.png)
-
-The settings window — power button and lid close actions with independent plugged-in/battery branches, and the display-item customization:
-
-![power button and lid settings](docs/screenshots/settings-powerbutton.png)
-![panel and widget settings](docs/screenshots/settings-panelwidget.png)
-
-The round-11 before-polish captures are preserved beside these files as `*-before.png` for review comparison. The screenshots above are **historical** (pre-round-26 UI): the settings window's rail, Overview and Display pages and the panel's sleep card have been reworked since — the text below describes the current UI.
+*Genuinely fresh installs get a one-shot first-run wizard: an honest read-only machine scan, no hidden enablement, skippable at any time. It never reappears after completion — and never shows on upgraded installations.*
 
 ## What it does
 
-- Shows a mode-colored icon in the system tray:
-  - green leaf: Eco,
-  - blue balanced strokes: Normal,
-  - orange lightning bolt: Max.
-- **Left-clicking the tray icon opens a flyout panel** anchored to the tray edge (EarTrumpet-style, positioned through the documented `Shell_NotifyIconGetRect`): three mode cards with the effective state highlighted, a live battery + CPU status line (updated at most 1–2 Hz and only while the panel is visible), quick switches for Agent mode and Keep screen on, and buttons for Settings, Widget and Display off. The panel closes on focus loss, Escape or a repeated tray click. **Right-clicking keeps the classic menu** as the power-user fallback — and as the fully screen-reader-accessible path, because Windows renders native menus accessibly by itself. On short, wide displays the flyout moves controls and telemetry into two columns at the current Windows text scale. On smaller work areas, overflow scrolls. Settings and first run also fit the usable desktop.
-- The live status line can show **battery percent, charge/discharge power in watts, remaining-runtime estimate, CPU load and CPU frequency** — every item individually toggleable in settings (Panel and widget → "Shown in panel and widget"), so users disable clutter, not features. The watts reading is the battery firmware's own estimate (documented `SYSTEM_BATTERY_STATE.Rate`), displayed with honest sign handling and hidden entirely when the firmware reports nothing — see the measurement caveats in the limitations section.
-- Tracks the machine honestly: an external power-scheme change (another tool, Windows itself) is detected within about two seconds through the documented registry notification on the power-schemes key, and every surface shows the *effective* state — effective overlay plus energy-saver engagement — not merely the last click.
-- Switches power mode in one click; latency-sensitive Windows power calls run in-process and off the UI thread.
-- Offers two independent, persistent power toggles in the tray menu, in the panel and in the widget's compact second row:
-  - **Agent mode** — the system never sleeps: neither on idle nor when the laptop lid is closed. GUI applications and agents keep working; the display is still allowed to power off, which is a power-saving feature, not a bug.
-  - **Keep screen on** — the display never powers down on idle. No persistent system settings are written for this toggle at all.
-- **Turn off display now** menu item, panel button and widget chip: blanks the monitor immediately while everything keeps running.
-- A full **settings window** (no TOML editing required): autostart, language, per-mode energy-saver and brightness preferences, power-button and lid-close actions, the Sleep/Battery guardian and remediation surface, agent/display toggles, widget options and the display-item customization, ThrottleStop companion status, a hooks editor and the about box. Changes apply instantly and are written to the config; hand-editing the TOML alongside is supported — the file is watched and re-read live.
-- **English and Russian UI** with automatic system-locale detection and a manual override in settings. Cyrillic renders through the system Segoe UI font, which is already on every Windows machine.
-- Manages the Windows **power button action** — Do nothing, Display off, Sleep, Hibernate, Shut down, or System default — with independent plugged-in/battery branches, mirroring Windows' own power-options granularity, and the same capture-originals-first crash-safety choreography as agent mode.
-- Manages the Windows **lid close action** the same way (per-branch, minus Display off — powercfg rejects that index for the lid, measured on Windows 11 26H2), plus **custom lid-close behaviors** Windows cannot do at all: cycle power modes, switch to a chosen mode, run a user command, or turn the display off — implemented on the documented `GUID_LIDSWITCH_STATE_CHANGE` notification while the app is running.
-- Adds a detection-driven **Sleep/Battery Guardian**: append-only sleep-drain forensics, optional wake-timer escalation from long sleep into hibernation, honest capability-aware remediation with exact rollback, and detailed `powercfg` report generation. It uses sleep-state capabilities rather than laptop-model hardcoding.
-- Optionally configures an existing **ThrottleStop** installation for invisible start. ThrottleStop is never downloaded or bundled; the configuration of the user's own install requires one consented UAC elevation per run.
-- Provides an optional frameless floating widget with three mode buttons. It can be dragged by any point of its background plate, hidden with its close button or a double-click, and remembers its position in the TOML config. The widget does not consume a taskbar slot and uses normal window z-order by default; `widget_always_on_top` is available for users who explicitly want it above other windows. The widget's controls are exposed to screen readers through accesskit (measured UIA tree: window plus all buttons).
-- Can start with the operating system at user level:
-  - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
-  - Linux: XDG autostart `.desktop` file.
-- Works with zero configuration. A TOML file is created for users who want hooks or explicit settings.
-- A one-shot **first-run onboarding wizard** welcomes genuinely fresh installs, scans the machine live, explains hardware support and sleep-model findings without pretending certainty, and points the user at the relevant settings. It is skippable, never reappears after completion or skip, and can be reopened deliberately from Settings → About. Upgraded power-mode installations do not see it as a fake "first run".
-- **Per-app power automation** (opt-in, off by default): user-defined rules map the foreground application's executable name to a power mode — "game.exe in front → Max". The contract is deliberately strict and spelled out in the settings text itself: automation acts only through explicit rules (never guesses), acts on foreground *transitions* only (never re-asserts in between), any manual mode choice wins instantly and holds until the foreground genuinely changes again, and the previous mode is restored when the rule's application leaves the foreground — unless the user changed modes in between, in which case nothing is ever clobbered. The panel and settings show *why* the machine runs the current mode ("rule: game.exe" / "restored" / live automaton state). Detection is a lightweight foreground monitor running only while the feature is enabled; unreadable foregrounds (UAC prompts, secure desktops) are transparent rather than mode-flapping.
-- **Global hotkeys** for mode switching, display-off, fan-override cycling and opening the panel: capture-based recording in settings, per-binding conflict detection against both internal duplicates and combos owned by other applications. Every binding defaults empty — no key is captured until the user binds one.
-- **Quick system controls in the panel**: WiFi/Bluetooth radio toggles, brightness and volume sliders — each row appears only when the capability actually exists on the machine, with write verification and honest error surfaces.
-- An experimental **60 Hz display profile** for the MiniBook X U300 uses factory geometry and a 15-second trial. Only the 50 Hz baseline is saved to Windows. Restoring 60 Hz at Toolkit startup is optional. Rate changes require the internal panel to be the only active display; removal of a recognized profile is also available with an external monitor.
-- **Driver hub**: a device-health scan with problem-code explanations and an exportable report for forum help posts.
-- **Graphics driver health** (devices page): panel-risk assessment for firmware-driven panel machines, Windows-Update driver-replacement protection state, and two verified download channels — the Microsoft Update Catalog (SHA-256 published payloads) and the machine's factory driver package through the vendor's own support portal resolved by the device serial. Downloads are verified before they ever reach an install decision; installation itself remains a separate, explicitly consented step.
-- Generates all icons procedurally; there are no third-party image assets.
+**Power control — no driver, no service, no admin rights**
+
+- **Three power modes — Eco / Normal / Max** — one click from the tray flyout, the floating widget, hotkeys or the classic menu. Both the legacy power scheme *and* the Windows 11 power-mode overlay switch together; latency-sensitive calls run in-process off the UI thread.
+- **Honest effective state.** An external power-scheme change (Windows itself, another tool) is detected within ~2 seconds through the documented registry notification — every surface shows what the machine actually runs, not the last click.
+- **Agent mode** — the machine never sleeps, even with the lid closed, while the display may still power off to save energy. **Keep screen on** — the display never blanks. Both toggles persist, re-assert at startup, capture original system state before the first write and restore it on disable — a crash anywhere in the sequence cannot mistake the app's own writes for user data.
+- **Turn display off now** — the monitor blanks instantly while everything keeps running; menu item, panel button, widget chip and hotkey.
+- **Power button and lid close actions** — the full documented action range with independent plugged-in/battery branches, mirroring Windows' own granularity — plus **custom lid behaviors Windows cannot do at all**: cycle power modes, switch to a chosen mode, run a user command, or the missing-native *display off*.
+- **Per-app power automation** (opt-in): rules like "game.exe in front → Max" with a deliberately strict contract — transitions only, never re-asserts in between, any manual choice wins instantly, the previous mode is restored when the ruled app leaves the foreground.
+- **Energy-saver synchronization** — Eco engages the Windows 11 energy saver, Max disengages it, Normal leaves it alone; applied once per switch, never enforced against the user.
+
+**Sleep & battery forensics**
+
+- **Sleep-drain measurement** in milliwatt-hours with an append-only journal, wake-source forensics imported from the Power-Troubleshooter event log, and honest statistics that respect the battery firmware's quantization — a session with no measured drop is reported as *no measured drop*, never as proof of zero drain.
+- **Sleep guardian** — optionally escalates long unattended sleep into hibernation: one-shot wake timers armed at suspend, user-presence veto, wake-loop suppression, exact restoration of the original `RTCWAKE` policy when the feature is fully disabled.
+- **One-click remediation** — enable hibernation, toggle fast startup, `PlatformAoAcOverride` where it actually applies — each capability-detected, one interactive UAC consent, exact per-setting rollback. Hardware boundaries (drain while fully shut down, 12 V-only charging) are *explained in the UI* rather than implied fixable.
+
+**MiniBook X hardware care** — optional, strictly consent-gated service
+
+- **Live machine telemetry** — battery percent/health/wear/cycles, charge/discharge watts, CPU load/frequency/temperature, package power, fan rpm and duty — in the panel and the settings overview.
+- **RAPL power limits and fan policy control** through a versioned whitelist IPC protocol into a privileged service that loads only hash-pinned, signature-verified PawnIO modules. Capture-before-write baselines, readback verification, foreign-write refusal and verified restore-to-stock are enforced in code — see the [hardware service section](#hardware-control-service-round-9-architecture-round-11-hardened-deployment) and [`docs/HW_VALIDATION_VERDICT.md`](docs/HW_VALIDATION_VERDICT.md) for exactly what "validated" covers.
+- **Driver hub** — device-health scan with problem-code explanations, graphics-driver risk assessment, and verified download channels (Microsoft Update Catalog with SHA-256-checked payloads; the factory driver package resolved through the vendor's own portal). Downloads are verified before any install decision; installing remains a separate, explicitly consented step.
+- **Experimental 60 Hz display profile** — built strictly from the panel's *own factory timings*, never computed ones: live eligibility gating (the panel must be the only active display, scanning the exact stock geometry), a 15-second trial with an independent automatic revert, nothing persistent in Windows beyond the 50 Hz baseline. Details and honest limits in the [display section](#display-refresh-profile-experimental-windows-chuwi-minibook-x).
+
+**Everyday quality**
+
+- **Quick system controls in the panel** — Wi-Fi/Bluetooth toggles, brightness and volume sliders, each row appearing only when the capability actually exists on the machine.
+- **Global hotkeys** — capture-based recording, conflict detection against both internal duplicates and combos owned by other applications; every binding starts empty.
+- **English and Russian UI** with automatic system-locale detection.
+- **Screen-reader accessibility by design** — the widget exposes its full control tree through accesskit, and every panel/settings function is duplicated in the native tray menu, which Windows renders accessibly itself.
+- **ThrottleStop companion** — configures the user's *own* ThrottleStop installation for invisible start. Never downloaded, never bundled, one consented UAC elevation per run.
+- **Procedurally generated icons** — there are no third-party image assets anywhere.
+- **Small and quiet** — a single executable, size-optimized release build, idle CPU measured at zero, append-only diagnostics that stay kilobytes-small.
+
+Everything above ships in the current build. The exact mechanisms, negative evidence and measurement chain live in the deep-dive sections below and in `AGENT_LOG.md` — this project treats "tested" as a claim that requires receipts.
 
 ## Download and install (Windows)
 

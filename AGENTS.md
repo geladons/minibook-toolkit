@@ -1,9 +1,5 @@
 # AGENTS.md
 
-This repository is part of the **geladons/agents** ecosystem.
-
-Ecosystem navigator and agent instructions: <http://gitea.lan:3000/geladons/agents>
-
 ## Rules for coding agents
 
 - Keep the project clean-room and MIT-licensed. Do not copy third-party product code or assets.
