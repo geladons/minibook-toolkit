@@ -4156,7 +4156,23 @@ impl ToolkitApp {
         self.flush_pending_widget_position();
         self.save_config();
         self.exit_requested = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // The close must target the root viewport explicitly: display-flow
+        // callers execute inside the settings viewport's render pass, and
+        // an untargeted close lands there — the child window disappears,
+        // the root lives on, and the process the guard is waiting on never
+        // dies (measured in round-31: the trial aborted after ten seconds
+        // of exactly that). Closing the root viewport ends the application.
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+        // Hard-exit backstop. Everything durable is already saved above,
+        // and the phoenix contract cannot trust this process to die
+        // gracefully any more than it trusts it to survive: if the event
+        // loop is still running after the grace window — a wedged repaint,
+        // a driver stall in teardown — the process exits outright rather
+        // than standing the guard up again.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::process::exit(0);
+        });
     }
 
     /// Persist the config and report whether the durable write succeeded.
