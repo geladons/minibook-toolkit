@@ -2462,7 +2462,9 @@ relaunch it.
   credential/token patterns and the machine serial; none were found. Topics
   were added. The Shields release badge read `v0.17.3`; download/star badges
   initially served a stale private-repo cache entry through GitHub Camo while
-  direct Shields already read zero counts.
+  direct Shields already read current counts. The two affected badge URLs gained
+  Shields' supported `cacheSeconds` parameter so Camo keys a fresh upstream
+  request.
 - Reddit launch automation was stopped after policy review: automated
   operation of a personal account and AI-generated text presented as
   human-written are disallowed. Community replies must be manually reviewed
