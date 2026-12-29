@@ -352,13 +352,17 @@ fn devmode_template(device: windows::core::PCWSTR) -> Result<DEVMODEW> {
 ///   - the rate must be 50 or 60; 50 is the recovery rate and works even
 ///     from a broken experimental signal;
 ///   - 60 Hz is never persisted to the display settings database;
-///   - the desktop must be a solo internal panel on a supported MiniBook X;
+///   - the machine must be a supported MiniBook X;
+///   - the solo-internal-panel topology gate applies to the experimental
+///     60 Hz direction only — the 50 Hz recovery write is device-targeted
+///     and safe in every topology, and a display attaching mid-incident
+///     must never defeat the rollback;
 ///   - switching to 60 additionally requires the verified stock 50 Hz
 ///     signal AND the toolkit's own factory EDID override — a 60 the
 ///     driver offers any other way is foreign and rejected;
-///   - after the driver's CDS_TEST pass, the topology is re-checked before
-///     the real write so a mid-apply topology change aborts instead of
-///     landing the mode on the wrong display.
+///   - after the driver's CDS_TEST pass, the panel identity is re-checked
+///     before the real write so a mid-apply topology change aborts instead
+///     of landing the mode on the wrong display.
 #[cfg(windows)]
 pub fn apply_hz(hz: u32, persist: bool) -> Result<()> {
     if hz != 50 && hz != 60 {
@@ -371,7 +375,14 @@ pub fn apply_hz(hz: u32, persist: bool) -> Result<()> {
         );
     }
     let panel = internal_panel()?;
-    if !panel.signal.solo() {
+    // The solo-panel gate exists for the EXPERIMENTAL direction only. A
+    // cloned or extended desktop must never gain a 60 Hz write — but the
+    // recovery direction targets one device explicitly and is the state
+    // every unit is guaranteed to scan, so a topology change (a virtual
+    // display driver lighting up mid-trial, a dock connecting) must never
+    // be able to defeat the revert: writing 50 Hz to the internal panel
+    // is safe in every topology.
+    if hz == 60 && !panel.signal.solo() {
         return Err(format!(
             "{} active display paths — refusing a panel mode change while the desktop is cloned or extended",
             panel.signal.active_paths
@@ -417,11 +428,13 @@ pub fn apply_hz(hz: u32, persist: bool) -> Result<()> {
             hz, test.0
         ));
     }
-    // Re-verify the same source is still a solo internal panel between
+    // Re-verify the same source is still the same internal panel between
     // validation and the real write — a topology change racing the apply
-    // must abort, not redirect the mode.
+    // must abort, not redirect the mode. For the experimental direction
+    // the recheck additionally keeps the solo requirement; the recovery
+    // direction deliberately does not, per the gate comment above.
     let recheck = internal_panel()?;
-    if !recheck.signal.solo() || recheck.device != panel.device {
+    if recheck.device != panel.device || (hz == 60 && !recheck.signal.solo()) {
         return Err("display topology changed mid-apply — write aborted".to_owned());
     }
     // For a 60 Hz write the stock signal itself must still be present at

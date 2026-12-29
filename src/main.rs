@@ -7,6 +7,11 @@ use minibook_toolkit::mode::Mode;
 use minibook_toolkit::widget::WIDGET_SIZE;
 
 fn main() -> eframe::Result<()> {
+    // Panic capture before ANY branching: the short-lived worker processes
+    // (elevated helpers, the refresh guard) are detached with null stdio,
+    // so a panic inside them is just as invisible as one in the GUI. One
+    // shared hook serves every flavor this binary can start as.
+    minibook_toolkit::logging::install_panic_hook();
     // Elevated ThrottleStop companion helper. This branch intentionally runs
     // before config loading, logging setup, backend creation, tray registration
     // and eframe startup: the helper is a short-lived worker process, never a
@@ -85,26 +90,6 @@ fn main() -> eframe::Result<()> {
     ) {
         minibook_toolkit::logging::log_line(&format!("rebrand migration: {migration}"));
     }
-    // Panic-to-log hook BEFORE anything can panic: the application is a
-    // windows-subsystem binary, so stderr goes nowhere and a panic is a
-    // silent death — the round-20 validation instance died exactly that
-    // way during a display mode reconfiguration, leaving no evidence.
-    // Every panic now lands in the log with location and payload.
-    std::panic::set_hook(Box::new(|info| {
-        let location = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "unknown".to_owned());
-        let payload = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_owned())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "non-string payload".to_owned());
-        minibook_toolkit::logging::log_line(&format!(
-            "PANIC at {location}: {payload}"
-        ));
-    }));
     #[cfg(windows)]
     minibook_toolkit::wintray::start_foreground_tracking();
     minibook_toolkit::logging::log_line("MiniBook Toolkit starting");

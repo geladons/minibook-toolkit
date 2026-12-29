@@ -63,3 +63,28 @@ pub fn install_log_bridge() {
     let _ = log::set_logger(&BridgeLogger);
     log::set_max_level(log::LevelFilter::Warn);
 }
+
+/// Capture Rust panics into the diagnostic log before the default hook
+/// runs. A GUI-subsystem application has no console — without this hook a
+/// panic in any thread vanishes without a trace, which is exactly how the
+/// round-30 display-incident investigation nearly lost its evidence.
+/// The hook is deliberately tiny: location, payload, then chain to the
+/// default hook so behavior (and unwind) stays standard.
+pub fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_owned());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string payload>".to_owned()
+        };
+        log_line(&format!("PANIC at {location}: {payload}"));
+        default_hook(info);
+    }));
+}
