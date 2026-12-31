@@ -16,7 +16,7 @@
 
 ## 状态
 
-净室（clean-room）实现，`0.17.3`，MIT 许可证，不含任何第三方产品代码或资源。Windows 是主要测试平台——在一台真实日常使用的 CHUWI MiniBook X（Intel U300）上开发并验证，每一项外部可观测的测量都记录在 [`AGENT_LOG.md`](AGENT_LOG.md) 中。Linux 后端基于 `power-profiles-daemon` 实现并通过编译检查，但尚未在实体 Linux 硬件上运行。**480 个自动化测试全部通过。** 0.17.3 安装程序已在运行中的程序副本上验证。
+净室（clean-room）实现，`0.18.0`，MIT 许可证，不含任何第三方产品代码或资源。Windows 是主要测试平台——在一台真实日常使用的 CHUWI MiniBook X（Intel U300）上开发并验证，每一项外部可观测的测量都记录在 [`AGENT_LOG.md`](AGENT_LOG.md) 中。Linux 后端基于 `power-profiles-daemon` 实现并通过编译检查，但尚未在实体 Linux 硬件上运行。**497 个自动化测试全部通过。** 0.18.0 安装程序已在运行中的程序副本上验证。
 
 ## 截图
 
@@ -76,7 +76,7 @@
 
 ## 下载与安装 (Windows)
 
-发布版本提供 [Inno Setup](https://jrsoftware.org/) 安装程序，例如 `minibook-toolkit-0.17.3-setup.exe`。它仅为当前用户安装——无需管理员权限，无 UAC 提示：
+发布版本提供 [Inno Setup](https://jrsoftware.org/) 安装程序，例如 `minibook-toolkit-0.18.0-setup.exe`。它仅为当前用户安装——无需管理员权限，无 UAC 提示：
 
 - 文件安装到 `%LOCALAPPDATA%\Programs\minibook-toolkit`，
 - 「开始」菜单快捷方式位于 `Programs\MiniBook Toolkit`，
@@ -487,11 +487,16 @@ on_max = "taskkill /IM ThrottleStop.exe /F >nul 2>&1 & exit /b 0"
 
 - **没有任何任意硬件访问穿过管道。**协议是版本化操作的固定白名单，带长度受限的严格成帧；管道 DACL 授予 SYSTEM/Administrators 完全访问权、经身份验证的本地用户读写权，远程客户端被拒绝。格式错误的输入会关闭连接。
 - **仅加载哈希锁定、经签名验证的上游 PawnIO 模块。**驱动强制的签名验证经过现场否定测试：翻转一个比特的模块 blob 会以 `STATUS_INVALID_SIGNATURE (0xC000A000)` 被拒绝。
+- **前置组件 bootstrap 是显式、固定版本且只需一次同意的。**点击 Deploy 后，先在非特权进程中下载恰好两个固定的上游构件——PawnIO 2.2.0 安装程序和 0.2.12 签名模块归档——验证其 SHA-256，并只解出 `IntelMSR.bin`、`LpcACPIEC.bin` 以及上游 `COPYING` 声明。随后的一次 UAC 提示会运行封闭的 helper 操作：它把用户本地 staging 目录视为敌意输入，重新验证每个载荷字节；只有在驱动服务不存在时才安装 PawnIO；绝不升级/降级/修复/移除已有 PawnIO 安装；写入加固后的模块副本并部署服务。PawnIO 被视为共享内核驱动，之后也不会由 MiniBook Toolkit 删除。准确 URL 和哈希是 `src/hwbootstrap.rs` 中的常量；完成状态不会轻信 helper 输出，而是通过 SCM 状态、精确的服务/协议身份、最终模块哈希和 capabilities 往返独立验证。
 - **RAPL 功率限制**（按模式的 PL1/PL2/窗口，用户可配置）实现了任何写入前一次性捕获出厂 baseline、每次写入的读回验证、外部写入冲突拒绝（ThrottleStop 运行时直接拒绝写入）、重置/关闭时经验证恢复出厂状态，以及恢复后重新验证。损坏的 baseline 证据会禁用写入，而不是被覆盖。
 - **风扇控制**（Auto/Quiet/Balanced/Performance 策略类别——原始占空比在控制器之上的任何层面都无法表示）实现了完整的所有权架构：在首次硬件写入前写入持久的 create-new 所有权标记、对恰好一个控制位的读-改-写、占空比写入限定在已验证集合内（零或 20–88，第 13 轮现场确认）、绝不进入未验证低速区间的 +2/−1 有界斜坡、由独立 MSR 封装温度驱动的热紧急覆盖（绝不只靠 EC 字节）、读回验证的写入、检测到外部写入时释放而非对抗、传感器丢失或不变量违反时 fail-closed 释放、带 `release_pending` 证据的有界幂等释放、启动时对孤立状态的协调，以及对外来所有权的明确用户确认的受监督恢复流程。电源转换在睡眠前的电源事件预算内释放，并在恢复后重新验证。
 - **控制器之下的纵深防御：**无论上层请求什么，服务侧 EC 写入路径仅将恰好两个寄存器列入白名单；MSR 写入路径仅列入恰好一个。
 - **第 11 轮部署加固：**服务控制管理器（SCM）绝不执行用户可写应用目录中的副本。部署把运行时映像暂存在 `%ProgramData%\minibook-toolkit\bin\minibook-toolkit-hw.exe`，将服务注册指向该处，经同意移除服务时再次删除运行时映像，并在一个无法删除的旧注册会导致两个代理争抢同一硬件时拒绝部署。
 - **键盘背光是诚实的否定结果：**调查确定其控制位于仅在姊妹平台 N150 上验证过的 I2EC 内部存储器中，即使只读观察也需要 SuperIO 配置写入，而允许这些操作的出厂签名模块对生产环境来说过于宽泛。该能力报告 `NotProbed` 并附带原因，而不是假装支持。
+
+**离线/手动构件回退。**下载必须是显式的，但不一定非要由应用本身完成。如果机器无法访问 GitHub，可在其他环境下载完全相同的固定文件，核对 `src/hwbootstrap.rs` 中的哈希，把它们以 `PawnIO_setup.exe` 和 `release_0_2_12.zip` 为名放入 `%TEMP%\minibook-toolkit-pawnio-bootstrap`，然后点击 Deploy。哈希匹配的缓存文件会被复用；不匹配的文件会被删除或拒绝。如果已经安装 PawnIO，则不需要安装程序文件。
+
+**0.18.0 的验证边界。**单 UAC bootstrap 已在一台已安装 PawnIO 2.x 的 U300 上以 repair/update 路径完成实机验证：固定安装程序正确地没有运行，最终模块哈希一致，服务二进制被替换为 0.18.0，SCM/module/IPC 验证通过。完全没有 PawnIO 的首次安装仍是唯一未测试的分支。
 
 **验证状态，如实说明：**特权硬件路径在更名前已在 MiniBook X 上现场验证；完整证据矩阵在 `docs/HW_VALIDATION_VERDICT.md` 中。PawnIO 签名强制、MSR 遥测、RAPL 写入/读回/恢复、ThrottleStop 冲突拒绝、EC 读取、服务生命周期以及风扇所有权/斜坡/释放机制全部通过了受控的上机验证。持续风扇控制如实为**部分/受平台争抢**：当固件热管理在验证期间重新夺回控制时，控制器正确地拒绝对抗、释放所有权、验证自动控制并报告了该事件。第 11 轮改变了服务的身份和部署路径。更名后的安装/更新/卸载链随后在生产机器上得到实证验证（第 25 轮，证据在 `AGENT_LOG.md` 中）：全新静默安装、对外来副本的精确路径保护、覆盖运行中程序更新时的终止与逐位精确的载荷恢复、完全清理的静默卸载全部通过。两条路径仍然诚实地未经验证：旧版 power-mode 迁移（需要在验证机器上已不存在的更名前暂存安装）和交互式向导页面 UX。
 

@@ -36,7 +36,7 @@
 ;   (default No) before deleting either the current or pre-rebrand config
 ;   tree; silent uninstall never deletes configuration.
 
-#define MyAppVersion "0.17.3"
+#define MyAppVersion "0.18.0"
 ; ^^^ Keep in sync with Cargo.toml `version` and minibook-toolkit.rc.
 
 [Setup]
@@ -277,7 +277,8 @@ begin
   if MsgBox('Remove the optional MiniBook Toolkit hardware service too?' #13#10#13#10 +
             'This requires one administrator (UAC) consent. If you cancel or ' +
             'decline, the service remains installed and can be removed later ' +
-            'by reinstalling MiniBook Toolkit and using Settings → Hardware.',
+            'by reinstalling MiniBook Toolkit and using Settings → Hardware. ' +
+            'The shared PawnIO driver and pinned modules are not removed.',
             mbConfirmation, MB_YESNO or $100 { MB_DEFBUTTON2 }) = IDYES then
   begin
     ShellExec('runas', HelperExe, '--remove', '', SW_HIDE,

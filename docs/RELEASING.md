@@ -148,6 +148,14 @@ is removed, and the removal button restores a clean no-service state. These
 checks require interactive administrator consent and must not be folded into
 silent installer validation.
 
+Since 0.18.0 the deploy button also bootstraps prerequisites. Validate the
+two branches separately in the sacrificial environment whenever possible:
+with PawnIO absent exactly one pinned installer execution must be followed
+by SCM/device verification; with a supported PawnIO 2.x already present the
+installer must not execute at all. Do not uninstall the shared PawnIO driver
+on the production machine merely to exercise the absent-driver branch — use
+a VM or sacrificial account/machine for that validation.
+
 ## 6. Documented-release checklist
 
 - `README.md` synchronized with the implementation (features, limitations,

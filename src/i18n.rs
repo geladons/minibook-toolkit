@@ -317,12 +317,21 @@ pub struct Strings {
     pub settings_hw_recovery_done: &'static str,
     pub settings_hw_service_header: &'static str,
     pub settings_hw_legacy_warning: &'static str,
+    pub settings_hw_version_mismatch: &'static str,
     pub settings_hw_migrate_button: &'static str,
     pub settings_hw_deploy_button: &'static str,
+    pub settings_hw_repair_button: &'static str,
     pub settings_hw_remove_button: &'static str,
     pub settings_hw_deploy_consent: &'static str,
+    pub settings_hw_repair_consent: &'static str,
     pub settings_hw_remove_consent: &'static str,
     pub settings_hw_working: &'static str,
+    pub settings_hw_progress_checking: &'static str,
+    pub settings_hw_progress_download_driver: &'static str,
+    pub settings_hw_progress_download_modules: &'static str,
+    pub settings_hw_progress_extract: &'static str,
+    pub settings_hw_progress_validate: &'static str,
+    pub settings_hw_progress_elevated: &'static str,
     pub settings_hw_controls_inactive: &'static str,
     pub settings_hw_binary_missing: &'static str,
     pub settings_hw_fan_contention: &'static str,
@@ -840,6 +849,29 @@ pub fn strings(lang: Lang) -> &'static Strings {
     }
 }
 
+/// Localized short rendering of coarse hardware-bootstrap progress. Byte
+/// counters remain in the log; the UI shows the truthful stage without
+/// pretending that elevated work has a meaningful percentage.
+pub fn hw_bootstrap_progress_text(
+    lang: Lang,
+    progress: &crate::hwbootstrap::BootstrapProgress,
+) -> &'static str {
+    let strings = strings(lang);
+    use crate::hwbootstrap::BootstrapProgress;
+    match progress {
+        BootstrapProgress::CheckingExisting => strings.settings_hw_progress_checking,
+        BootstrapProgress::DownloadingInstaller { .. } => {
+            strings.settings_hw_progress_download_driver
+        }
+        BootstrapProgress::DownloadingModulesArchive { .. } => {
+            strings.settings_hw_progress_download_modules
+        }
+        BootstrapProgress::ExtractingModules => strings.settings_hw_progress_extract,
+        BootstrapProgress::ValidatingStaging => strings.settings_hw_progress_validate,
+        BootstrapProgress::ElevatedProvisioning => strings.settings_hw_progress_elevated,
+    }
+}
+
 pub const EN: Strings = Strings {
     mode_eco: "Eco",
     mode_normal: "Normal",
@@ -1066,12 +1098,21 @@ pub const EN: Strings = Strings {
     settings_hw_recovery_done: "recovery finished",
     settings_hw_service_header: "Hardware service",
     settings_hw_legacy_warning: "A pre-rebrand power-mode-hw service registration is still present. This version cannot use it; migrating now removes the old registration, preserves the machine's hardware-state evidence, and starts the MiniBook Toolkit service.",
+    settings_hw_version_mismatch: "Hardware service is version {service}, while this app expects {app}. Use Repair/update once to deploy the matching service.",
     settings_hw_migrate_button: "Migrate hardware service (one UAC prompt)",
     settings_hw_deploy_button: "Install and start service",
+    settings_hw_repair_button: "Repair/update service",
     settings_hw_remove_button: "Remove service",
-    settings_hw_deploy_consent: "One elevation prompt installs and starts the privileged service. It owns all hardware writes, restores everything on shutdown, and can be removed here at any time.",
-    settings_hw_remove_consent: "One elevation prompt stops and uninstalls the service; hardware returns to automatic first.",
-    settings_hw_working: "working — approve the elevation prompt…",
+    settings_hw_deploy_consent: "Installation downloads pinned PawnIO 2.2.0 and signed modules 0.2.12 from upstream, verifies SHA-256, then asks for one UAC consent to install missing prerequisites and start the privileged service. Existing PawnIO is never upgraded or downgraded, and MiniBook Toolkit never removes the shared driver.",
+    settings_hw_repair_consent: "Repair/update verifies the pinned prerequisites again, replaces the hardened service copy with this app's matching version and restarts it. Existing PawnIO is never upgraded, downgraded or removed.",
+    settings_hw_remove_consent: "One elevation prompt stops and uninstalls the service; hardware returns to automatic first. The shared PawnIO driver, pinned modules and ownership evidence are not removed.",
+    settings_hw_working: "working…",
+    settings_hw_progress_checking: "checking existing driver prerequisites…",
+    settings_hw_progress_download_driver: "downloading the pinned PawnIO driver installer…",
+    settings_hw_progress_download_modules: "downloading the pinned signed PawnIO modules…",
+    settings_hw_progress_extract: "extracting and validating the signed modules…",
+    settings_hw_progress_validate: "validating payload hashes before elevation…",
+    settings_hw_progress_elevated: "waiting for UAC consent and elevated provisioning…",
     settings_hw_controls_inactive: "Controls are inactive because the service is unreachable. Deploy it above; monitoring continues wherever read-only access works.",
     settings_hw_binary_missing: "minibook-toolkit-hw.exe was not found next to MiniBook Toolkit — the installation is incomplete, so hardware control is unavailable.",
     settings_hw_fan_contention: "If firmware or another tool reasserts the fan, MiniBook Toolkit releases and reports instead of fighting — re-engaging is safe.",
@@ -1357,7 +1398,7 @@ pub const EN: Strings = Strings {
     onboarding_sleep_model_unknown: "sleep model unknown",
     onboarding_sleep_enable: "Protect battery during long sleep",
     onboarding_hw_title: "Optional hardware service",
-    onboarding_hw_body: "Fan control and direct power-limit control need a small privileged helper service. It exposes only fixed, versioned whitelist operations over a local pipe — no raw hardware shell. It is optional; Eco/Normal/Max mode switching works without it.",
+    onboarding_hw_body: "Fan control and direct power-limit control need a small privileged helper service. It exposes only fixed, versioned whitelist operations over a local pipe — no raw hardware shell. If you choose install, pinned PawnIO prerequisites are downloaded and SHA-256-verified before one UAC prompt. Existing PawnIO is never changed, and MiniBook Toolkit never removes the shared driver. The service is optional; Eco/Normal/Max mode switching works without it.",
     onboarding_hw_checking: "Checking the service state…",
     onboarding_hw_install: "Install hardware service (one UAC prompt)",
     onboarding_hw_installing: "Installing…",
@@ -1616,12 +1657,21 @@ pub const RU: Strings = Strings {
     settings_hw_recovery_done: "восстановление завершено",
     settings_hw_service_header: "Служба управления оборудованием",
     settings_hw_legacy_warning: "В системе ещё зарегистрирована служба power-mode-hw до ребрендинга. Эта версия не может её использовать; миграция удалит старую регистрацию, сохранит данные о состоянии оборудования и запустит службу MiniBook Toolkit.",
+    settings_hw_version_mismatch: "Служба оборудования имеет версию {service}, а приложение ожидает {app}. Один раз нажмите «Починить/обновить», чтобы развернуть соответствующую службу.",
     settings_hw_migrate_button: "Мигрировать службу оборудования (один запрос UAC)",
     settings_hw_deploy_button: "Установить и запустить службу",
+    settings_hw_repair_button: "Починить/обновить службу",
     settings_hw_remove_button: "Удалить службу",
-    settings_hw_deploy_consent: "Один запрос повышения прав установит и запустит привилегированную службу. Она владеет всеми записями в оборудование, восстанавливает всё при остановке и может быть удалена здесь в любой момент.",
-    settings_hw_remove_consent: "Один запрос повышения прав остановит и удалит службу; оборудование сначала вернётся в автоматический режим.",
-    settings_hw_working: "выполняется — подтвердите запрос повышения прав…",
+    settings_hw_deploy_consent: "Установка скачивает закреплённые PawnIO 2.2.0 и подписанные модули 0.2.12 из upstream, проверяет SHA-256, затем просит одно согласие UAC для установки недостающих компонентов и запуска привилегированной службы. Существующий PawnIO никогда не обновляется и не откатывается, а общий драйвер никогда не удаляется MiniBook Toolkit.",
+    settings_hw_repair_consent: "Починка/обновление повторно проверяет закреплённые компоненты, заменяет hardened-копию службы на версию, соответствующую приложению, и перезапускает её. Существующий PawnIO никогда не обновляется, не откатывается и не удаляется.",
+    settings_hw_remove_consent: "Один запрос повышения прав остановит и удалит службу; оборудование сначала вернётся в автоматический режим. Общий драйвер PawnIO, закреплённые модули и доказательства владения не удаляются.",
+    settings_hw_working: "выполняется…",
+    settings_hw_progress_checking: "проверка существующих компонентов драйвера…",
+    settings_hw_progress_download_driver: "скачивание закреплённого установщика драйвера PawnIO…",
+    settings_hw_progress_download_modules: "скачивание закреплённых подписанных модулей PawnIO…",
+    settings_hw_progress_extract: "извлечение и проверка подписанных модулей…",
+    settings_hw_progress_validate: "проверка хешей перед повышением прав…",
+    settings_hw_progress_elevated: "ожидание UAC и привилегированной установки…",
     settings_hw_controls_inactive: "Управление неактивно: служба недоступна. Установите её выше; мониторинг работает везде, где возможен доступ только на чтение.",
     settings_hw_binary_missing: "minibook-toolkit-hw.exe не найден рядом с MiniBook Toolkit — установка неполная, управление оборудованием недоступно.",
     settings_hw_fan_contention: "Если прошивка или другой инструмент перехватывает вентилятор, MiniBook Toolkit отпускает управление и сообщает, а не борется — повторное включение безопасно.",
@@ -1907,7 +1957,7 @@ pub const RU: Strings = Strings {
     onboarding_sleep_model_unknown: "модель сна неизвестна",
     onboarding_sleep_enable: "Защищать батарею во время долгого сна",
     onboarding_hw_title: "Необязательная служба оборудования",
-    onboarding_hw_body: "Управление вентилятором и прямые лимиты мощности требуют небольшой привилегированной службы-помощника. Она открывает только фиксированные версионированные операции из белого списка через локальный канал — это не raw-shell к оборудованию. Служба необязательна; переключение режимов питания работает и без неё.",
+    onboarding_hw_body: "Управление вентилятором и прямые лимиты мощности требуют небольшой привилегированной службы-помощника. Она открывает только фиксированные версионированные операции из белого списка через локальный канал — это не raw-shell к оборудованию. Если выбрать установку, закреплённые компоненты PawnIO сначала скачиваются и проверяются по SHA-256, затем нужен один запрос UAC. Существующий PawnIO не изменяется, а общий драйвер никогда не удаляется MiniBook Toolkit. Служба необязательна; переключение режимов питания работает и без неё.",
     onboarding_hw_checking: "Проверка состояния службы…",
     onboarding_hw_install: "Установить службу оборудования (один запрос UAC)",
     onboarding_hw_installing: "Установка…",
@@ -1962,6 +2012,26 @@ mod tests {
     fn explicit_language_config_wins() {
         assert_eq!(resolve(Language::Ru), Lang::Ru);
         assert_eq!(resolve(Language::En), Lang::En);
+    }
+
+    #[test]
+    fn hardware_bootstrap_progress_is_localized_for_every_stage() {
+        use crate::hwbootstrap::BootstrapProgress;
+        let stages = [
+            BootstrapProgress::CheckingExisting,
+            BootstrapProgress::DownloadingInstaller { done: 1, total: Some(2) },
+            BootstrapProgress::DownloadingModulesArchive { done: 1, total: None },
+            BootstrapProgress::ExtractingModules,
+            BootstrapProgress::ValidatingStaging,
+            BootstrapProgress::ElevatedProvisioning,
+        ];
+        for lang in [Lang::En, Lang::Ru] {
+            for stage in &stages {
+                assert!(!hw_bootstrap_progress_text(lang, stage).is_empty());
+            }
+        }
+        assert!(hw_bootstrap_progress_text(Lang::En, &BootstrapProgress::ElevatedProvisioning).contains("UAC"));
+        assert!(hw_bootstrap_progress_text(Lang::Ru, &BootstrapProgress::ElevatedProvisioning).contains("UAC"));
     }
 }
 

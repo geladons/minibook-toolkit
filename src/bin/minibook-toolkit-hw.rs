@@ -17,13 +17,32 @@ fn print_usage() {
            --start       start the installed service (elevated)\n\
            --stop        request service stop (elevated)\n\
            --deploy      install and start in one elevated step (idempotent)\n\
-           --remove      stop and uninstall in one elevated step (idempotent)"
+           --remove      stop and uninstall in one elevated step (idempotent)\n\
+           --provision-deploy <staging-dir> <token>\n\
+                         provision verified PawnIO prerequisites, then deploy"
     );
 }
 
 #[cfg(windows)]
 fn main() {
-    let command = std::env::args().nth(1).unwrap_or_default();
+    let mut args = std::env::args();
+    let _program = args.next();
+    let command = args.next().unwrap_or_default();
+    if command == "--provision-deploy" {
+        let (staging, token, extra) = (args.next(), args.next(), args.next());
+        match (staging, token, extra) {
+            (Some(staging), Some(token), None) => {
+                std::process::exit(minibook_toolkit::hwbootstrap::run_provision_deploy_cli(
+                    std::path::Path::new(&staging),
+                    &token,
+                ));
+            }
+            _ => {
+                eprintln!("usage: minibook-toolkit-hw --provision-deploy <staging-dir> <token>");
+                std::process::exit(2);
+            }
+        }
+    }
     let result = match command.as_str() {
         "--service" => {
             // Earliest-possible lifecycle evidence: the round-2 SCM 1053

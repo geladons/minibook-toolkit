@@ -696,6 +696,17 @@ impl ToolkitApp {
                     {
                         self.hw_setup_op(true);
                     }
+                    if installing {
+                        if let Some(progress) = self.hw_setup_progress.as_ref() {
+                            ui.label(
+                                egui::RichText::new(crate::i18n::hw_bootstrap_progress_text(
+                                    self.lang, progress,
+                                ))
+                                .size(9.8)
+                                .color(theme::text_secondary()),
+                            );
+                        }
+                    }
                     ui.label(
                         egui::RichText::new(strings.onboarding_hw_optional_note)
                             .size(9.8)

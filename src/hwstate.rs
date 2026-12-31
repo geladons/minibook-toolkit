@@ -406,18 +406,12 @@ pub fn load_rapl_baseline(dir: &Path) -> Result<Option<RaplBaseline>, HwStateErr
 /// power failure mid-write leaves either the old record or nothing — never a
 /// truncated file under the final name.
 pub fn write_record_atomic(path: &Path, payload: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(payload)?;
-        file.sync_data()?;
-    }
-    // On this Windows build std::fs::rename uses MoveFileExW with replacement
-    // semantics (validated by the config-layer regression tests); on Unix it
-    // is naturally atomic within one filesystem.
-    std::fs::rename(&tmp, path)
+    // Shared atomic replacement rejects pre-existing temporary objects rather
+    // than following them. The final rename itself keeps the durable property
+    // documented above: either the old complete record or the new complete
+    // record exists, never a truncated one.
+    crate::fsatomic::write_file_atomic(path, payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error))
 }
 
 pub fn store_rapl_baseline(dir: &Path, baseline: &RaplBaseline) -> Result<(), HwStateError> {
@@ -433,20 +427,24 @@ pub fn store_rapl_baseline(dir: &Path, baseline: &RaplBaseline) -> Result<(), Hw
 }
 
 pub fn hwstate_dir() -> PathBuf {
-    let root = std::env::var_os("PROGRAMDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    root.join("minibook-toolkit").join(HWSTATE_DIR_NAME)
+    #[cfg(windows)]
+    {
+        return crate::hwservice::program_data_dir().join(HWSTATE_DIR_NAME);
+    }
+    #[cfg(not(windows))]
+    {
+        let root = std::env::var_os("PROGRAMDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        root.join("minibook-toolkit").join(HWSTATE_DIR_NAME)
+    }
 }
 
 /// Pre-rebrand hardware-state root, read exactly once per machine by the
 /// service-side migration (`hwservice::migrate_legacy_program_data`).
 #[cfg(windows)]
 pub fn legacy_hwstate_dir() -> PathBuf {
-    let root = std::env::var_os("PROGRAMDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    root.join("power-mode").join(HWSTATE_DIR_NAME)
+    crate::hwservice::legacy_program_data_dir().join(HWSTATE_DIR_NAME)
 }
 
 /// SDDL for the hardened state directory: protected DACL, SYSTEM and
@@ -471,13 +469,163 @@ pub fn ensure_secure_hwstate_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// The testable core: create-if-needed, apply the hardened DACL, verify by
-/// read-back. Split from ensure_secure_hwstate_dir so the regression test
-/// can exercise a temporary directory - the descriptor-base-as-DACL defect
-/// only ever surfaces on a real object, which is exactly why it survived
-/// every pre-live-round test.
+/// Reject every existing reparse-point component in a privileged storage
+/// path. Missing leaves are fine because they are about to be created by the
+/// privileged process itself. This check is deliberately repeated after
+/// creation: ProgramData is user-writable enough for a pre-install attacker
+/// to race the first create, and a check-only-once design would be TOCTOU.
 #[cfg(windows)]
-pub(crate) fn harden_state_dir(dir: &std::path::Path) -> Result<(), String> {
+fn reject_state_reparse_chain(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    for ancestor in dir.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) => {
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(format!(
+                        "state path component {} is a reparse point; refusing to use it as privileged storage",
+                        ancestor.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "inspect state path component {}: {error}",
+                    ancestor.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn well_known_sid_bytes(
+    kind: windows::Win32::Security::WELL_KNOWN_SID_TYPE,
+) -> Result<Vec<u8>, String> {
+    use windows::Win32::Security::{CreateWellKnownSid, PSID};
+
+    // Well-known SIDs are much smaller than 256 bytes; the fixed buffer keeps
+    // ownership independent of advapi32 allocation ownership rules.
+    let mut bytes = vec![0_u8; 256];
+    let mut length = bytes.len() as u32;
+    unsafe {
+        CreateWellKnownSid(
+            kind,
+            None,
+            Some(PSID(bytes.as_mut_ptr() as *mut core::ffi::c_void)),
+            &mut length,
+        )
+        .map_err(|error| format!("create well-known SID {kind:?}: {error}"))?;
+    }
+    if length == 0 || length as usize > bytes.len() {
+        return Err(format!(
+            "create well-known SID {kind:?}: implausible length {length}"
+        ));
+    }
+    bytes.truncate(length as usize);
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn sid_matches_bytes(sid: windows::Win32::Security::PSID, expected: &[u8]) -> bool {
+    if sid.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let length = windows::Win32::Security::GetLengthSid(sid) as usize;
+        length == expected.len()
+            && std::slice::from_raw_parts(sid.0 as *const u8, length) == expected
+    }
+}
+
+#[cfg(windows)]
+fn sid_display_text(sid: windows::Win32::Security::PSID) -> String {
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+
+    let mut text = windows::core::PWSTR::null();
+    unsafe {
+        if ConvertSidToStringSidW(sid, &mut text).is_err() || text.is_null() {
+            return "<unprintable SID>".to_owned();
+        }
+        let value = text.to_string().unwrap_or_else(|_| "<unprintable SID>".to_owned());
+        let _ = windows::Win32::Foundation::LocalFree(Some(
+            windows::Win32::Foundation::HLOCAL(text.0 as *mut _),
+        ));
+        value
+    }
+}
+
+/// Verify that the final privileged-storage object is owned by SYSTEM or
+/// Builtin Administrators. This is not redundant with the DACL: a standard
+/// user may pre-create a product directory beneath ProgramData, and the owner
+/// of an object can rewrite its DACL even after we tighten it. Hardening such
+/// an object would therefore be security theatre. Taking ownership or deleting
+/// the pre-created object silently would be destructive and still racy, so
+/// the correct behavior is fail-closed with an explicit operational error.
+#[cfg(windows)]
+fn verify_trusted_state_owner(dir: &std::path::Path) -> Result<(), String> {
+    use windows::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID,
+    };
+    use windows::core::PCWSTR;
+
+    let system = well_known_sid_bytes(WinLocalSystemSid)?;
+    let administrators = well_known_sid_bytes(WinBuiltinAdministratorsSid)?;
+    let path_wide: Vec<u16> = dir
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR::from_raw(path_wide.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            &mut descriptor,
+        )
+    };
+    if status.0 != 0 {
+        return Err(format!(
+            "GetNamedSecurityInfoW owner query on {} failed with win32 error {}",
+            dir.display(),
+            status.0
+        ));
+    }
+    let trusted = sid_matches_bytes(owner, &system) || sid_matches_bytes(owner, &administrators);
+    let owner_text = sid_display_text(owner);
+    unsafe {
+        let _ = windows::Win32::Foundation::LocalFree(Some(
+            windows::Win32::Foundation::HLOCAL(descriptor.0),
+        ));
+    }
+    if !trusted {
+        return Err(format!(
+            "state directory {} is owned by {owner_text}, not SYSTEM or Builtin Administrators; refusing to use a pre-created user-controlled object as privileged storage. Inspect and remove/rename that directory explicitly, then deploy again",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Apply the hardened DACL and verify it by read-back. This is the part unit
+/// tests can exercise on a temporary user-owned directory; production callers
+/// must use `harden_state_dir`, which additionally rejects reparse points and
+/// untrusted ownership before trusting the object.
+#[cfg(windows)]
+fn apply_state_dacl_and_verify(dir: &std::path::Path) -> Result<(), String> {
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         SetNamedSecurityInfoW, SE_FILE_OBJECT,
@@ -487,9 +635,6 @@ pub(crate) fn harden_state_dir(dir: &std::path::Path) -> Result<(), String> {
         PROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows::core::PCWSTR;
-
-    std::fs::create_dir_all(dir)
-        .map_err(|error| format!("create {}: {error}", dir.display()))?;
 
     let wide: Vec<u16> = STATE_DIR_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
     let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
@@ -631,6 +776,21 @@ pub(crate) fn harden_state_dir(dir: &std::path::Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// The production hardening boundary: create-if-needed, reject reparse-point
+/// redirection before and after creation, require machine-trusted ownership,
+/// then apply and verify the hardened DACL. Ownership is checked rather than
+/// seized: silently taking or deleting a pre-created object would be both
+/// destructive and race-prone, while refusing it is explicit and recoverable.
+#[cfg(windows)]
+pub(crate) fn harden_state_dir(dir: &std::path::Path) -> Result<(), String> {
+    reject_state_reparse_chain(dir)?;
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("create {}: {error}", dir.display()))?;
+    reject_state_reparse_chain(dir)?;
+    verify_trusted_state_owner(dir)?;
+    apply_state_dacl_and_verify(dir)
 }
 
 #[cfg(not(windows))]
@@ -787,19 +947,65 @@ mod tests {
     /// Regression test for the live-round defect where the security
     /// descriptor base pointer was passed as the DACL: application silently
     /// produced incoherent access control and every write failed with
-    /// access denied. Only a real filesystem object surfaces this class -
-    /// the test hardens a temporary directory end-to-end, and the built-in
-    /// read-back verification inside harden_state_dir is the assertion.
+    /// access denied. Only a real filesystem object surfaces this class.
+    /// The test intentionally exercises the DACL half directly: full
+    /// production hardening correctly refuses user-owned temporary input.
     #[cfg(windows)]
     #[test]
     fn harden_state_dir_roundtrips_on_real_object() {
         let dir = std::env::temp_dir().join("power-mode-hwstate-harden-test");
         let _ = std::fs::remove_dir_all(&dir);
-        super::harden_state_dir(&dir)
+        std::fs::create_dir_all(&dir).unwrap();
+        super::apply_state_dacl_and_verify(&dir)
             .expect("hardening must succeed with valid SDDL and correct DACL extraction");
         // Service restart re-application must be idempotent.
-        super::harden_state_dir(&dir).expect("re-application must be idempotent");
+        super::apply_state_dacl_and_verify(&dir).expect("re-application must be idempotent");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trusted_owner_well_known_sids_are_valid_and_distinct() {
+        use windows::Win32::Security::{WinBuiltinAdministratorsSid, WinLocalSystemSid, PSID};
+
+        let mut system = super::well_known_sid_bytes(WinLocalSystemSid).unwrap();
+        let administrators = super::well_known_sid_bytes(WinBuiltinAdministratorsSid).unwrap();
+        assert_ne!(system, administrators);
+        assert!(system.len() >= 8);
+        assert!(administrators.len() >= 8);
+        assert!(super::sid_matches_bytes(
+            PSID(system.as_mut_ptr() as *mut core::ffi::c_void),
+            &system
+        ));
+        assert!(!super::sid_matches_bytes(
+            PSID(system.as_mut_ptr() as *mut core::ffi::c_void),
+            &administrators
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn harden_state_dir_rejects_junction_input() {
+        let base = std::env::temp_dir().join(format!(
+            "power-mode-hwstate-junction-test-{}",
+            std::process::id()
+        ));
+        let target = base.join("target");
+        let link = base.join("link");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&target).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("spawn cmd for junction creation");
+        assert!(status.success(), "test requires unprivileged junction creation");
+        let error = super::harden_state_dir(&link).unwrap_err();
+        assert!(error.contains("reparse point"), "unexpected error: {error}");
+        std::fs::remove_dir(&link).expect("remove junction itself");
+        assert!(target.is_dir(), "junction cleanup must not delete its target");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -818,7 +1024,7 @@ mod tests {
         let record = RaplBaseline::new(42, 0x1234, 0x5678, false);
         store_rapl_baseline(&dir, &record).unwrap();
         // No temporary file may survive a completed atomic write.
-        assert!(!dir.join("rapl-baseline.json.tmp").exists());
+        assert!(!crate::fsatomic::atomic_temp_path(&dir.join(RAPL_BASELINE_FILE)).exists());
         let loaded = load_rapl_baseline(&dir).unwrap().unwrap();
         assert_eq!(loaded, record);
         let _ = std::fs::remove_dir_all(&dir);

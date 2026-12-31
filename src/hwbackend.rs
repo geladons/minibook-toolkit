@@ -451,10 +451,7 @@ pub fn default_module_directory() -> PathBuf {
             }
         }
     }
-    let root = std::env::var_os("PROGRAMDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    root.join("minibook-toolkit").join("modules")
+    crate::hwservice::program_data_dir().join("modules")
 }
 
 pub struct PawnIoBackend {

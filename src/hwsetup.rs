@@ -6,9 +6,9 @@
 //!
 //! * detect where the service is in its lifecycle (missing binary, not
 //!   installed, installed-but-stopped, running) without any privilege;
-//! * deploy it (install + start) behind exactly one user-consented UAC
-//!   elevation, through the service binary's own composite `--deploy`
-//!   command;
+//! * deploy it (verified prerequisites + install + start) behind exactly one
+//!   user-consented UAC elevation, through the service binary's composite
+//!   `--provision-deploy` command;
 //! * remove it behind the same single-consent shape (`--remove`).
 //!
 //! Detection never guesses from pipe reachability alone: the SCM state is
@@ -228,6 +228,11 @@ fn launch_service_binary_elevated(argument: &str) -> Result<(), String> {
     let operation = wide_null("runas");
     let file = wide_null(&binary.display().to_string());
     let parameters = wide_null(argument);
+    // Do not let the elevated process inherit the unprivileged caller's
+    // potentially user-writable cwd. The helper uses absolute paths for all
+    // real work; System32 is only the safe process working directory.
+    let system32 = crate::process::system32_dir()?;
+    let directory = wide_null(&system32.display().to_string());
     const SW_HIDE: i32 = 0;
     let result = unsafe {
         ShellExecuteW(
@@ -235,7 +240,7 @@ fn launch_service_binary_elevated(argument: &str) -> Result<(), String> {
             operation.as_ptr(),
             file.as_ptr(),
             parameters.as_ptr(),
-            std::ptr::null(),
+            directory.as_ptr(),
             SW_HIDE,
         )
     };
@@ -270,14 +275,165 @@ fn await_state(
     }
 }
 
-/// Deploy (install + start) the hardware service behind one user-consented
-/// UAC elevation. Synchronous by design — call from a worker thread only.
-/// Verification is by end state, never by launch success alone.
+
+/// Wait for the elevated provisioning helper's token-matched terminal
+/// result. Missing/stale evidence is retried because the helper may still be
+/// installing the driver; malformed hardened evidence is terminal.
+#[cfg(windows)]
+fn await_bootstrap_result(
+    token: &str,
+    timeout: Duration,
+) -> Result<crate::hwbootstrap::BootstrapResult, String> {
+    let started = Instant::now();
+    loop {
+        match crate::hwbootstrap::read_bootstrap_result(token) {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {}
+            Err(error) => return Err(error),
+        }
+        if started.elapsed() >= timeout {
+            return Err(format!(
+                "elevated prerequisite provisioning did not report completion within {} s",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+/// Operational prerequisite truth required from the service's own capability
+/// probe. Fan/RAPL control may still degrade for platform or conflict reasons,
+/// but a bootstrap whose driver/device or signed modules did not load is not a
+/// successful deployment merely because the pipe transport answered.
+#[cfg(windows)]
+fn missing_bootstrap_capability_details(
+    capabilities: &crate::hwproto::ServiceCapabilities,
+) -> Vec<String> {
+    [
+        ("PawnIO device", &capabilities.pawnio_device),
+        ("IntelMSR module", &capabilities.msr_module),
+        ("LpcACPIEC module", &capabilities.ec_module),
+    ]
+    .into_iter()
+    .filter(|(_, capability)| capability.state != crate::hwproto::CapabilityState::Available)
+    .map(|(name, capability)| format!("{name}: {}", capability.detail))
+    .collect()
+}
+
+/// Independent UI-side completion evidence. The elevated helper's own report
+/// is never enough: the shared driver service must exist, final pinned module
+/// copies must hash correctly in the machine-wide directory, SCM must report
+/// the Toolkit service running, and the ACL'd pipe must answer a real
+/// versioned request.
+#[cfg(windows)]
+fn verify_deployed_hardware_stack() -> Result<(), String> {
+    if !crate::hwbootstrap::pawnio_service_presence()? {
+        return Err("PawnIO service is absent after provisioning".to_owned());
+    }
+    let modules = crate::hwbootstrap::machine_modules_dir();
+    crate::pawnio::read_validated_module(&modules, crate::pawnio::INTEL_MSR_MODULE)
+        .map_err(|error| format!("verify machine-wide IntelMSR module: {error}"))?;
+    crate::pawnio::read_validated_module(&modules, crate::pawnio::LPC_ACPI_EC_MODULE)
+        .map_err(|error| format!("verify machine-wide LpcACPIEC module: {error}"))?;
+    await_state(
+        |state| matches!(state, ServiceSetupState::Running),
+        Duration::from_secs(20),
+    )?;
+
+    let started = Instant::now();
+    let mut last_error = String::new();
+    loop {
+        if started.elapsed() >= Duration::from_secs(10) {
+            return Err(format!(
+                "hardware service pipe did not prove the just-deployed operational stack within 10 s; last error: {last_error}"
+            ));
+        }
+        let identity_result = crate::hwclient::identity().map_err(|error| error.to_string());
+        match identity_result {
+            Ok(identity)
+                if identity.service_version != env!("CARGO_PKG_VERSION")
+                    || identity.protocol_version != crate::hwproto::PROTOCOL_VERSION =>
+            {
+                last_error = format!(
+                    "pipe answered from service {} protocol {} instead of the just-deployed {} protocol {}",
+                    identity.service_version,
+                    identity.protocol_version,
+                    env!("CARGO_PKG_VERSION"),
+                    crate::hwproto::PROTOCOL_VERSION
+                );
+            }
+            Ok(_) => match crate::hwclient::capabilities() {
+                Ok(capabilities) => {
+                    let unavailable = missing_bootstrap_capability_details(&capabilities);
+                    if unavailable.is_empty() {
+                        return Ok(());
+                    }
+                    last_error = format!(
+                        "pipe answered but prerequisites are not operationally available ({})",
+                        unavailable.join("; ")
+                    );
+                }
+                Err(error) => last_error = error.to_string(),
+            },
+            Err(error) => last_error = error,
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+/// Deploy the hardware prerequisites and service behind one user-consented
+/// UAC elevation. The unprivileged half first downloads and hash-verifies
+/// the pinned upstream artifacts; the elevated half receives only the staging
+/// path and an operation token. Completion is proven by token-matched helper
+/// evidence plus independent SCM/module/IPC verification.
 #[cfg(windows)]
 pub fn deploy_with_elevation() -> Result<String, String> {
-    launch_service_binary_elevated("--deploy")?;
-    await_state(|state| matches!(state, ServiceSetupState::Running), Duration::from_secs(30))
-        .map(|_| "hardware service installed and running (verified in SCM)".to_owned())
+    deploy_with_elevation_progress(|_| {})
+}
+
+/// Progress-reporting variant used by the GUI worker. The callback is
+/// synchronous and cheap by contract: events are coarse stage/byte counters,
+/// not a per-chunk UI storm.
+#[cfg(windows)]
+pub fn deploy_with_elevation_progress(
+    mut progress: impl FnMut(crate::hwbootstrap::BootstrapProgress),
+) -> Result<String, String> {
+    let staging = crate::hwbootstrap::prepare_bootstrap(|event| {
+        crate::logging::log_line(&format!("hardware bootstrap: {event}"));
+        progress(event);
+    })
+    .map_err(|error| format!("prepare verified hardware prerequisites: {error}"))?;
+    let token = crate::hwbootstrap::new_bootstrap_token();
+    let arguments = format!("--provision-deploy \"{}\" {token}", staging.display());
+    progress(crate::hwbootstrap::BootstrapProgress::ElevatedProvisioning);
+    launch_service_binary_elevated(&arguments)?;
+    let result = match await_bootstrap_result(&token, Duration::from_secs(240)) {
+        Ok(result) => result,
+        Err(error) => {
+            // Result-evidence write failure must not erase real success. If
+            // the independent end-to-end evidence already converged, report
+            // it honestly instead of inventing a failure; otherwise surface
+            // the missing terminal evidence as the failure.
+            match verify_deployed_hardware_stack() {
+                Ok(()) => {
+                    return Ok(format!(
+                        "hardware prerequisites and service are running (verified in SCM, module hashes and IPC); elevated result evidence was unreadable: {error}"
+                    ));
+                }
+                Err(verify_error) => {
+                    return Err(format!("{error}; independent verification also incomplete: {verify_error}"));
+                }
+            }
+        }
+    };
+    if !result.ok {
+        return Err(result.detail);
+    }
+    verify_deployed_hardware_stack()?;
+    Ok(format!(
+        "{}; verified independently in SCM, module hashes and IPC",
+        result.detail
+    ))
 }
 
 /// Remove the hardware service behind one user-consented UAC elevation.
@@ -294,6 +450,13 @@ pub fn remove_with_elevation() -> Result<String, String> {
 
 #[cfg(not(windows))]
 pub fn deploy_with_elevation() -> Result<String, String> {
+    Err("hardware service deployment is unsupported on this platform".to_owned())
+}
+
+#[cfg(not(windows))]
+pub fn deploy_with_elevation_progress(
+    _progress: impl FnMut(crate::hwbootstrap::BootstrapProgress),
+) -> Result<String, String> {
     Err("hardware service deployment is unsupported on this platform".to_owned())
 }
 
@@ -334,5 +497,31 @@ mod tests {
         assert!(ServiceSetupState::Unknown("detail".to_owned())
             .to_string()
             .contains("detail"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bootstrap_completion_requires_driver_and_both_modules() {
+        let mut capabilities = crate::hwproto::ServiceCapabilities::default();
+        assert_eq!(missing_bootstrap_capability_details(&capabilities).len(), 3);
+        for capability in [
+            &mut capabilities.pawnio_device,
+            &mut capabilities.msr_module,
+            &mut capabilities.ec_module,
+        ] {
+            *capability = crate::hwproto::Capability::new(
+                crate::hwproto::CapabilityState::Available,
+                "available",
+            );
+        }
+        assert!(missing_bootstrap_capability_details(&capabilities).is_empty());
+        capabilities.ec_module = crate::hwproto::Capability::new(
+            crate::hwproto::CapabilityState::Unavailable,
+            "hash mismatch",
+        );
+        let missing = missing_bootstrap_capability_details(&capabilities);
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].contains("LpcACPIEC"));
+        assert!(missing[0].contains("hash mismatch"));
     }
 }

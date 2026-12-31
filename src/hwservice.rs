@@ -54,20 +54,22 @@ fn wide_null(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn machine_program_data_dir() -> PathBuf {
+    // A fixed-system-drive fallback is safer than trusting the mutable process
+    // environment. The known-folder API is the normal path; failure is not
+    // expected on a supported Windows installation.
+    crate::process::known_program_data_dir()
+        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"))
+}
+
 pub fn program_data_dir() -> PathBuf {
-    let root = std::env::var_os("PROGRAMDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    root.join("minibook-toolkit")
+    machine_program_data_dir().join("minibook-toolkit")
 }
 
 /// Pre-rebrand machine-wide state root. Migrated once per machine at broker
 /// startup by [`migrate_legacy_program_data`]; never written afterwards.
 pub fn legacy_program_data_dir() -> PathBuf {
-    let root = std::env::var_os("PROGRAMDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    root.join("power-mode")
+    machine_program_data_dir().join("power-mode")
 }
 
 /// Directory containing the privileged runtime copy of the service binary.
@@ -733,21 +735,16 @@ fn stage_service_binary() -> Result<PathBuf, String> {
     if same_windows_path(&source, &target) {
         return Ok(target);
     }
-    let tmp = target.with_extension("exe.new");
-    std::fs::copy(&source, &tmp).map_err(|error| {
+    let bytes = std::fs::read(&source).map_err(|error| {
         format!(
-            "copy service binary {} -> {}: {error}",
-            source.display(),
-            tmp.display()
+            "read service binary {} for hardened staging: {error}",
+            source.display()
         )
     })?;
-    if let Ok(file) = std::fs::File::open(&tmp) {
-        let _ = file.sync_data();
-    }
-    std::fs::rename(&tmp, &target).map_err(|error| {
+    crate::fsatomic::write_file_atomic(&target, &bytes).map_err(|error| {
         format!(
-            "move service binary {} -> {}: {error}",
-            tmp.display(),
+            "stage service binary {} -> {}: {error}",
+            source.display(),
             target.display()
         )
     })?;

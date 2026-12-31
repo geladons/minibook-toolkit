@@ -332,6 +332,12 @@ enum BackendEvent {
     HwRecoveryFinished {
         result: Result<String, String>,
     },
+    /// Coarse hardware-setup progress. Download/extract stages are exact;
+    /// once UAC begins the event is only an honest waiting state because the
+    /// elevated helper intentionally exposes no meaningful percentage.
+    HwSetupProgress {
+        progress: crate::hwbootstrap::BootstrapProgress,
+    },
     /// Elevated service deploy/remove completed. The result text is already
     /// end-state-verified inside hwsetup; the UI additionally refreshes the
     /// snapshot afterwards because the operational truth is the pipe.
@@ -405,6 +411,7 @@ enum BackendEvent {
 /// The snapshot is a point-in-time truth copy; rendering never re-queries.
 #[derive(Debug, Clone)]
 pub struct HwUiSnapshot {
+    pub identity: crate::hwproto::ServiceIdentity,
     pub capabilities: crate::hwproto::ServiceCapabilities,
     pub fan: crate::hwproto::FanState,
 }
@@ -491,6 +498,7 @@ pub struct ToolkitApp {
     /// never proof of absence before the first worker completes.
     pub(crate) hw_legacy_service_present: bool,
     pub(crate) hw_setup_op_in_progress: bool,
+    pub(crate) hw_setup_progress: Option<crate::hwbootstrap::BootstrapProgress>,
     pub(crate) hw_setup_op_result: Option<Result<String, String>>,
     pub(crate) hw_rapl_reset_in_progress: bool,
     pub(crate) hw_rapl_reset_result: Option<Result<String, String>>,
@@ -839,6 +847,7 @@ impl ToolkitApp {
             hw_setup_state: None,
             hw_legacy_service_present: false,
             hw_setup_op_in_progress: false,
+            hw_setup_progress: None,
             hw_setup_op_result: None,
             hw_rapl_reset_in_progress: false,
             hw_rapl_reset_result: None,
@@ -1360,10 +1369,12 @@ impl ToolkitApp {
             .name("minibook-toolkit-hw-snapshot".to_owned())
             .spawn(move || {
                 let result = (|| {
+                    let identity = crate::hwclient::identity()
+                        .map_err(|error| error.to_string())?;
                     let capabilities = crate::hwclient::capabilities()
                         .map_err(|error| error.to_string())?;
                     let fan = crate::hwclient::fan_state().map_err(|error| error.to_string())?;
-                    Ok(HwUiSnapshot { capabilities, fan })
+                    Ok(HwUiSnapshot { identity, capabilities, fan })
                 })();
                 let setup = crate::hwsetup::detect_setup_state();
                 let legacy_service_present = crate::hwsetup::legacy_service_present();
@@ -1508,6 +1519,7 @@ impl ToolkitApp {
             return;
         }
         self.hw_setup_op_in_progress = true;
+        self.hw_setup_progress = None;
         self.hw_setup_op_result = None;
         crate::logging::log_line(&format!(
             "hardware service {} requested from settings",
@@ -1519,7 +1531,12 @@ impl ToolkitApp {
             .name("minibook-toolkit-hw-setup".to_owned())
             .spawn(move || {
                 let result = if deploy {
-                    crate::hwsetup::deploy_with_elevation()
+                    let progress_tx = tx.clone();
+                    let progress_ctx = egui_ctx.clone();
+                    crate::hwsetup::deploy_with_elevation_progress(move |progress| {
+                        let _ = progress_tx.send(BackendEvent::HwSetupProgress { progress });
+                        progress_ctx.request_repaint();
+                    })
                 } else {
                     crate::hwsetup::remove_with_elevation()
                 };
@@ -2730,8 +2747,12 @@ impl ToolkitApp {
                 }
                 self.device_export_result = Some(result);
             }
+            BackendEvent::HwSetupProgress { progress } => {
+                self.hw_setup_progress = Some(progress);
+            }
             BackendEvent::HwSetupOpFinished { result } => {
                 self.hw_setup_op_in_progress = false;
+                self.hw_setup_progress = None;
                 match &result {
                     Ok(detail) => crate::logging::log_line(&format!("hw service setup op: {detail}")),
                     Err(error) => crate::logging::log_line(&format!(

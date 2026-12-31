@@ -2410,6 +2410,22 @@ impl ToolkitApp {
             }
         });
 
+        if let Some(snapshot) = self.hw_snapshot.as_ref() {
+            if snapshot.identity.service_version != env!("CARGO_PKG_VERSION")
+                || snapshot.identity.protocol_version != crate::hwproto::PROTOCOL_VERSION
+            {
+                let text = strings
+                    .settings_hw_version_mismatch
+                    .replace("{service}", &snapshot.identity.service_version)
+                    .replace("{app}", env!("CARGO_PKG_VERSION"));
+                ui.label(
+                    egui::RichText::new(text)
+                        .size(10.0)
+                        .color(Color32::from_rgb(235, 175, 90)),
+                );
+            }
+        }
+
         // BinaryMissing is a deployment fact the user cannot fix from here —
         // render it as an explanation, never as a button.
         if matches!(setup_state, Some(crate::hwsetup::ServiceSetupState::BinaryMissing)) {
@@ -2433,11 +2449,18 @@ impl ToolkitApp {
             );
         }
 
-        // Action row: exactly what hwsetup's pure policy offers, never more —
-        // except that a legacy registration makes deploy/migrate meaningful
-        // in every SCM state because it is the rebrand repair path.
+        // Action row: the base SCM lifecycle policy, plus an explicit
+        // repair/update deploy when the service is already running. A legacy
+        // registration makes deploy/migrate meaningful in every SCM state
+        // because it is the rebrand repair path.
         if self.hw_setup_op_in_progress {
             caption(ui, strings.settings_hw_working);
+            if let Some(progress) = self.hw_setup_progress.as_ref() {
+                caption(
+                    ui,
+                    crate::i18n::hw_bootstrap_progress_text(self.lang, progress),
+                );
+            }
         } else if self.hw_legacy_service_present {
             if ui.button(strings.settings_hw_migrate_button).clicked() {
                 self.settings_actions.push(SettingsAction::DeployHwService);
@@ -2462,9 +2485,15 @@ impl ToolkitApp {
                     caption(ui, strings.settings_hw_deploy_consent);
                 }
                 Some(crate::hwsetup::SetupAction::RemoveOnly) => {
-                    if ui.button(strings.settings_hw_remove_button).clicked() {
-                        self.settings_actions.push(SettingsAction::RemoveHwService);
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(strings.settings_hw_repair_button).clicked() {
+                            self.settings_actions.push(SettingsAction::DeployHwService);
+                        }
+                        if ui.button(strings.settings_hw_remove_button).clicked() {
+                            self.settings_actions.push(SettingsAction::RemoveHwService);
+                        }
+                    });
+                    caption(ui, strings.settings_hw_repair_consent);
                     caption(ui, strings.settings_hw_remove_consent);
                 }
                 _ => {}

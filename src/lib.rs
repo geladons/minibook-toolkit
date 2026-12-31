@@ -22,6 +22,7 @@ pub mod energysaver;
 pub mod execstate;
 pub mod fanctl;
 pub mod fonts;
+pub(crate) mod fsatomic;
 pub mod hooks;
 pub mod hotkeys;
 pub mod syscontrol;
@@ -30,6 +31,7 @@ pub mod hwcore;
 pub mod hwproto;
 pub mod hwqual;
 pub mod hwsetup;
+pub mod hwbootstrap;
 #[cfg(windows)]
 pub mod hwbackend;
 #[cfg(windows)]
