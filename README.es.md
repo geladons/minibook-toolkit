@@ -16,11 +16,11 @@
 
 ## Estado
 
-Implementación clean-room desde cero, `0.18.0`, licencia MIT, sin código ni recursos de terceros. Windows es la plataforma principal verificada: el desarrollo y la validación se realizaron en un CHUWI MiniBook X real de uso diario (Intel U300), y cada medición observable externamente quedó registrada en [`AGENT_LOG.md`](AGENT_LOG.md). El backend de Linux está implementado contra `power-profiles-daemon` y verificado por compilación, pero aún no se ha ejecutado en hardware Linux físico. **497 pruebas automatizadas superadas.** El instalador 0.18.0 se probó sobre una copia de la app en ejecución.
+Implementación clean-room desde cero, `0.18.1`, licencia MIT, sin código ni recursos de terceros. Windows es la plataforma principal verificada: el desarrollo y la validación se realizaron en un CHUWI MiniBook X real de uso diario (Intel U300), y cada medición observable externamente quedó registrada en [`AGENT_LOG.md`](AGENT_LOG.md). El backend de Linux está implementado contra `power-profiles-daemon` y verificado por compilación, pero aún no se ha ejecutado en hardware Linux físico. **502 pruebas automatizadas superadas.** El instalador 0.18.1 se probó sobre una copia de la app en ejecución.
 
 ## Capturas de pantalla
 
-El panel desplegable se ancla al borde de la bandeja mediante el documentado `Shell_NotifyIconGetRect` — clic izquierdo en el icono. La telemetría en vivo (vatios de batería, CPU, RPM del ventilador) solo se actualiza mientras el panel es visible; en pantallas cortas y anchas, el panel se reordena en dos columnas según la escala de texto actual de Windows:
+El panel desplegable se ancla al borde de la bandeja mediante el documentado `Shell_NotifyIconGetRect` — clic derecho en el icono. El clic izquierdo abre el centro de control; Mayús+clic derecho abre el menú clásico de reserva. La telemetría en vivo (vatios de batería, CPU, RPM del ventilador) solo se actualiza mientras el panel es visible; en pantallas cortas y anchas, el panel se reordena en dos columnas según la escala de texto actual de Windows:
 
 <table>
 <tr>
@@ -76,7 +76,7 @@ Todo lo anterior está presente en la build actual. Los mecanismos exactos, las 
 
 ## Descarga e instalación (Windows)
 
-Las releases se distribuyen como instalador [Inno Setup](https://jrsoftware.org/), p. ej. `minibook-toolkit-0.18.0-setup.exe`. La instalación es solo para el usuario actual — sin derechos de administrador ni avisos UAC:
+Las releases se distribuyen como instalador [Inno Setup](https://jrsoftware.org/), p. ej. `minibook-toolkit-0.18.1-setup.exe`. La instalación es solo para el usuario actual — sin derechos de administrador ni avisos UAC:
 
 - archivos en `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - acceso directo del menú Inicio en `Programs\MiniBook Toolkit`,

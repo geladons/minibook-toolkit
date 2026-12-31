@@ -16,11 +16,11 @@
 
 ## Status
 
-Clean-Room-Implementierung von Grund auf, `0.18.0`, MIT-lizenziert, ohne fremden Code oder fremde Assets. Windows ist die primäre, verifizierte Plattform: Entwicklung und Validierung erfolgten auf einem realen, alltäglich genutzten CHUWI MiniBook X (Intel U300), und jede extern beobachtbare Messung ist in [`AGENT_LOG.md`](AGENT_LOG.md) dokumentiert. Das Linux-Backend ist gegen `power-profiles-daemon` implementiert und kompiliert geprüft, wurde aber noch nicht auf physischer Linux-Hardware ausgeführt. **497 automatisierte Tests bestanden.** Der 0.18.0-Installer wurde über einer laufenden Kopie der App getestet.
+Clean-Room-Implementierung von Grund auf, `0.18.1`, MIT-lizenziert, ohne fremden Code oder fremde Assets. Windows ist die primäre, verifizierte Plattform: Entwicklung und Validierung erfolgten auf einem realen, alltäglich genutzten CHUWI MiniBook X (Intel U300), und jede extern beobachtbare Messung ist in [`AGENT_LOG.md`](AGENT_LOG.md) dokumentiert. Das Linux-Backend ist gegen `power-profiles-daemon` implementiert und kompiliert geprüft, wurde aber noch nicht auf physischer Linux-Hardware ausgeführt. **502 automatisierte Tests bestanden.** Der 0.18.1-Installer wurde über einer laufenden Kopie der App getestet.
 
 ## Screenshots
 
-Das Flyout-Panel dockt über den dokumentierten `Shell_NotifyIconGetRect` an der Tray-Kante an — Linksklick auf das Symbol. Live-Telemetrie (Akku-Watt, CPU, Lüfterdrehzahl) aktualisiert sich nur, solange das Panel sichtbar ist; auf kurzen, breiten Displays legt sich das Panel beim aktuellen Windows-Textskalierungsfaktor in zwei Spalten um:
+Das Flyout-Panel dockt über den dokumentierten `Shell_NotifyIconGetRect` an der Tray-Kante an — Rechtsklick auf das Symbol. Linksklick öffnet das Kontrollzentrum; Umschalt+Rechtsklick öffnet das klassische Fallback-Menü. Live-Telemetrie (Akku-Watt, CPU, Lüfterdrehzahl) aktualisiert sich nur, solange das Panel sichtbar ist; auf kurzen, breiten Displays legt sich das Panel beim aktuellen Windows-Textskalierungsfaktor in zwei Spalten um:
 
 <table>
 <tr>
@@ -76,7 +76,7 @@ Alles oben Genannte ist in der aktuellen Build vorhanden. Die genauen Mechanisme
 
 ## Download und Installation (Windows)
 
-Releases werden als [Inno-Setup](https://jrsoftware.org/)-Installer verbreitet, z. B. `minibook-toolkit-0.18.0-setup.exe`. Die Installation gilt nur für den aktuellen Benutzer — keine Adminrechte und keine UAC-Abfragen:
+Releases werden als [Inno-Setup](https://jrsoftware.org/)-Installer verbreitet, z. B. `minibook-toolkit-0.18.1-setup.exe`. Die Installation gilt nur für den aktuellen Benutzer — keine Adminrechte und keine UAC-Abfragen:
 
 - Dateien unter `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - Startmenü-Eintrag unter `Programs\MiniBook Toolkit`,

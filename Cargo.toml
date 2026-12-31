@@ -1,6 +1,6 @@
 [package]
 name = "minibook-toolkit"
-version = "0.18.0"
+version = "0.18.1"
 edition = "2021"
 license = "MIT"
 description = "A lightweight tray utility for switching Eco, Normal and Max power modes"

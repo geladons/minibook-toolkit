@@ -185,6 +185,12 @@ impl ToolkitApp {
         self.store.config.onboarding.status = terminal;
         if self.save_config() {
             self.onboarding = None;
+            // First-run completion must not end in an apparently vanished
+            // application. The control center opens once through the normal
+            // deferred cross-viewport path; a deliberate Skip remains quiet.
+            if terminal == OnboardingStatus::Completed {
+                self.open_settings_clicked = true;
+            }
         } else {
             self.store.config.onboarding.status = OnboardingStatus::InProgress;
             if let Some(state) = self.onboarding.as_mut() {

@@ -1,8 +1,9 @@
 //! Flyout panel — the primary round-6 UX surface (EarTrumpet pattern).
 //!
 //! A borderless, translucent, always-on-top child viewport anchored to the
-//! tray icon. Left-click toggles it; right-click keeps the classic menu as
-//! the power-user fallback. The panel closes on focus loss (after a grace
+//! tray icon. Right-click toggles it; left-click opens the main control
+//! center directly. Shift+right-click keeps the classic menu as the explicit
+//! power-user/rendering fallback. The panel closes on focus loss (after a grace
 //! period covering the focus transition), on Escape, on a second tray click,
 //! and never blocks the zero-idle invariant: live data is sampled at 1 Hz
 //! strictly while the panel is visible, and a destroyed panel costs nothing.
@@ -740,6 +741,11 @@ fn spawn_panel_telemetry() -> (mpsc::Receiver<PanelTelemetry>, Arc<AtomicBool>) 
 pub struct PanelState {
     pub visible: bool,
     pub opened_at: Instant,
+    /// Number of times the immediate-viewport closure actually reached the
+    /// panel renderer. This is best-effort liveness evidence, not proof that
+    /// the compositor presented pixels; it exists so a viewport-creation
+    /// failure can fall back to the native menu instead of failing silently.
+    pub rendered_frames: u64,
     /// Focus-transition grace: the window needs a few frames to actually
     /// receive focus after being shown. Before this deadline a `focused =
     /// false` reading means "not yet", after it it means "user clicked away".
@@ -800,6 +806,7 @@ impl PanelState {
         Self {
             visible: true,
             opened_at: now,
+            rendered_frames: 0,
             focus_grace_until: now + Duration::from_millis(600),
             focus_once_gained: false,
             focus_lost_since: None,
@@ -1140,9 +1147,33 @@ impl ToolkitApp {
                 }
             },
         );
+
+        // Best-effort renderer fallback. The counter proves that the
+        // immediate-viewport closure reached our renderer; it cannot prove
+        // that the window system composited pixels, so this is not a magic
+        // guarantee. It does catch the practical silent failure mode where
+        // the child viewport never materializes/renders at all: after a
+        // bounded grace period the native menu is opened instead of leaving
+        // the user with no control surface. Shift+right-click remains the
+        // deliberate manual fallback even for failures this counter cannot
+        // represent.
+        let render_failed = self.panel.as_ref().is_some_and(|panel| {
+            panel.opened_at.elapsed() >= Duration::from_millis(1500)
+                && panel.rendered_frames == 0
+        });
+        if render_failed {
+            crate::logging::log_line(
+                "panel render fallback: immediate viewport produced no renderer pass within 1500 ms; opening native menu",
+            );
+            self.close_panel(ctx);
+            self.open_native_menu(ctx);
+        }
     }
 
     fn render_panel(&mut self, ui: &mut egui::Ui, wide: bool) {
+        if let Some(panel) = self.panel.as_mut() {
+            panel.rendered_frames = panel.rendered_frames.saturating_add(1);
+        }
         let strings = crate::i18n::strings(self.lang);
         let opacity = self.store.config.widget_opacity;
         let outer = ui.max_rect();
@@ -1393,7 +1424,8 @@ impl ToolkitApp {
                 strings.panel_settings_button,
                 Some(&theme::draw_gear),
                 0.0,
-            );
+            )
+            .on_hover_text(strings.panel_settings_tooltip);
             gear_resp.widget_info(|| {
                 egui::WidgetInfo::labeled(
                     egui::Role::Button,

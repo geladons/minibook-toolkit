@@ -70,7 +70,7 @@ pub enum WidgetAction {
     ToggleAgentMode,
     ToggleKeepScreenOn,
     DisplayOffNow,
-    OpenPanel,
+    OpenControlCenter,
 }
 
 pub fn show_widget(
@@ -185,15 +185,15 @@ pub fn show_widget(
         actions.push(WidgetAction::ToggleKeepScreenOn);
     }
     chip_x += screen_width + 6.0;
-    let open_width = measure_chip(ui, strings.widget_open_panel) + 18.0;
+    let open_width = measure_chip(ui, strings.widget_open_control_center) + 18.0;
     if action_chip(
         ui,
         Pos2::new(chip_x, chips_y),
         Vec2::new(open_width, chip_h),
-        strings.widget_open_panel,
-        None,
+        strings.widget_open_control_center,
+        Some(strings.widget_open_control_center_tooltip),
     ) {
-        actions.push(WidgetAction::OpenPanel);
+        actions.push(WidgetAction::OpenControlCenter);
     }
     chip_x += open_width + 6.0;
     let off_width = measure_chip(ui, strings.panel_display_off_button) + 18.0;

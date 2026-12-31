@@ -16,11 +16,11 @@
 
 ## Status
 
-Clean-room implementation, `0.18.0`, MIT-licensed, no third-party product code or assets. Windows is the primary tested platform — developed and validated on a real CHUWI MiniBook X (Intel U300) daily driver, with every externally observable measurement recorded in [`AGENT_LOG.md`](AGENT_LOG.md). The Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not yet run on physical Linux hardware. **497 automated tests passed.** The 0.18.0 installer was tested over a running copy of the app.
+Clean-room implementation, `0.18.1`, MIT-licensed, no third-party product code or assets. Windows is the primary tested platform — developed and validated on a real CHUWI MiniBook X (Intel U300) daily driver, with every externally observable measurement recorded in [`AGENT_LOG.md`](AGENT_LOG.md). The Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not yet run on physical Linux hardware. **502 automated tests passed.** The 0.18.1 installer was tested over a running copy of the app.
 
 ## Screenshots
 
-The flyout panel anchors to the tray edge through the documented `Shell_NotifyIconGetRect` — left-click the icon. Live telemetry (battery watts, CPU, fan rpm) updates only while the panel is visible; on short, wide displays the panel reflows into two columns at the current Windows text scale:
+The flyout panel anchors to the tray edge through the documented `Shell_NotifyIconGetRect` — right-click the tray icon. Left-click opens the control center; Shift+right-click opens the classic fallback menu. Live telemetry (battery watts, CPU, fan rpm) updates only while the panel is visible; on short, wide displays the panel reflows into two columns at the current Windows text scale:
 
 <table>
 <tr>
@@ -76,7 +76,7 @@ Everything above ships in the current build. The exact mechanisms, negative evid
 
 ## Download and install (Windows)
 
-Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `minibook-toolkit-0.18.0-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
+Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `minibook-toolkit-0.18.1-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
 
 - files into `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - a Start Menu shortcut in `Programs\MiniBook Toolkit`,

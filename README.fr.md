@@ -16,11 +16,11 @@
 
 ## État
 
-Implémentation clean-room, `0.18.0`, sous licence MIT, sans code ni ressources provenant de produits tiers. Windows est la principale plateforme testée — développement et validation ont été réalisés sur un vrai CHUWI MiniBook X (Intel U300) utilisé quotidiennement, et chaque mesure observable depuis l'extérieur est consignée dans [`AGENT_LOG.md`](AGENT_LOG.md). Le backend Linux est implémenté contre `power-profiles-daemon` et vérifié à la compilation, mais n'a pas encore été exécuté sur du matériel Linux physique. **497 tests automatisés réussis.** L'installeur 0.18.0 a été testé sur une copie de l'application en cours d'exécution.
+Implémentation clean-room, `0.18.1`, sous licence MIT, sans code ni ressources provenant de produits tiers. Windows est la principale plateforme testée — développement et validation ont été réalisés sur un vrai CHUWI MiniBook X (Intel U300) utilisé quotidiennement, et chaque mesure observable depuis l'extérieur est consignée dans [`AGENT_LOG.md`](AGENT_LOG.md). Le backend Linux est implémenté contre `power-profiles-daemon` et vérifié à la compilation, mais n'a pas encore été exécuté sur du matériel Linux physique. **502 tests automatisés réussis.** L'installeur 0.18.1 a été testé sur une copie de l'application en cours d'exécution.
 
 ## Captures d'écran
 
-Le panneau déroulant s'ancre au bord de la zone de notification grâce à l'API documentée `Shell_NotifyIconGetRect` — cliquez avec le bouton gauche sur l'icône. La télémétrie en direct (watts de la batterie, CPU, régime du ventilateur) n'est mise à jour que pendant que le panneau est visible ; sur les écrans courts et larges, le panneau se réorganise en deux colonnes selon l'échelle de texte Windows actuelle :
+Le panneau déroulant s'ancre au bord de la zone de notification grâce à l'API documentée `Shell_NotifyIconGetRect` — cliquez avec le bouton droit sur l'icône. Le clic gauche ouvre le centre de contrôle ; Maj+clic droit ouvre le menu classique de secours. La télémétrie en direct (watts de la batterie, CPU, régime du ventilateur) n'est mise à jour que pendant que le panneau est visible ; sur les écrans courts et larges, le panneau se réorganise en deux colonnes selon l'échelle de texte Windows actuelle :
 
 <table>
 <tr>
@@ -76,7 +76,7 @@ Tout ce qui précède est livré dans le build actuel. Les mécanismes exacts, l
 
 ## Téléchargement et installation (Windows)
 
-Les releases fournissent un installeur [Inno Setup](https://jrsoftware.org/), par exemple `minibook-toolkit-0.18.0-setup.exe`. Il s'installe uniquement pour l'utilisateur actuel — sans droits administrateur et sans invite UAC :
+Les releases fournissent un installeur [Inno Setup](https://jrsoftware.org/), par exemple `minibook-toolkit-0.18.1-setup.exe`. Il s'installe uniquement pour l'utilisateur actuel — sans droits administrateur et sans invite UAC :
 
 - fichiers dans `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - raccourci du menu Démarrer dans `Programs\MiniBook Toolkit`,

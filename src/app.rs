@@ -1088,6 +1088,43 @@ impl ToolkitApp {
         self.start_rtcwake_op();
     }
 
+    /// Open or focus the main control-center window. This is the left-click
+    /// tray action: the primary path must lead to the document window users
+    /// expect, not hide it behind a flyout icon. Repeated clicks focus the
+    /// already-open window instead of looking dead.
+    pub(crate) fn open_control_center(&mut self, ctx: &egui::Context) {
+        if self.panel.is_some() {
+            self.close_panel(ctx);
+        }
+        if self.settings.is_none() {
+            self.open_settings();
+        }
+        let viewport = egui::ViewportId::from_hash_of(crate::settings::SETTINGS_VIEWPORT_ID);
+        ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+    }
+
+    /// Open the rendering-independent native menu. The custom panel is the
+    /// normal right-click surface, but it must never become the only way to
+    /// reach core operations: Shift+right-click and the render-failure
+    /// watchdog both land here. The native menu runs a modal nested loop and
+    /// returns only after it closes.
+    pub(crate) fn open_native_menu(&mut self, ctx: &egui::Context) {
+        if self.panel.is_some() {
+            self.close_panel(ctx);
+        }
+        #[cfg(windows)]
+        crate::wintray::watch_menu_and_restore_focus();
+        if let Some(tray) = self.tray.as_ref() {
+            crate::logging::log_line("native menu fallback: opening");
+            tray.show_native_menu();
+            crate::logging::log_line("native menu fallback: closed");
+        } else {
+            crate::logging::log_line("native menu requested while the tray controller is absent");
+        }
+    }
+
     fn process_command(&mut self, ctx: &egui::Context, command: TrayCommand) {
         match command {
             TrayCommand::SetMode(mode) => self.apply_mode(mode),
@@ -1095,12 +1132,8 @@ impl ToolkitApp {
             TrayCommand::TogglePanel => self.toggle_panel(ctx),
             TrayCommand::ClosePanel => self.close_panel(ctx),
             TrayCommand::ToggleWidget => self.set_widget_visible(ctx, !self.widget.visible),
-            TrayCommand::ShowWidget => self.set_widget_visible(ctx, true),
-            TrayCommand::OpenSettings => {
-                if self.settings.is_none() {
-                    self.open_settings();
-                }
-            }
+            TrayCommand::OpenSettings => self.open_control_center(ctx),
+            TrayCommand::OpenNativeMenu => self.open_native_menu(ctx),
             TrayCommand::ToggleAutostart => self.toggle_autostart(),
             TrayCommand::ToggleAgentMode => self.set_agent_mode(!self.store.config.agent_mode),
             TrayCommand::ToggleKeepScreenOn => {
@@ -1110,11 +1143,7 @@ impl ToolkitApp {
             TrayCommand::SetPowerButtonAction(action) => self.set_power_button_action(action),
             TrayCommand::ConfigureThrottleStop => self.configure_throttlestop(),
             TrayCommand::OpenConfig => self.open_config(),
-            TrayCommand::TrayRightClick => {
-                #[cfg(windows)]
-                crate::wintray::watch_menu_and_restore_focus();
-            }
-            TrayCommand::TrayLeftClickRect { x, y, w, h } => {
+            TrayCommand::TrayClickRect { x, y, w, h } => {
                 self.last_tray_click_rect = Some((x, y, w, h));
             }
             TrayCommand::About => {
@@ -4858,9 +4887,7 @@ impl eframe::App for ToolkitApp {
         }
         if self.open_settings_clicked {
             self.open_settings_clicked = false;
-            if self.settings.is_none() {
-                self.open_settings();
-            }
+            self.open_control_center(ctx);
         }
         if self.toggle_widget_clicked {
             self.toggle_widget_clicked = false;
@@ -4924,7 +4951,7 @@ impl eframe::App for ToolkitApp {
                     self.set_keep_screen_on(next);
                 }
                 WidgetAction::DisplayOffNow => self.display_off_now(),
-                WidgetAction::OpenPanel => self.open_panel(&ctx),
+                WidgetAction::OpenControlCenter => self.open_control_center(&ctx),
             }
         }
 

@@ -16,11 +16,11 @@
 
 ## 状态
 
-净室（clean-room）实现，`0.18.0`，MIT 许可证，不含任何第三方产品代码或资源。Windows 是主要测试平台——在一台真实日常使用的 CHUWI MiniBook X（Intel U300）上开发并验证，每一项外部可观测的测量都记录在 [`AGENT_LOG.md`](AGENT_LOG.md) 中。Linux 后端基于 `power-profiles-daemon` 实现并通过编译检查，但尚未在实体 Linux 硬件上运行。**497 个自动化测试全部通过。** 0.18.0 安装程序已在运行中的程序副本上验证。
+净室（clean-room）实现，`0.18.1`，MIT 许可证，不含任何第三方产品代码或资源。Windows 是主要测试平台——在一台真实日常使用的 CHUWI MiniBook X（Intel U300）上开发并验证，每一项外部可观测的测量都记录在 [`AGENT_LOG.md`](AGENT_LOG.md) 中。Linux 后端基于 `power-profiles-daemon` 实现并通过编译检查，但尚未在实体 Linux 硬件上运行。**502 个自动化测试全部通过。** 0.18.1 安装程序已在运行中的程序副本上验证。
 
 ## 截图
 
-弹出面板通过文档记载的 `Shell_NotifyIconGetRect` 锚定到托盘边缘——左键单击图标即可。实时遥测（电池功率、CPU、风扇转速）仅在面板可见时更新；在短而宽的显示器上，面板会按当前 Windows 文本缩放比例重排为两列：
+弹出面板通过文档记载的 `Shell_NotifyIconGetRect` 锚定到托盘边缘——右键单击托盘图标即可。左键单击会打开控制中心；Shift+右键单击会打开经典备用菜单。实时遥测（电池功率、CPU、风扇转速）仅在面板可见时更新；在短而宽的显示器上，面板会按当前 Windows 文本缩放比例重排为两列：
 
 <table>
 <tr>
@@ -76,7 +76,7 @@
 
 ## 下载与安装 (Windows)
 
-发布版本提供 [Inno Setup](https://jrsoftware.org/) 安装程序，例如 `minibook-toolkit-0.18.0-setup.exe`。它仅为当前用户安装——无需管理员权限，无 UAC 提示：
+发布版本提供 [Inno Setup](https://jrsoftware.org/) 安装程序，例如 `minibook-toolkit-0.18.1-setup.exe`。它仅为当前用户安装——无需管理员权限，无 UAC 提示：
 
 - 文件安装到 `%LOCALAPPDATA%\Programs\minibook-toolkit`，
 - 「开始」菜单快捷方式位于 `Programs\MiniBook Toolkit`，

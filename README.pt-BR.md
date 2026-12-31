@@ -16,11 +16,11 @@
 
 ## Status
 
-Implementação clean-room do zero, `0.18.0`, licenciada sob MIT, sem código ou recursos de produtos de terceiros. Windows é a plataforma principal testada — desenvolvido e validado em um CHUWI MiniBook X (Intel U300) real usado diariamente, com cada medição observável externamente registrada em [`AGENT_LOG.md`](AGENT_LOG.md). O backend de Linux está implementado contra `power-profiles-daemon` e passa por verificação de compilação, mas ainda não foi executado em hardware Linux físico. **497 testes automatizados aprovados.** O instalador 0.18.0 foi testado sobre uma cópia do aplicativo em execução.
+Implementação clean-room do zero, `0.18.1`, licenciada sob MIT, sem código ou recursos de produtos de terceiros. Windows é a plataforma principal testada — desenvolvido e validado em um CHUWI MiniBook X (Intel U300) real usado diariamente, com cada medição observável externamente registrada em [`AGENT_LOG.md`](AGENT_LOG.md). O backend de Linux está implementado contra `power-profiles-daemon` e passa por verificação de compilação, mas ainda não foi executado em hardware Linux físico. **502 testes automatizados aprovados.** O instalador 0.18.1 foi testado sobre uma cópia do aplicativo em execução.
 
 ## Capturas de tela
 
-O painel desdobrável é ancorado à borda da bandeja por meio do documentado `Shell_NotifyIconGetRect` — clique com o botão esquerdo no ícone. A telemetria ao vivo (watts da bateria, CPU, rpm do ventilador) só é atualizada enquanto o painel está visível; em telas com pouca altura e muita largura, o painel se reorganiza em duas colunas conforme a escala de texto atual do Windows:
+O painel desdobrável é ancorado à borda da bandeja por meio do documentado `Shell_NotifyIconGetRect` — clique com o botão direito no ícone. O clique esquerdo abre a central de controle; Shift+clique direito abre o menu clássico de fallback. A telemetria ao vivo (watts da bateria, CPU, rpm do ventilador) só é atualizada enquanto o painel está visível; em telas com pouca altura e muita largura, o painel se reorganiza em duas colunas conforme a escala de texto atual do Windows:
 
 <table>
 <tr>
@@ -76,7 +76,7 @@ Tudo acima está presente no build atual. Os mecanismos exatos, as evidências n
 
 ## Download e instalação (Windows)
 
-As versões são distribuídas com um instalador [Inno Setup](https://jrsoftware.org/), por exemplo `minibook-toolkit-0.18.0-setup.exe`. Ele instala apenas para o usuário atual — sem direitos de administrador, sem aviso de UAC:
+As versões são distribuídas com um instalador [Inno Setup](https://jrsoftware.org/), por exemplo `minibook-toolkit-0.18.1-setup.exe`. Ele instala apenas para o usuário atual — sem direitos de administrador, sem aviso de UAC:
 
 - arquivos em `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - um atalho no Menu Iniciar em `Programs\MiniBook Toolkit`,

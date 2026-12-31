@@ -97,6 +97,8 @@ pub struct Strings {
     pub menu_show_widget: &'static str,
     pub menu_settings: &'static str,
     pub menu_open_settings: &'static str,
+    pub tray_tooltip_hint: &'static str,
+    pub menu_advanced_settings: &'static str,
     pub menu_autostart: &'static str,
     pub menu_power_button: &'static str,
     pub menu_configure_ts: &'static str,
@@ -153,6 +155,7 @@ pub struct Strings {
     pub panel_unavailable: &'static str,
     pub unit_gb: &'static str,
     pub panel_settings_button: &'static str,
+    pub panel_settings_tooltip: &'static str,
     pub panel_widget_button: &'static str,
     pub panel_display_off_button: &'static str,
     pub panel_agent_mode: &'static str,
@@ -197,7 +200,8 @@ pub struct Strings {
     pub widget_agent: &'static str,
     pub widget_screen: &'static str,
     pub widget_display_off: &'static str,
-    pub widget_open_panel: &'static str,
+    pub widget_open_control_center: &'static str,
+    pub widget_open_control_center_tooltip: &'static str,
     pub widget_drag_hint: &'static str,
 
     // -- settings window ---------------------------------------------------------
@@ -890,7 +894,9 @@ pub const EN: Strings = Strings {
     display_off_wake_hint: "Move the mouse or press any key to wake the display.",
     menu_show_widget: "Show widget",
     menu_settings: "Settings",
-    menu_open_settings: "Open settings window",
+    menu_open_settings: "Open control center",
+    tray_tooltip_hint: "Left-click: control center · Right-click: quick controls",
+    menu_advanced_settings: "Advanced settings",
     menu_autostart: "Start with operating system",
     menu_power_button: "Power button action",
     menu_configure_ts: "Configure ThrottleStop for invisible start",
@@ -944,6 +950,7 @@ pub const EN: Strings = Strings {
     panel_unavailable: "unavailable",
     unit_gb: "GiB",
     panel_settings_button: "Settings",
+    panel_settings_tooltip: "Open the control center",
     panel_widget_button: "Widget",
     panel_display_off_button: "Display off",
     panel_agent_mode: "Agent mode",
@@ -983,7 +990,8 @@ pub const EN: Strings = Strings {
     widget_agent: "Agent",
     widget_screen: "Screen",
     widget_display_off: "Display off",
-    widget_open_panel: "Open",
+    widget_open_control_center: "Open",
+    widget_open_control_center_tooltip: "Open the control center",
     widget_drag_hint: "drag here",
 
     settings_title: "MiniBook Toolkit settings",
@@ -1413,17 +1421,17 @@ pub const EN: Strings = Strings {
     onboarding_hw_cap_fan_read: "fan telemetry",
     onboarding_hw_cap_fan_control: "fan control",
     onboarding_done_headline: "You are ready",
-    onboarding_done_body: "MiniBook Toolkit now lives in the system tray. Left-click the tray icon for the quick panel; right-click it for the classic menu.",
-    onboarding_done_point_tray: "System tray — switch Eco, Normal and Max or open the classic menu.",
+    onboarding_done_body: "MiniBook Toolkit now lives in the system tray. Left-click the tray icon to open the control center; right-click it for quick controls. Shift+right-click opens the classic fallback menu.",
+    onboarding_done_point_tray: "System tray — left-click for the control center, right-click for Eco, Normal and Max quick controls.",
     onboarding_done_point_panel: "Quick panel — live battery and CPU, radios, display actions and protection toggles.",
     onboarding_done_point_settings: "Settings — sleep guardian, hotkeys, automation, devices, hardware and this wizard.",
     onboarding_done_settings_note: "You can reopen this wizard manually from Settings → About. It will not appear automatically again after you finish or skip it.",
     onboarding_back: "Back",
     onboarding_next: "Next",
     onboarding_skip: "Skip",
-    onboarding_finish: "Finish",
+    onboarding_finish: "Open control center",
     onboarding_close_means_skip: "Closing this window counts as skipping.",
-    onboarding_save_error: "The wizard outcome could not be saved. Please try Finish or Skip again; otherwise it may reappear once on the next launch.",
+    onboarding_save_error: "The wizard outcome could not be saved. Please try again; otherwise it may reappear once on the next launch.",
     onboarding_rerun_button: "Reopen first-run wizard",
     onboarding_rerun_note: "Manual re-entry for review; the automatic first-run prompt remains one-shot.",
     settings_about_tagline: "User-level Eco / Normal / Max power switching. Windows: powercfg schemes. Linux: power-profiles-daemon.",
@@ -1449,7 +1457,9 @@ pub const RU: Strings = Strings {
     display_off_wake_hint: "Чтобы снова включить экран, пошевелите мышью или нажмите любую клавишу.",
     menu_show_widget: "Показать виджет",
     menu_settings: "Настройки",
-    menu_open_settings: "Открыть окно настроек",
+    menu_open_settings: "Открыть центр управления",
+    tray_tooltip_hint: "ЛКМ: центр управления · ПКМ: быстрые действия",
+    menu_advanced_settings: "Расширенные настройки",
     menu_autostart: "Запускать с системой",
     menu_power_button: "Действие кнопки питания",
     menu_configure_ts: "Настроить невидимый запуск ThrottleStop",
@@ -1503,6 +1513,7 @@ pub const RU: Strings = Strings {
     panel_unavailable: "нет данных",
     unit_gb: "ГиБ",
     panel_settings_button: "Настройки",
+    panel_settings_tooltip: "Открыть центр управления",
     panel_widget_button: "Виджет",
     panel_display_off_button: "Экран выкл",
     panel_agent_mode: "Агент-режим",
@@ -1542,7 +1553,8 @@ pub const RU: Strings = Strings {
     widget_agent: "Агент",
     widget_screen: "Экран",
     widget_display_off: "Экран выкл",
-    widget_open_panel: "Открыть",
+    widget_open_control_center: "Открыть",
+    widget_open_control_center_tooltip: "Открыть центр управления",
     widget_drag_hint: "перетаскивать здесь",
 
     settings_title: "Настройки MiniBook Toolkit",
@@ -1972,17 +1984,17 @@ pub const RU: Strings = Strings {
     onboarding_hw_cap_fan_read: "телеметрия вентилятора",
     onboarding_hw_cap_fan_control: "управление вентилятором",
     onboarding_done_headline: "Всё готово",
-    onboarding_done_body: "MiniBook Toolkit теперь находится в системном трее. Левый щелчок по значку открывает быструю панель; правый — классическое меню.",
-    onboarding_done_point_tray: "Системный трей — переключение Eco, Normal и Max или классическое меню.",
+    onboarding_done_body: "MiniBook Toolkit теперь находится в системном трее. Левый щелчок по значку открывает центр управления; правый — быстрые элементы управления. Shift+правый щелчок открывает классическое резервное меню.",
+    onboarding_done_point_tray: "Системный трей — левый щелчок открывает центр управления, правый — быстрое переключение Eco, Normal и Max.",
     onboarding_done_point_panel: "Быстрая панель — батарея и ЦП в реальном времени, радиомодули, экран и защитные переключатели.",
     onboarding_done_point_settings: "Настройки — страж сна, горячие клавиши, автоматика, устройства, оборудование и этот мастер.",
     onboarding_done_settings_note: "Мастер можно вручную открыть повторно в Настройки → О программе. После завершения или пропуска он больше не появится автоматически.",
     onboarding_back: "Назад",
     onboarding_next: "Далее",
     onboarding_skip: "Пропустить",
-    onboarding_finish: "Готово",
+    onboarding_finish: "Открыть центр управления",
     onboarding_close_means_skip: "Закрытие окна считается пропуском.",
-    onboarding_save_error: "Не удалось сохранить результат работы мастера. Попробуйте ещё раз нажать «Готово» или «Пропустить»; иначе мастер может появиться ещё один раз при следующем запуске.",
+    onboarding_save_error: "Не удалось сохранить результат работы мастера. Попробуйте ещё раз; иначе мастер может появиться ещё один раз при следующем запуске.",
     onboarding_rerun_button: "Открыть мастер первого запуска",
     onboarding_rerun_note: "Ручной повторный просмотр; автоматический мастер первого запуска остаётся одноразовым.",
     settings_about_tagline: "Переключение режимов Эко / Нормальный / Максимум на уровне пользователя. Windows: схемы powercfg. Linux: power-profiles-daemon.",
@@ -2005,6 +2017,22 @@ mod tests {
             assert!(!s.panel_title.is_empty());
             assert!(!s.settings_title.is_empty());
             assert!(!s.settings_pb_warning.is_empty());
+        }
+    }
+
+    #[test]
+    fn primary_surfaces_name_the_control_center() {
+        for lang in [Lang::En, Lang::Ru] {
+            let s = strings(lang);
+            for text in [
+                s.menu_open_settings,
+                s.tray_tooltip_hint,
+                s.panel_settings_tooltip,
+                s.widget_open_control_center_tooltip,
+                s.onboarding_finish,
+            ] {
+                assert!(text.contains("control center") || text.contains("центр управления"));
+            }
         }
     }
 

@@ -33,17 +33,56 @@ pub(crate) fn effective_tray_icon_guid() -> u128 {
     TRAY_ICON_GUID
 }
 
+/// Physical Shift state at the instant of the tray click. egui/winit modifier
+/// state is unreliable here because the click is delivered to the shell's tray
+/// icon while another application usually owns keyboard focus.
+#[cfg(windows)]
+fn shift_pressed() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    const VK_SHIFT: i32 = 0x10;
+    unsafe { (GetAsyncKeyState(VK_SHIFT) as u16) & 0x8000 != 0 }
+}
+
+#[cfg(not(windows))]
+fn shift_pressed() -> bool {
+    false
+}
+
+/// The click-to-command policy in one pure function so the interaction model
+/// is testable without registering a real shell tray icon. Mouse-down is
+/// deliberately ignored: tray-icon reports both down and up, and acting on
+/// both would toggle surfaces twice within one physical click.
+fn click_command(
+    button: MouseButton,
+    state: MouseButtonState,
+    shift: bool,
+) -> Option<TrayCommand> {
+    if state != MouseButtonState::Up {
+        return None;
+    }
+    match button {
+        MouseButton::Left => Some(TrayCommand::OpenSettings),
+        MouseButton::Right if shift => Some(TrayCommand::OpenNativeMenu),
+        MouseButton::Right => Some(TrayCommand::TogglePanel),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrayCommand {
     SetMode(Mode),
     RefreshMode,
-    /// Left click on the tray icon toggles the flyout panel (round-6 primary
-    /// UX surface, replacing the click-to-refresh pattern).
+    /// Right click on the tray icon toggles the flyout quick-controls panel.
     TogglePanel,
     ClosePanel,
     ToggleWidget,
-    ShowWidget,
+    /// Left click opens/focuses the main control-center window directly.
     OpenSettings,
+    /// Shift+right-click and the panel-render fallback open the native menu.
+    OpenNativeMenu,
     ToggleAutostart,
     ToggleAgentMode,
     ToggleKeepScreenOn,
@@ -51,12 +90,9 @@ pub enum TrayCommand {
     SetPowerButtonAction(PowerButtonAction),
     ConfigureThrottleStop,
     OpenConfig,
-    /// Right button pressed on the tray icon: the native menu is about to
-    /// open. Triggers the focus-restoration watcher.
-    TrayRightClick,
-    /// Physical pixel rect of the tray icon as delivered with the click
-    /// event — fallback anchor for the panel.
-    TrayLeftClickRect { x: f64, y: f64, w: f64, h: f64 },
+    /// Physical pixel rect of the tray icon as delivered with either click
+    /// event — fallback anchor for the panel and tray-monitor selection.
+    TrayClickRect { x: f64, y: f64, w: f64, h: f64 },
     About,
     Exit,
 }
@@ -209,10 +245,7 @@ impl PreparedTray {
             cfg!(windows),
             None,
         );
-        let settings_menu = Submenu::new(strings.settings_title, true);
-        settings_menu
-            .append(&open_settings_item)
-            .map_err(|err| format!("build settings menu: {err}"))?;
+        let settings_menu = Submenu::new(strings.menu_advanced_settings, true);
         settings_menu
             .append(&autostart_item)
             .map_err(|err| format!("build settings menu: {err}"))?;
@@ -230,7 +263,9 @@ impl PreparedTray {
         let exit_item = MenuItem::with_id("app.exit", strings.menu_exit, true, None);
 
         for item in [
-            &eco_item as &dyn tray_icon::menu::IsMenuItem,
+            &open_settings_item as &dyn tray_icon::menu::IsMenuItem,
+            &PredefinedMenuItem::separator(),
+            &eco_item,
             &normal_item,
             &max_item,
             &PredefinedMenuItem::separator(),
@@ -276,23 +311,31 @@ impl PreparedTray {
     /// re-adding a duplicate GUID is not a defined operation.
     fn register(self, mode: Option<Mode>, lang: Lang) -> Result<TrayParts, String> {
         let strings = strings(lang);
-        let tooltip = match mode {
-            Some(mode) => format!("MiniBook Toolkit — {mode}"),
-            None => format!("MiniBook Toolkit — {}", strings.mode_custom),
+        let mode_text = match mode {
+            Some(mode) => mode.to_string(),
+            None => strings.mode_custom.to_owned(),
         };
+        let tooltip = format!(
+            "MiniBook Toolkit — {mode_text}
+{}",
+            strings.tray_tooltip_hint
+        );
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(self.menu))
             .with_tooltip(tooltip)
             .with_icon(self.icon)
-            // Round-6 interaction model: LEFT click owns the flyout panel, so
-            // the native menu must NOT open on left clicks. tray-icon defaults
-            // `menu_on_left_click` to true — with it, every left click entered
-            // the modal TrackPopupMenu nested loop and the panel never stood
-            // a chance (measured in round-6 validation: popup window #32768
-            // appeared instead of the panel, focus stranding on the invisible
-            // tray window). The right-click menu is unaffected and remains the
-            // power-user fallback.
+            // Interaction model: LEFT click owns the main control center and
+            // RIGHT click owns the custom quick-controls panel. Neither may
+            // enter the native menu's modal TrackPopupMenu loop automatically.
+            // tray-icon defaults `menu_on_left_click` to true — with it, every
+            // left click historically entered that nested loop and custom UI
+            // never stood a chance (measured in round-6 validation: popup
+            // window #32768 appeared instead of the panel, focus stranding on
+            // the invisible tray window). The native menu still exists as the
+            // explicit Shift+right-click/render-fallback surface and is opened
+            // manually through `show_native_menu`.
             .with_menu_on_left_click(false)
+            .with_menu_on_right_click(false)
             // Fixed per-application identity, see TRAY_ICON_GUID.
             .with_guid(effective_tray_icon_guid())
             .build()
@@ -328,6 +371,17 @@ pub struct TrayController {
 }
 
 impl TrayController {
+    /// Manually open the classic native menu at the tray icon. This is a
+    /// modal nested Win32 message loop on Windows, so callers start the focus
+    /// restoration watcher before invoking it. The menu remains deliberately
+    /// available even though right-click now owns the custom panel: it is the
+    /// rendering-independent fallback and the power-user surface.
+    pub fn show_native_menu(&self) {
+        if let Some(parts) = &self.parts {
+            parts.tray.show_menu();
+        }
+    }
+
     /// Reflect `mode` in the tray: checked menu items, icon image and tooltip
     /// text. `None` is the honest custom/foreign-scheme state.
     ///
@@ -558,51 +612,34 @@ fn install_event_handlers(
     TrayIconEvent::set_event_handler(Some(move |event| {
         let command = match event {
             TrayIconEvent::Click {
-                button: MouseButton::Left,
+                button,
                 button_state,
                 rect,
                 position,
                 ..
             } => {
-                if let Ok(sender) = tray_sender.lock() {
-                    let _ = sender.send(TrayCommand::TrayLeftClickRect {
-                        x: rect.position.x,
-                        y: rect.position.y,
-                        w: rect.size.width as f64,
-                        h: rect.size.height as f64,
-                    });
-                    let _ = position;
+                if matches!(button, MouseButton::Left | MouseButton::Right) {
+                    if let Ok(sender) = tray_sender.lock() {
+                        let _ = sender.send(TrayCommand::TrayClickRect {
+                            x: rect.position.x,
+                            y: rect.position.y,
+                            w: rect.size.width as f64,
+                            h: rect.size.height as f64,
+                        });
+                        let _ = position;
+                    }
                 }
-                // tray-icon raises `Click` for BOTH WM_LBUTTONDOWN and
-                // WM_LBUTTONUP — acting on both toggles the panel open and
-                // instantly closed within a single physical click. Measured
-                // in round-6 validation: the anchor was resolved and then the
-                // panel was gone before its first frame. Windows tray
-                // convention is to react on mouse-up, so exactly one toggle
-                // per physical click survives.
-                if button_state == MouseButtonState::Up {
-                    Some(TrayCommand::TogglePanel)
-                } else {
-                    None
+                let shift = shift_pressed();
+                if crate::config::validation_safe_mode() {
+                    crate::logging::log_line(&format!(
+                        "validation tray click: button={button:?} state={button_state:?} shift={shift}"
+                    ));
                 }
+                click_command(button, button_state, shift)
             }
-            TrayIconEvent::Click {
-                button: MouseButton::Right,
-                button_state,
-                ..
-            } => {
-                // Same down/up double-event shape as the left click: one
-                // focus watcher per physical click, not two.
-                if button_state == MouseButtonState::Up {
-                    Some(TrayCommand::TrayRightClick)
-                } else {
-                    None
-                }
-            }
-            TrayIconEvent::DoubleClick {
-                button: MouseButton::Left,
-                ..
-            } => Some(TrayCommand::ShowWidget),
+            // A double click is not a separate command: the two ordinary
+            // left clicks already open/focus the control center, and treating
+            // the gesture as a hidden widget shortcut would surprise users.
             _ => None,
         };
         if let Some(command) = command {
@@ -621,5 +658,50 @@ fn render_mode_icon_opt(mode: Option<Mode>, size: u32) -> Vec<u8> {
     match mode {
         Some(mode) => render_mode_icon(mode, size),
         None => crate::icon_render::render_custom_icon(size),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_click_policy_opens_control_center_on_left_up() {
+        assert_eq!(
+            click_command(MouseButton::Left, MouseButtonState::Up, false),
+            Some(TrayCommand::OpenSettings)
+        );
+        assert_eq!(
+            click_command(MouseButton::Left, MouseButtonState::Up, true),
+            Some(TrayCommand::OpenSettings)
+        );
+    }
+
+    #[test]
+    fn tray_click_policy_opens_panel_on_plain_right_up() {
+        assert_eq!(
+            click_command(MouseButton::Right, MouseButtonState::Up, false),
+            Some(TrayCommand::TogglePanel)
+        );
+    }
+
+    #[test]
+    fn tray_click_policy_opens_native_menu_on_shift_right_up() {
+        assert_eq!(
+            click_command(MouseButton::Right, MouseButtonState::Up, true),
+            Some(TrayCommand::OpenNativeMenu)
+        );
+    }
+
+    #[test]
+    fn tray_click_policy_ignores_mouse_down_double_events() {
+        assert_eq!(
+            click_command(MouseButton::Left, MouseButtonState::Down, false),
+            None
+        );
+        assert_eq!(
+            click_command(MouseButton::Right, MouseButtonState::Down, false),
+            None
+        );
     }
 }
