@@ -96,7 +96,7 @@ Name: "{group}\MiniBook Toolkit"; Filename: "{app}\minibook-toolkit.exe"
 Name: "{group}\Uninstall MiniBook Toolkit"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\minibook-toolkit.exe"; Description: "Launch MiniBook Toolkit now"; Flags: postinstall nowait skipifsilent unchecked
+Filename: "{app}\minibook-toolkit.exe"; Description: "Launch MiniBook Toolkit now"; Flags: postinstall nowait skipifsilent
 
 [Code]
 var

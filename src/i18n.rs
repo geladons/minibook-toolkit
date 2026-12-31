@@ -93,6 +93,7 @@ pub struct Strings {
     pub menu_agent_mode: &'static str,
     pub menu_keep_screen_on: &'static str,
     pub menu_display_off: &'static str,
+    pub display_off_wake_hint: &'static str,
     pub menu_show_widget: &'static str,
     pub menu_settings: &'static str,
     pub menu_open_settings: &'static str,
@@ -196,6 +197,7 @@ pub struct Strings {
     pub widget_agent: &'static str,
     pub widget_screen: &'static str,
     pub widget_display_off: &'static str,
+    pub widget_open_panel: &'static str,
     pub widget_drag_hint: &'static str,
 
     // -- settings window ---------------------------------------------------------
@@ -459,6 +461,9 @@ pub struct Strings {
     pub settings_ts_detected_at: &'static str,
     pub settings_ts_configure: &'static str,
     pub settings_ts_desc: &'static str,
+    pub settings_ts_install_hint: &'static str,
+    pub settings_ts_winget_command: &'static str,
+    pub settings_ts_manual_hint: &'static str,
 
     pub settings_hooks_intro: &'static str,
     pub settings_hooks_invalid: &'static str,
@@ -850,6 +855,7 @@ pub const EN: Strings = Strings {
     menu_agent_mode: "Agent mode — never sleep, ignore lid close",
     menu_keep_screen_on: "Keep screen on",
     menu_display_off: "Turn off display now",
+    display_off_wake_hint: "Move the mouse or press any key to wake the display.",
     menu_show_widget: "Show widget",
     menu_settings: "Settings",
     menu_open_settings: "Open settings window",
@@ -945,6 +951,7 @@ pub const EN: Strings = Strings {
     widget_agent: "Agent",
     widget_screen: "Screen",
     widget_display_off: "Display off",
+    widget_open_panel: "Open",
     widget_drag_hint: "drag here",
 
     settings_title: "MiniBook Toolkit settings",
@@ -1200,6 +1207,9 @@ pub const EN: Strings = Strings {
     settings_ts_detected_at: "Detected:",
     settings_ts_configure: "Configure for invisible start",
     settings_ts_desc: "Optional companion: makes ThrottleStop start invisibly via an elevated helper. MiniBook Toolkit never downloads or bundles ThrottleStop.",
+    settings_ts_install_hint: "Recommended install (this is the layout detection scans):",
+    settings_ts_winget_command: "winget install --id TechPowerUp.ThrottleStop -e",
+    settings_ts_manual_hint: "A manual install is not found automatically: set windows.throttlestop_path in config.toml to the full path of ThrottleStop.exe. ThrottleStop removal and driver cleanup belong to ThrottleStop itself.",
 
     settings_hooks_intro: "Optional shell commands run after entering each mode (for OEM tools, fan curves, ThrottleStop profiles).",
     settings_hooks_invalid: "Invalid syntax: unmatched quote",
@@ -1395,6 +1405,7 @@ pub const RU: Strings = Strings {
     menu_agent_mode: "Агент-режим — не спать, игнорировать крышку",
     menu_keep_screen_on: "Не гасить экран",
     menu_display_off: "Выключить экран сейчас",
+    display_off_wake_hint: "Чтобы снова включить экран, пошевелите мышью или нажмите любую клавишу.",
     menu_show_widget: "Показать виджет",
     menu_settings: "Настройки",
     menu_open_settings: "Открыть окно настроек",
@@ -1490,6 +1501,7 @@ pub const RU: Strings = Strings {
     widget_agent: "Агент",
     widget_screen: "Экран",
     widget_display_off: "Экран выкл",
+    widget_open_panel: "Открыть",
     widget_drag_hint: "перетаскивать здесь",
 
     settings_title: "Настройки MiniBook Toolkit",
@@ -1745,6 +1757,9 @@ pub const RU: Strings = Strings {
     settings_ts_detected_at: "Обнаружен:",
     settings_ts_configure: "Настроить невидимый запуск",
     settings_ts_desc: "Необязательный компаньон: настраивает невидимый запуск ThrottleStop через привилегированного помощника. MiniBook Toolkit не скачивает и не поставляет ThrottleStop.",
+    settings_ts_install_hint: "Рекомендуемая установка (именно такой путь сканирует автообнаружение):",
+    settings_ts_winget_command: "winget install --id TechPowerUp.ThrottleStop -e",
+    settings_ts_manual_hint: "Ручная установка автоматически не находится: укажите полный путь к ThrottleStop.exe в windows.throttlestop_path в config.toml. Удаление ThrottleStop и очистка его драйвера относятся к самому ThrottleStop.",
 
     settings_hooks_intro: "Необязательные shell-команды, выполняемые после входа в режим (OEM-утилиты, кривые вентиляторов, профили ThrottleStop).",
     settings_hooks_invalid: "Ошибка синтаксиса: непарная кавычка",

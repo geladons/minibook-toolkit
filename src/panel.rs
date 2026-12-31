@@ -1422,7 +1422,8 @@ impl ToolkitApp {
                 strings.panel_display_off_button,
                 Some(&theme::draw_monitor_off),
                 0.0,
-            );
+            )
+            .on_hover_text(strings.display_off_wake_hint);
             off_resp.widget_info(|| {
                 egui::WidgetInfo::labeled(
                     egui::Role::Button,

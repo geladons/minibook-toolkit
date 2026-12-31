@@ -4903,6 +4903,7 @@ impl eframe::App for ToolkitApp {
                     self.set_keep_screen_on(next);
                 }
                 WidgetAction::DisplayOffNow => self.display_off_now(),
+                WidgetAction::OpenPanel => self.open_panel(&ctx),
             }
         }
 

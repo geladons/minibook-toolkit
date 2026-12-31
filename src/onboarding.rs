@@ -113,8 +113,13 @@ impl WizardFlow {
                     WizardOutcome::Continue
                 }
             }
-            WizardInput::Skip | WizardInput::Close => {
-                WizardOutcome::Complete(OnboardingStatus::Skipped)
+            WizardInput::Skip => WizardOutcome::Complete(OnboardingStatus::Skipped),
+            WizardInput::Close => {
+                if self.step == OnboardingStep::Done {
+                    WizardOutcome::Complete(OnboardingStatus::Completed)
+                } else {
+                    WizardOutcome::Complete(OnboardingStatus::Skipped)
+                }
             }
         }
     }
@@ -934,12 +939,11 @@ mod tests {
     }
 
     #[test]
-    fn skip_and_close_are_terminal_from_any_step() {
+    fn skip_and_close_are_terminal_as_skipped_before_done() {
         for inputs in [
             vec![],
             vec![WizardInput::Next],
             vec![WizardInput::Next, WizardInput::Next],
-            vec![WizardInput::Next, WizardInput::Next, WizardInput::Next],
         ] {
             for terminal in [WizardInput::Skip, WizardInput::Close] {
                 let mut flow = WizardFlow::default();
@@ -952,6 +956,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn close_on_done_records_completion_not_skip() {
+        let mut flow = WizardFlow::default();
+        for _ in 0..3 {
+            flow.handle(WizardInput::Next);
+        }
+        assert_eq!(flow.step(), OnboardingStep::Done);
+        assert_eq!(
+            flow.handle(WizardInput::Close),
+            WizardOutcome::Complete(OnboardingStatus::Completed)
+        );
     }
 
     #[test]

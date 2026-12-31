@@ -70,6 +70,7 @@ pub enum WidgetAction {
     ToggleAgentMode,
     ToggleKeepScreenOn,
     DisplayOffNow,
+    OpenPanel,
 }
 
 pub fn show_widget(
@@ -184,12 +185,24 @@ pub fn show_widget(
         actions.push(WidgetAction::ToggleKeepScreenOn);
     }
     chip_x += screen_width + 6.0;
+    let open_width = measure_chip(ui, strings.widget_open_panel) + 18.0;
+    if action_chip(
+        ui,
+        Pos2::new(chip_x, chips_y),
+        Vec2::new(open_width, chip_h),
+        strings.widget_open_panel,
+        None,
+    ) {
+        actions.push(WidgetAction::OpenPanel);
+    }
+    chip_x += open_width + 6.0;
     let off_width = measure_chip(ui, strings.panel_display_off_button) + 18.0;
     if action_chip(
         ui,
         Pos2::new(chip_x, chips_y),
         Vec2::new(off_width, chip_h),
         strings.panel_display_off_button,
+        Some(strings.display_off_wake_hint),
     ) {
         actions.push(WidgetAction::DisplayOffNow);
     }
@@ -421,13 +434,18 @@ fn toggle_chip(
     response.clicked()
 }
 
-fn action_chip(ui: &mut egui::Ui, pos: Pos2, size: Vec2, label: &str) -> bool {
+fn action_chip(ui: &mut egui::Ui, pos: Pos2, size: Vec2, label: &str, hover_text: Option<&str>) -> bool {
     let rect = egui::Rect::from_min_size(pos, size);
     let response = ui.interact(
         rect,
         ui.scope_id().with(("action-chip", label)),
         Sense::click(),
     );
+    let response = if let Some(text) = hover_text {
+        response.on_hover_text(text)
+    } else {
+        response
+    };
     let fill = if response.hovered() {
         theme::card_fill_hover()
     } else {

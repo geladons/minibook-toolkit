@@ -2073,7 +2073,11 @@ impl ToolkitApp {
         caption(ui, strings.settings_keep_screen_desc);
         ui.add_space(8.0);
 
-        if ui.button(strings.settings_display_off_now).clicked() {
+        if ui
+            .button(strings.settings_display_off_now)
+            .on_hover_text(strings.display_off_wake_hint)
+            .clicked()
+        {
             self.display_off_now();
         }
         });
@@ -3719,6 +3723,29 @@ impl ToolkitApp {
         if ui.button(strings.settings_ts_configure).clicked() {
             self.configure_throttlestop();
         }
+        });
+        ui.add_space(8.0);
+        settings_card(ui, |ui| {
+            ui.label(
+                egui::RichText::new(strings.settings_ts_install_hint)
+                    .size(11.0)
+                    .color(theme::text_secondary()),
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.settings_ts_winget_command)
+                        .monospace()
+                        .size(11.0)
+                        .color(theme::text_primary()),
+                )
+                .selectable(true),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(strings.settings_ts_manual_hint)
+                    .size(10.0)
+                    .color(theme::text_faint()),
+            );
         });
     }
 

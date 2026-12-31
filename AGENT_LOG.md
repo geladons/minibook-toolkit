@@ -2474,3 +2474,13 @@ relaunch it.
   example, and the prior audit narrative. This does not rewrite already-public
   history; it removes the identifiers from the current tree. No installer
   rebuild was required because no shipped runtime source or asset changed.
+
+## Round 34 - first-user feedback hotfix (unreleased working tree)
+
+- First external user feedback after the public Reddit launch identified four funnel defects: the installer did not launch anything by default, the ThrottleStop page gave no acquisition guidance, Display off did not explain the wake path, and the widget had no large obvious way back to the panel. The same user reported replacing Camomile and Caffeine with Toolkit, direct evidence that the core product direction is correct.
+- Installer behavior changed: the postinstall "Launch MiniBook Toolkit now" checkbox is now default-on. Silent installation still skips launch through `skipifsilent`; interactive users can still uncheck it. This is deliberately an installer default change rather than a hidden autostart change.
+- ThrottleStop settings now state the exact supported winget command (`winget install --id TechPowerUp.ThrottleStop -e`) and explain that manual installations require `windows.throttlestop_path` in `config.toml`. No download or bundling was added.
+- Panel, widget and Settings display-off controls now carry the explicit wake hint: move the mouse or press any key. This is a tooltip-level mitigation, not a modal, because the operation itself is the standard input-wakeable monitor power-off path.
+- The widget gained a compact Open action that opens the quick panel. Layout remains inside the fixed 368x116 widget geometry in both shipped UI languages by measurement budget; no persistent geometry change exists.
+- Closing the onboarding window on its final Done page now records Completed instead of Skipped. Close before Done still records Skipped. This corrects terminal-state semantics only; it does not make onboarding repeat.
+- Validation: 480/480 Windows tests passed; Linux-target compile check passed; Inno Setup compiled the edited script successfully. The widget screenshot validation path showed a blank white startup surface on this machine when launched directly in validation-surface mode, while the real widget is known to render after normal user-controlled activation; no product conclusion was drawn from that validation-only artifact.
