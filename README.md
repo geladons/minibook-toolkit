@@ -16,7 +16,7 @@
 
 ## Status
 
-Clean-room implementation, `0.18.1`, MIT-licensed, no third-party product code or assets. Windows is the primary tested platform — developed and validated on a real CHUWI MiniBook X (Intel U300) daily driver, with every externally observable measurement recorded in [`AGENT_LOG.md`](AGENT_LOG.md). The Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not yet run on physical Linux hardware. **502 automated tests passed.** The 0.18.1 installer was tested over a running copy of the app.
+Clean-room implementation, `0.19.0`, MIT-licensed, no third-party product code or assets. Windows is the primary tested platform — developed and validated on a real CHUWI MiniBook X (Intel U300) daily driver, with every externally observable measurement recorded in [`AGENT_LOG.md`](AGENT_LOG.md). The Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not yet run on physical Linux hardware. **524 automated tests passed.** The 0.19.0 installer was tested over a running copy of the app.
 
 ## Screenshots
 
@@ -52,6 +52,7 @@ The flyout panel anchors to the tray edge through the documented `Shell_NotifyIc
 **Sleep & battery forensics**
 
 - **Sleep-drain measurement** in milliwatt-hours with an append-only journal, wake-source forensics imported from the Power-Troubleshooter event log, and honest statistics that respect the battery firmware's quantization — a session with no measured drop is reported as *no measured drop*, never as proof of zero drain.
+- **Active battery runtime journal** — unplug-to-plug sessions with wall/active/sleep/unobserved time, minute-level watts, brightness, CPU, foreground-app and power-mode context, and weighted active-discharge rates. Capacity attribution is deliberately conservative: application-coverage gaps and sleep-crossing minute chains are excluded instead of becoming fake per-app or per-mode watt measurements.
 - **Sleep guardian** — optionally escalates long unattended sleep into hibernation: one-shot wake timers armed at suspend, user-presence veto, wake-loop suppression, exact restoration of the original `RTCWAKE` policy when the feature is fully disabled.
 - **One-click remediation** — enable hibernation, toggle fast startup, `PlatformAoAcOverride` where it actually applies — each capability-detected, one interactive UAC consent, exact per-setting rollback. Hardware boundaries (drain while fully shut down, 12 V-only charging) are *explained in the UI* rather than implied fixable.
 
@@ -76,7 +77,7 @@ Everything above ships in the current build. The exact mechanisms, negative evid
 
 ## Download and install (Windows)
 
-Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `minibook-toolkit-0.18.1-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
+Releases ship an [Inno Setup](https://jrsoftware.org/) installer, e.g. `minibook-toolkit-0.19.0-setup.exe`. It installs for the current user only — no administrator rights, no UAC prompt:
 
 - files into `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - a Start Menu shortcut in `Programs\MiniBook Toolkit`,

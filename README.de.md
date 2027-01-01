@@ -16,7 +16,7 @@
 
 ## Status
 
-Clean-Room-Implementierung von Grund auf, `0.18.1`, MIT-lizenziert, ohne fremden Code oder fremde Assets. Windows ist die primäre, verifizierte Plattform: Entwicklung und Validierung erfolgten auf einem realen, alltäglich genutzten CHUWI MiniBook X (Intel U300), und jede extern beobachtbare Messung ist in [`AGENT_LOG.md`](AGENT_LOG.md) dokumentiert. Das Linux-Backend ist gegen `power-profiles-daemon` implementiert und kompiliert geprüft, wurde aber noch nicht auf physischer Linux-Hardware ausgeführt. **502 automatisierte Tests bestanden.** Der 0.18.1-Installer wurde über einer laufenden Kopie der App getestet.
+Clean-Room-Implementierung von Grund auf, `0.19.0`, MIT-lizenziert, ohne fremden Code oder fremde Assets. Windows ist die primäre, verifizierte Plattform: Entwicklung und Validierung erfolgten auf einem realen, alltäglich genutzten CHUWI MiniBook X (Intel U300), und jede extern beobachtbare Messung ist in [`AGENT_LOG.md`](AGENT_LOG.md) dokumentiert. Das Linux-Backend ist gegen `power-profiles-daemon` implementiert und kompiliert geprüft, wurde aber noch nicht auf physischer Linux-Hardware ausgeführt. **524 automatisierte Tests bestanden.** Der 0.19.0-Installer wurde über einer laufenden Kopie der App getestet.
 
 ## Screenshots
 
@@ -52,6 +52,7 @@ Das Flyout-Panel dockt über den dokumentierten `Shell_NotifyIconGetRect` an der
 **Standby- und Akku-Forensik**
 
 - **Messung der Standby-Entladung** in Milliwattstunden mit Append-only-Journal, Wake-Quellen-Forensik aus dem Power-Troubleshooter-Ereignisprotokoll und ehrlicher Statistik unter Berücksichtigung der Quantisierung des Kapazitätszählers — eine Sitzung ohne gemessenen Rückgang wird als *kein gemessener Rückgang* gemeldet, nicht als Beweis für null Verbrauch.
+- **Journal der aktiven Akkulaufzeit** — Sitzungen vom Trennen des Ladegeräts bis zum erneuten Anschließen mit Gesamt-, Aktiv-, Standby- und nicht beobachteter Zeit, minütlichem Kontext zu Watt, Helligkeit, CPU, Vordergrund-App und Energiemodus sowie gewichteten aktiven Entladeraten. Die Kapazitätszuschreibung ist bewusst konservativ: Beobachtungslücken und Minutenketten über Standby werden ausgeschlossen, statt zu falschen Wattmessungen pro App oder Modus zu werden.
 - **Sleep-Guardian** — eskaliert langen unbeaufsichtigten Standby optional in den Ruhezustand: einmalige Wake-Timer beim Standby-Eintritt, Anwesenheits-Veto, Unterdrückung der Katastrophenschleife „Standby → Wake → Ruhezustand → Wake", exakte Wiederherstellung der ursprünglichen `RTCWAKE`-Richtlinie bei vollständiger Deaktivierung.
 - **Ein-Klick-Reparaturen** — Ruhezustand aktivieren, Schnellstart umschalten, `PlatformAoAcOverride` dort, wo es tatsächlich anwendbar ist — jede mit Maschinenfähigkeits-Erkennung, einer interaktiven UAC-Zustimmung und exaktem Rollback genau dieser Einstellung. Hardware-Grenzen (Entladung im ausgeschalteten Zustand, Laden nur mit 12 V) werden in der UI *erklärt* statt als behebbar dargestellt.
 
@@ -76,7 +77,7 @@ Alles oben Genannte ist in der aktuellen Build vorhanden. Die genauen Mechanisme
 
 ## Download und Installation (Windows)
 
-Releases werden als [Inno-Setup](https://jrsoftware.org/)-Installer verbreitet, z. B. `minibook-toolkit-0.18.1-setup.exe`. Die Installation gilt nur für den aktuellen Benutzer — keine Adminrechte und keine UAC-Abfragen:
+Releases werden als [Inno-Setup](https://jrsoftware.org/)-Installer verbreitet, z. B. `minibook-toolkit-0.19.0-setup.exe`. Die Installation gilt nur für den aktuellen Benutzer — keine Adminrechte und keine UAC-Abfragen:
 
 - Dateien unter `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - Startmenü-Eintrag unter `Programs\MiniBook Toolkit`,

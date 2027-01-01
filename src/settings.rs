@@ -195,6 +195,7 @@ impl ToolkitApp {
         // The Sleep section consumes the same immutable snapshot as the panel.
         // Loading starts only because a window is actually open.
         self.refresh_sleep_snapshot();
+        self.refresh_battery_snapshot();
         // Honest ThrottleStop detection the moment the window opens: the
         // probe is a few in-process file-existence checks (no subprocess, no
         // elevation), so running it synchronously costs microseconds. A
@@ -1064,6 +1065,326 @@ impl ToolkitApp {
         });
     }
 
+
+    /// Round-37 active-battery runtime surface. The immutable snapshot is
+    /// cloned once per frame; rendering itself performs no journal or system
+    /// reads. The open-session wall timer advances from its durable start
+    /// timestamp, while measurement denominators remain snapshot-truth rather
+    /// than being fake-refreshed in the UI.
+    fn render_battery_runtime_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        strings: &crate::i18n::Strings,
+    ) {
+        // While this visible page is open, refresh durable minute facts about
+        // once per minute. Hidden/tray operation never performs this work; the
+        // timer itself repaints at half-minute cadence without journal parsing.
+        let now_ms = unix_time_ms();
+        let stale = self
+            .battery_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| now_ms - snapshot.loaded_unix_ms >= 60_000);
+        if stale && !self.battery_snapshot_loading {
+            self.refresh_battery_snapshot();
+        }
+        if self
+            .battery_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.current_session.as_ref())
+            .is_some()
+        {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(30));
+        }
+        let snapshot = self.battery_snapshot.clone();
+        let load_error = self.battery_snapshot_error.clone();
+        let loading = self.battery_snapshot_loading;
+
+        settings_card(ui, |ui| {
+            subheading(ui, strings.settings_battery_runtime_header);
+            if let Some(error) = load_error.as_deref() {
+                ui.label(
+                    egui::RichText::new(format!("{}: {error}", strings.settings_battery_error))
+                        .size(11.0)
+                        .color(Color32::from_rgb(235, 120, 90)),
+                );
+                return;
+            }
+            let Some(snapshot) = snapshot.as_ref() else {
+                caption(
+                    ui,
+                    if loading {
+                        strings.settings_battery_loading
+                    } else {
+                        strings.settings_battery_no_sessions
+                    },
+                );
+                return;
+            };
+            if snapshot.sessions_total == 0 {
+                caption(ui, strings.settings_battery_no_sessions);
+                return;
+            }
+
+            let shown_session = snapshot
+                .current_session
+                .as_ref()
+                .or(snapshot.last_completed_session.as_ref());
+            let Some(session) = shown_session else {
+                caption(ui, strings.settings_battery_no_sessions);
+                return;
+            };
+
+            if session.open {
+                let since_ms = (unix_time_ms() - session.start_unix_ms).max(0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {}",
+                        strings.settings_battery_current_on_battery,
+                        battery_duration_text(since_ms, strings)
+                    ))
+                    .size(24.0)
+                    .strong()
+                    .color(theme::text_primary()),
+                );
+                caption(
+                    ui,
+                    &format!(
+                        "{}: {}",
+                        strings.settings_battery_since_unplug,
+                        battery_duration_text(since_ms, strings)
+                    ),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {}",
+                        strings.settings_battery_last_session,
+                        battery_duration_text(session.wall_ms, strings)
+                    ))
+                    .size(18.0)
+                    .strong()
+                    .color(theme::text_primary()),
+                );
+            }
+            ui.add_space(5.0);
+
+            egui::Grid::new("battery_runtime_facts")
+                .num_columns(2)
+                .spacing([16.0, 5.0])
+                .show(ui, |ui| {
+                    let row = |ui: &mut egui::Ui, label: &str, value: String| {
+                        ui.label(
+                            egui::RichText::new(label)
+                                .size(11.0)
+                                .color(theme::text_secondary()),
+                        );
+                        ui.label(
+                            egui::RichText::new(value)
+                                .size(11.0)
+                                .color(theme::text_primary()),
+                        );
+                        ui.end_row();
+                    };
+                    row(
+                        ui,
+                        strings.settings_battery_active_time,
+                        battery_duration_text(session.active_observed_ms, strings),
+                    );
+                    row(
+                        ui,
+                        strings.settings_battery_sleep_time,
+                        battery_duration_text(session.sleep_ms, strings),
+                    );
+                    row(
+                        ui,
+                        strings.settings_battery_unobserved_time,
+                        battery_duration_text(session.unobserved_awake_ms, strings),
+                    );
+                    row(
+                        ui,
+                        strings.settings_battery_used,
+                        battery_used_text(session),
+                    );
+                    row(
+                        ui,
+                        strings.settings_battery_active_rate,
+                        session
+                            .active_percent_per_hour
+                            .map(|rate| format!("{rate:.2}%/h"))
+                            .unwrap_or_else(|| "—".to_owned()),
+                    );
+                    row(
+                        ui,
+                        strings.settings_battery_avg_power,
+                        session
+                            .avg_discharge_w
+                            .map(|watts| format!("{watts:.1} W"))
+                            .unwrap_or_else(|| "—".to_owned()),
+                    );
+                    row(
+                        ui,
+                        strings.settings_display_cpu_load,
+                        session
+                            .avg_cpu_percent
+                            .map(|cpu| format!("{cpu:.0}%"))
+                            .unwrap_or_else(|| "—".to_owned()),
+                    );
+                    row(
+                        ui,
+                        strings.panel_quick_brightness,
+                        session
+                            .avg_brightness_percent
+                            .map(|brightness| format!("{brightness:.0}%"))
+                            .unwrap_or_else(|| "—".to_owned()),
+                    );
+                    row(
+                        ui,
+                        strings.settings_battery_observed_energy,
+                        session
+                            .observed_energy_wh
+                            .map(|wh| format!("{wh:.1} Wh"))
+                            .unwrap_or_else(|| "—".to_owned()),
+                    );
+                });
+
+            if let Some(rate) = snapshot.rolling.weighted_active_percent_per_hour {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}: {rate:.2}%/h · {}: {}",
+                        strings.settings_battery_rolling_rate,
+                        strings.settings_battery_measured_sessions,
+                        snapshot.rolling.measured_sessions
+                    ))
+                    .size(11.0)
+                    .color(theme::text_primary()),
+                );
+            }
+            ui.add_space(3.0);
+            caption(ui, strings.settings_battery_coverage_note);
+            if session.start_approximate {
+                caption(ui, strings.settings_battery_approximate_start);
+            }
+            if session.end_approximate {
+                caption(ui, strings.settings_battery_approximate_end);
+            }
+        });
+
+        let Some(snapshot) = snapshot.as_ref() else {
+            return;
+        };
+        if snapshot.sessions_total == 0 {
+            return;
+        }
+        let context_session = snapshot
+            .current_session
+            .as_ref()
+            .or(snapshot.last_completed_session.as_ref());
+        settings_card(ui, |ui| {
+            subheading(ui, strings.settings_battery_power_impact_header);
+            caption(ui, strings.settings_battery_power_impact_note);
+            ui.add_space(5.0);
+            if let Some(session) = context_session {
+                if session.minutes.len() >= 2 {
+                    paint_battery_power_chart(ui, strings, &session.minutes);
+                } else {
+                    caption(ui, strings.settings_battery_no_timeline);
+                }
+            } else {
+                caption(ui, strings.settings_battery_no_power_context);
+            }
+
+            if !snapshot.foreground.is_empty() {
+                ui.add_space(7.0);
+                ui.label(
+                    egui::RichText::new(strings.settings_battery_foreground_header)
+                        .size(11.5)
+                        .strong()
+                        .color(theme::text_primary()),
+                );
+                let total_ms: i64 = snapshot.foreground.iter().map(|stat| stat.observed_ms).sum();
+                for stat in snapshot.foreground.iter().take(4) {
+                    let share = if total_ms > 0 {
+                        stat.observed_ms as f64 * 100.0 / total_ms as f64
+                    } else {
+                        0.0
+                    };
+                    let watts = stat
+                        .avg_discharge_w
+                        .map(|value| format!("{value:.1} W"))
+                        .unwrap_or_else(|| "—".to_owned());
+                    let cpu = stat
+                        .avg_cpu_percent
+                        .map(|value| format!("{value:.0}%"))
+                        .unwrap_or_else(|| "—".to_owned());
+                    let brightness = stat
+                        .avg_brightness_percent
+                        .map(|value| format!("{value:.0}%"))
+                        .unwrap_or_else(|| "—".to_owned());
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} — {} ({share:.0}%) · {} {} · {} {} · {} {}",
+                            stat.label,
+                            battery_duration_text(stat.observed_ms, strings),
+                            strings.settings_battery_avg_power,
+                            watts,
+                            strings.settings_display_cpu_load,
+                            cpu,
+                            strings.panel_quick_brightness,
+                            brightness
+                        ))
+                        .size(10.5)
+                        .color(theme::text_secondary()),
+                    );
+                }
+            }
+
+            if !snapshot.modes.is_empty() {
+                ui.add_space(7.0);
+                ui.label(
+                    egui::RichText::new(strings.settings_battery_modes_header)
+                        .size(11.5)
+                        .strong()
+                        .color(theme::text_primary()),
+                );
+                let total_ms: i64 = snapshot.modes.iter().map(|stat| stat.observed_ms).sum();
+                for stat in snapshot.modes.iter().take(4) {
+                    let share = if total_ms > 0 {
+                        stat.observed_ms as f64 * 100.0 / total_ms as f64
+                    } else {
+                        0.0
+                    };
+                    let watts = stat
+                        .avg_discharge_w
+                        .map(|value| format!("{value:.1} W"))
+                        .unwrap_or_else(|| "—".to_owned());
+                    let label = match stat.label.as_str() {
+                        "eco" => strings.mode_eco,
+                        "normal" => strings.mode_normal,
+                        "max" => strings.mode_max,
+                        other => other,
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} — {} ({share:.0}%) · {} {}",
+                            label,
+                            battery_duration_text(stat.observed_ms, strings),
+                            strings.settings_battery_avg_power,
+                            watts
+                        ))
+                        .size(10.5)
+                        .color(theme::text_secondary()),
+                    );
+                }
+            }
+
+            if snapshot.foreground.is_empty() && snapshot.modes.is_empty() {
+                caption(ui, strings.settings_battery_no_power_context);
+            }
+        });
+    }
+
     fn render_settings_sleep(&mut self, ui: &mut egui::Ui) {
         use crate::sleepremediate::{OperationAvailability, RemediationArea, RemediationOperation};
 
@@ -1075,6 +1396,8 @@ impl ToolkitApp {
         ui.add_space(4.0);
         note_box(ui, strings.settings_sleep_hardware_limits);
         ui.add_space(8.0);
+
+        self.render_battery_runtime_section(ui, strings);
 
         // Snapshot cloning is deliberate and cheap: at most eight UI sessions
         // plus capability structs. It keeps this render free of long-lived
@@ -4023,6 +4346,169 @@ fn paint_keycap_row(painter: &egui::Painter, top_left: Pos2, spec: &str) {
 /// labeled honestly. Quantized-zero sessions (the battery percent never
 /// moved — the counter resolution, not magic) render as thin baseline
 /// marks, visually distinct from measured drain.
+
+fn unix_time_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Compact human duration for battery-runtime facts. Rounds to the nearest
+/// minute because the journal itself is minute-granular; sub-minute precision
+/// would look more authoritative than the measurement is.
+fn battery_duration_text(ms: i64, strings: &crate::i18n::Strings) -> String {
+    if ms <= 0 {
+        return format!("0 {}", strings.time_min_short);
+    }
+    if ms < 60_000 {
+        return format!("<1 {}", strings.time_min_short);
+    }
+    let minutes = ((ms + 30_000) / 60_000).max(1);
+    let hours = minutes / 60;
+    let rest = minutes % 60;
+    if hours > 0 {
+        format!("{} {} {} {}", hours, strings.time_h_short, rest, strings.time_min_short)
+    } else {
+        format!("{} {}", minutes, strings.time_min_short)
+    }
+}
+
+fn battery_used_text(session: &crate::batteryjournal::BatterySession) -> String {
+    let mut parts = Vec::new();
+    if let Some(points) = session
+        .capacity_percent_points
+        .or(session.drained_percent_points)
+    {
+        parts.push(format!("{points:.1}%"));
+    }
+    if let Some(mwh) = session.drained_mwh {
+        parts.push(format!("{:.1} Wh", mwh as f64 / 1000.0));
+    }
+    if parts.is_empty() {
+        "—".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Minute-level whole-system discharge-power bars with a dim brightness
+/// overlay. Bars are intentionally per recorded minute rather than a fake
+/// continuous wall-clock plot: gaps in observation remain absent from the
+/// source data instead of being interpolated into a pretty lie.
+fn paint_battery_power_chart(
+    ui: &mut egui::Ui,
+    strings: &crate::i18n::Strings,
+    minutes: &[crate::batteryjournal::MinuteFacts],
+) {
+    let width = ui.available_width();
+    let height = 86.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    let chart_top = rect.min.y + 18.0;
+    let chart_height = 54.0;
+    let baseline_y = chart_top + chart_height;
+
+    // Fixed wall-clock minute slots. Missing buckets remain empty instead of
+    // being compressed away: a sleep/app-coverage hole must look like a hole.
+    // The width itself adapts to the session span; otherwise a real fifteen-minute
+    // run would be compressed into the rightmost sixth of an empty ninety-minute plot.
+    let Some(earliest_start) = minutes.iter().map(|minute| minute.start_unix_ms).min() else {
+        return;
+    };
+    let Some(latest_start) = minutes.iter().map(|minute| minute.start_unix_ms).max() else {
+        return;
+    };
+    const MAX_WINDOW_MINUTES: i64 = 90;
+    let window_minutes_count = ((latest_start - earliest_start) / crate::batteryjournal::MINUTE_MS + 1)
+        .clamp(1, MAX_WINDOW_MINUTES);
+    let window_start = latest_start - (window_minutes_count - 1) * crate::batteryjournal::MINUTE_MS;
+    let window_minutes: Vec<&crate::batteryjournal::MinuteFacts> = minutes
+        .iter()
+        .filter(|minute| minute.start_unix_ms >= window_start)
+        .collect();
+    let max_watts = window_minutes
+        .iter()
+        .filter_map(|minute| minute.avg_discharge_mw)
+        .map(|mw| f64::from(mw) / 1000.0)
+        .fold(1.0_f64, f64::max);
+
+    painter.text(
+        Pos2::new(rect.min.x, rect.min.y + 2.0),
+        Align2::LEFT_TOP,
+        strings.settings_battery_chart_caption.to_uppercase(),
+        FontId::proportional(8.5),
+        crate::viz::label_color(),
+    );
+    painter.text(
+        Pos2::new(rect.max.x, rect.min.y + 2.0),
+        Align2::RIGHT_TOP,
+        format!("{max_watts:.1} W"),
+        FontId::proportional(8.5),
+        theme::text_secondary(),
+    );
+
+    let count = window_minutes_count as f32;
+    let slot = width / count;
+    let bar_width = (slot * 0.58).clamp(2.0, 10.0);
+    let mut brightness_segments: Vec<Vec<Pos2>> = Vec::new();
+    let mut previous_slot_index: Option<i64> = None;
+    for minute in window_minutes {
+        let slot_index = ((minute.start_unix_ms - window_start) / crate::batteryjournal::MINUTE_MS)
+            .clamp(0, window_minutes_count - 1);
+        let center_x = rect.min.x + slot * (slot_index as f32 + 0.5);
+        if let Some(mw) = minute.avg_discharge_mw {
+            let watts = f64::from(mw) / 1000.0;
+            let fraction = (watts / max_watts).clamp(0.02, 1.0) as f32;
+            let bar_height = chart_height * fraction;
+            let color = if watts < 8.0 {
+                Color32::from_rgb(126, 200, 132)
+            } else if watts < 15.0 {
+                Color32::from_rgb(235, 175, 90)
+            } else {
+                Color32::from_rgb(235, 120, 90)
+            };
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    Pos2::new(center_x - bar_width / 2.0, baseline_y - bar_height),
+                    Vec2::new(bar_width, bar_height),
+                ),
+                2.0,
+                color,
+            );
+        }
+        if let Some(brightness) = minute.avg_brightness_percent {
+            let fraction = (brightness / 100.0).clamp(0.0, 1.0);
+            let point = Pos2::new(center_x, baseline_y - chart_height * fraction * 0.48);
+            let contiguous = previous_slot_index.is_some_and(|previous| slot_index == previous + 1);
+            if !contiguous {
+                brightness_segments.push(Vec::new());
+            }
+            if let Some(segment) = brightness_segments.last_mut() {
+                segment.push(point);
+            }
+            previous_slot_index = Some(slot_index);
+        } else {
+            previous_slot_index = None;
+        }
+    }
+    for segment in brightness_segments {
+        if segment.len() >= 2 {
+            painter.add(egui::Shape::line(
+                segment,
+                egui::Stroke::new(1.2, Color32::from_rgba_unmultiplied(130, 170, 235, 150)),
+            ));
+        } else if let Some(point) = segment.first().copied() {
+            painter.circle_filled(point, 1.4, Color32::from_rgba_unmultiplied(130, 170, 235, 150));
+        }
+    }
+    painter.hline(
+        rect.min.x..=rect.max.x,
+        baseline_y,
+        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+    );
+}
+
 fn paint_sleep_drain_chart(
     ui: &mut egui::Ui,
     strings: &crate::i18n::Strings,

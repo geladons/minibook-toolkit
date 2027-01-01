@@ -16,7 +16,7 @@
 
 ## État
 
-Implémentation clean-room, `0.18.1`, sous licence MIT, sans code ni ressources provenant de produits tiers. Windows est la principale plateforme testée — développement et validation ont été réalisés sur un vrai CHUWI MiniBook X (Intel U300) utilisé quotidiennement, et chaque mesure observable depuis l'extérieur est consignée dans [`AGENT_LOG.md`](AGENT_LOG.md). Le backend Linux est implémenté contre `power-profiles-daemon` et vérifié à la compilation, mais n'a pas encore été exécuté sur du matériel Linux physique. **502 tests automatisés réussis.** L'installeur 0.18.1 a été testé sur une copie de l'application en cours d'exécution.
+Implémentation clean-room, `0.19.0`, sous licence MIT, sans code ni ressources provenant de produits tiers. Windows est la principale plateforme testée — développement et validation ont été réalisés sur un vrai CHUWI MiniBook X (Intel U300) utilisé quotidiennement, et chaque mesure observable depuis l'extérieur est consignée dans [`AGENT_LOG.md`](AGENT_LOG.md). Le backend Linux est implémenté contre `power-profiles-daemon` et vérifié à la compilation, mais n'a pas encore été exécuté sur du matériel Linux physique. **524 tests automatisés réussis.** L'installeur 0.19.0 a été testé sur une copie de l'application en cours d'exécution.
 
 ## Captures d'écran
 
@@ -52,6 +52,7 @@ Le panneau déroulant s'ancre au bord de la zone de notification grâce à l'API
 **Forensique de la veille et de la batterie**
 
 - **Mesure de la décharge en veille** en milliwattheures avec un journal en ajout seul, forensique des sources de réveil importée depuis le journal d'événements Power-Troubleshooter, et statistiques honnêtes qui respectent la quantification du micrologiciel de batterie — une session sans baisse mesurée est rapportée comme *sans baisse mesurée*, jamais comme une preuve de décharge nulle.
+- **Journal de l’autonomie active sur batterie** — sessions du débranchement au rebranchement du chargeur avec temps total/actif/en veille/non observé, contexte minute par minute des watts, de la luminosité, du CPU, de l’application au premier plan et du mode d’énergie, et taux pondérés de décharge active. L’attribution de capacité est volontairement conservatrice : les trous de couverture et les chaînes de minutes traversant la veille sont exclus au lieu de devenir de fausses mesures de watts par application ou par mode.
 - **Gardien de veille** — peut faire passer une longue veille sans surveillance en veille prolongée : minuteurs de réveil à usage unique armés à la suspension, veto de présence utilisateur, suppression des boucles de réveil, restauration exacte de la politique `RTCWAKE` d'origine lorsque la fonctionnalité est entièrement désactivée.
 - **Corrections en un clic** — activer la veille prolongée, basculer le démarrage rapide, `PlatformAoAcOverride` là où il s'applique réellement — chacune avec détection des capacités, un consentement UAC interactif et un retour arrière exact par paramètre. Les limites matérielles (décharge alors que la machine est complètement arrêtée, charge uniquement en 12 V) sont *expliquées dans l'interface* plutôt que présentées comme réparables.
 
@@ -76,7 +77,7 @@ Tout ce qui précède est livré dans le build actuel. Les mécanismes exacts, l
 
 ## Téléchargement et installation (Windows)
 
-Les releases fournissent un installeur [Inno Setup](https://jrsoftware.org/), par exemple `minibook-toolkit-0.18.1-setup.exe`. Il s'installe uniquement pour l'utilisateur actuel — sans droits administrateur et sans invite UAC :
+Les releases fournissent un installeur [Inno Setup](https://jrsoftware.org/), par exemple `minibook-toolkit-0.19.0-setup.exe`. Il s'installe uniquement pour l'utilisateur actuel — sans droits administrateur et sans invite UAC :
 
 - fichiers dans `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - raccourci du menu Démarrer dans `Programs\MiniBook Toolkit`,

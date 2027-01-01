@@ -9,7 +9,7 @@ use crate::watcher::WatchEvent;
 use crate::widget::{show_widget, WidgetAction, WidgetState, ABOUT_SIZE, WIDGET_SIZE};
 use eframe::egui;
 use std::collections::BTreeMap;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -277,6 +277,13 @@ enum BackendEvent {
     /// immutable snapshot keeps rendering synchronous and worker-free.
     SleepForensicsFinished {
         result: Result<crate::sleepforensics::SleepForensicsSnapshot, String>,
+        elapsed: Duration,
+    },
+    /// Read-only active-battery journal/session aggregation finished. This is
+    /// cheaper than the sleep snapshot (no powercfg subprocesses) but remains
+    /// worker-bound because journal files can grow over months of use.
+    BatteryForensicsFinished {
+        result: Result<crate::batteryforensics::BatteryForensicsSnapshot, String>,
         elapsed: Duration,
     },
     /// Fresh unelevated prerequisite probe for one forward remediation. The
@@ -590,6 +597,17 @@ pub struct ToolkitApp {
     /// invalidations into exactly one follow-up load; dropping them would
     /// leave the UI stale for an entire suspend/resume cycle.
     sleep_snapshot_refresh_pending: bool,
+    /// Latest immutable active-battery runtime snapshot. Loading is
+    /// event-driven (control-center open plus durable power/sleep transitions),
+    /// never a hidden per-minute UI wake.
+    pub(crate) battery_snapshot: Option<Arc<crate::batteryforensics::BatteryForensicsSnapshot>>,
+    pub(crate) battery_snapshot_error: Option<String>,
+    pub(crate) battery_snapshot_loading: bool,
+    battery_snapshot_refresh_pending: bool,
+    /// Product-mode truth shared with the battery monitor. The monitor treats
+    /// it as context for correlation records; the app remains the single owner
+    /// of mode derivation.
+    battery_mode_state: Arc<Mutex<Option<Mode>>>,
     /// Area currently waiting on probe, UAC or the elevated helper. Only one
     /// remediation runs at a time: the writes are rare, serialized machine
     /// state transitions, and a single lane makes backup ownership obvious.
@@ -685,6 +703,15 @@ impl ToolkitApp {
             sleepmonitor_tx,
             cc.egui_ctx.clone(),
         );
+
+        // Active-battery runtime monitor. It owns only cheap power-state reads
+        // while plugged in; the costlier brightness/foreground context is sampled
+        // strictly on battery and reduced to one-minute durable records.
+        let battery_journal_path = store
+            .path()
+            .with_file_name(crate::batteryjournal::BATTERY_JOURNAL_FILE_NAME);
+        let battery_mode_state = Arc::new(Mutex::new(initial_mode));
+        crate::batterymonitor::spawn(battery_journal_path, battery_mode_state.clone());
 
         // Boot convergence for a pinned 60 Hz lives in main.rs, BEFORE
         // eframe creates this process's GL context — a display-mode write
@@ -884,6 +911,11 @@ impl ToolkitApp {
             sleep_snapshot_error: None,
             sleep_snapshot_loading: false,
             sleep_snapshot_refresh_pending: false,
+            battery_snapshot: None,
+            battery_snapshot_error: None,
+            battery_snapshot_loading: false,
+            battery_snapshot_refresh_pending: false,
+            battery_mode_state,
             sleep_remediation_in_progress: None,
             sleep_remediation_status: None,
             detailed_report_in_progress: false,
@@ -2391,6 +2423,32 @@ impl ToolkitApp {
                     self.invalidate_sleep_snapshot();
                 }
             }
+            BackendEvent::BatteryForensicsFinished { result, elapsed } => {
+                self.battery_snapshot_loading = false;
+                match result {
+                    Ok(snapshot) => {
+                        crate::logging::log_line(&format!(
+                            "battery runtime snapshot loaded in {:.1} ms; sessions={} malformed_lines={}",
+                            elapsed.as_secs_f64() * 1000.0,
+                            snapshot.sessions_total,
+                            snapshot.malformed_lines
+                        ));
+                        // Minute vectors make this snapshot too large to clone per
+                        // egui frame. Arc keeps rendering immutable and cheap while
+                        // the next worker can still replace it atomically from the
+                        // UI point of view.
+                        self.battery_snapshot = Some(Arc::new(snapshot));
+                        self.battery_snapshot_error = None;
+                    }
+                    Err(err) => {
+                        crate::logging::log_line(&format!("battery runtime snapshot load failed: {err}"));
+                        self.battery_snapshot_error = Some(err);
+                    }
+                }
+                if self.battery_snapshot_refresh_pending {
+                    self.refresh_battery_snapshot();
+                }
+            }
             BackendEvent::SleepForensicsFinished { result, elapsed } => {
                 self.sleep_snapshot_loading = false;
                 match result {
@@ -2401,6 +2459,14 @@ impl ToolkitApp {
                             snapshot.sessions_total,
                             snapshot.malformed_lines
                         ));
+                        // Active-battery reconstruction subtracts durable sleep
+                        // intervals. A newly imported historical sleep session can
+                        // therefore change battery math even though the battery
+                        // journal itself did not change.
+                        let sleep_journal_enriched = snapshot
+                            .event_import
+                            .as_ref()
+                            .is_some_and(|import| import.appended > 0);
                         if let Some(import) = snapshot.event_import {
                             crate::logging::log_line(&format!(
                                 "power-troubleshooter import: parsed={} malformed={} appended={} duplicates={}",
@@ -2417,6 +2483,11 @@ impl ToolkitApp {
                         }
                         self.sleep_snapshot = Some(snapshot);
                         self.sleep_snapshot_error = None;
+                        if sleep_journal_enriched
+                            && (self.battery_snapshot.is_some() || self.battery_snapshot_loading)
+                        {
+                            self.invalidate_battery_snapshot();
+                        }
                     }
                     Err(err) => {
                         crate::logging::log_line(&format!("sleep forensics load failed: {err}"));
@@ -3496,12 +3567,59 @@ impl ToolkitApp {
         self.store.path().with_file_name("sleep-journal.jsonl")
     }
 
+    fn battery_journal_path(&self) -> std::path::PathBuf {
+        self.store
+            .path()
+            .with_file_name(crate::batteryjournal::BATTERY_JOURNAL_FILE_NAME)
+    }
+
     fn sleep_config_dir(&self) -> std::path::PathBuf {
         self.store
             .path()
             .parent()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| std::path::PathBuf::from("."))
+    }
+
+    /// Event-driven refresh of the immutable active-battery UI snapshot. The
+    /// worker parses two JSONL journals but performs no system mutation and no
+    /// powercfg/event-log import; it is intentionally much cheaper than the
+    /// sleep-forensics load.
+    pub(crate) fn refresh_battery_snapshot(&mut self) {
+        if self.battery_snapshot_loading {
+            return;
+        }
+        self.battery_snapshot_refresh_pending = false;
+        self.battery_snapshot_loading = true;
+        let battery_path = self.battery_journal_path();
+        let sleep_path = self.sleep_journal_path();
+        let tx = self.backend_tx.clone();
+        let egui_ctx = self.egui_ctx.clone();
+        let spawn_result = thread::Builder::new()
+            .name("minibook-toolkit-battery-forensics".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let result = crate::batteryforensics::load_snapshot(battery_path, sleep_path);
+                let elapsed = started.elapsed();
+                let _ = tx.send(BackendEvent::BatteryForensicsFinished { result, elapsed });
+                egui_ctx.request_repaint();
+            });
+        if let Err(err) = spawn_result {
+            self.battery_snapshot_loading = false;
+            self.battery_snapshot_error = Some(format!("battery snapshot worker could not start: {err}"));
+            crate::logging::log_line(&format!("battery snapshot worker spawn failed: {err}"));
+        }
+    }
+
+    /// Mark the active-battery snapshot stale. Same in-flight invalidation
+    /// rule as the sleep snapshot: a worker that started before the mutation
+    /// cannot be allowed to complete into a falsely fresh UI.
+    pub(crate) fn invalidate_battery_snapshot(&mut self) {
+        if self.battery_snapshot_loading {
+            self.battery_snapshot_refresh_pending = true;
+        } else {
+            self.refresh_battery_snapshot();
+        }
     }
 
     /// Event-driven refresh of the immutable sleep UI snapshot. The worker may
@@ -4737,6 +4855,17 @@ impl eframe::App for ToolkitApp {
             self.set_widget_visible(ctx, false);
         }
 
+        // Keep the battery monitor's context mirror aligned with the single
+        // mode truth. This is one mutex word per UI pass, not a powerctl query.
+        {
+            let mut shared_mode = self
+                .battery_mode_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *shared_mode != self.effective_mode {
+                *shared_mode = self.effective_mode;
+            }
+        }
         while let Ok(event) = self.backend_rx.try_recv() {
             self.process_backend_event(event);
         }
@@ -4771,6 +4900,9 @@ impl eframe::App for ToolkitApp {
         }
         if sleep_state_changed {
             self.invalidate_sleep_snapshot();
+            if self.battery_snapshot.is_some() || self.battery_snapshot_loading {
+                self.invalidate_battery_snapshot();
+            }
         }
         while let Ok(command) = self.rx.try_recv() {
             self.process_command(ctx, command);

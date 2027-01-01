@@ -16,7 +16,7 @@
 
 ## Status
 
-Implementação clean-room do zero, `0.18.1`, licenciada sob MIT, sem código ou recursos de produtos de terceiros. Windows é a plataforma principal testada — desenvolvido e validado em um CHUWI MiniBook X (Intel U300) real usado diariamente, com cada medição observável externamente registrada em [`AGENT_LOG.md`](AGENT_LOG.md). O backend de Linux está implementado contra `power-profiles-daemon` e passa por verificação de compilação, mas ainda não foi executado em hardware Linux físico. **502 testes automatizados aprovados.** O instalador 0.18.1 foi testado sobre uma cópia do aplicativo em execução.
+Implementação clean-room do zero, `0.19.0`, licenciada sob MIT, sem código ou recursos de produtos de terceiros. Windows é a plataforma principal testada — desenvolvido e validado em um CHUWI MiniBook X (Intel U300) real usado diariamente, com cada medição observável externamente registrada em [`AGENT_LOG.md`](AGENT_LOG.md). O backend de Linux está implementado contra `power-profiles-daemon` e passa por verificação de compilação, mas ainda não foi executado em hardware Linux físico. **524 testes automatizados aprovados.** O instalador 0.19.0 foi testado sobre uma cópia do aplicativo em execução.
 
 ## Capturas de tela
 
@@ -52,6 +52,7 @@ O painel desdobrável é ancorado à borda da bandeja por meio do documentado `S
 **Análise forense de suspensão e bateria**
 
 - **Medição do consumo em suspensão** em miliwatts-hora com um diário append-only, análise forense de fontes de ativação a partir do log de eventos do Power-Troubleshooter e estatísticas honestas que respeitam a quantização do firmware da bateria — uma sessão sem queda medida é relatada como *sem queda medida*, nunca como prova de consumo zero.
+- **Diário de uso ativo da bateria** — sessões do momento em que o carregador é desligado até ser reconectado, com tempo total/ativo/em suspensão/não observado, contexto por minuto de watts, brilho, CPU, aplicativo em primeiro plano e modo de energia, e taxas ponderadas de descarga ativa. A atribuição de capacidade é deliberadamente conservadora: lacunas de cobertura e cadeias de minutos que cruzam suspensão são excluídas em vez de virarem medições falsas de watts por aplicativo ou modo.
 - **Guardião de suspensão** — opcionalmente escalona uma suspensão longa e sem supervisão para hibernação: temporizadores de ativação de uso único armados ao entrar em suspensão, veto por presença do usuário, supressão de loop de ativação e restauração exata da política original de `RTCWAKE` quando o recurso é totalmente desativado.
 - **Correções de um clique** — ativar hibernação, alternar a Inicialização rápida, `PlatformAoAcOverride` onde ele realmente se aplica — cada uma com detecção de capacidade, um consentimento interativo de UAC e rollback exato por configuração. Limites de hardware (consumo com a máquina totalmente desligada, carregamento somente a 12 V) são *explicados na interface* em vez de sugeridos como corrigíveis.
 
@@ -76,7 +77,7 @@ Tudo acima está presente no build atual. Os mecanismos exatos, as evidências n
 
 ## Download e instalação (Windows)
 
-As versões são distribuídas com um instalador [Inno Setup](https://jrsoftware.org/), por exemplo `minibook-toolkit-0.18.1-setup.exe`. Ele instala apenas para o usuário atual — sem direitos de administrador, sem aviso de UAC:
+As versões são distribuídas com um instalador [Inno Setup](https://jrsoftware.org/), por exemplo `minibook-toolkit-0.19.0-setup.exe`. Ele instala apenas para o usuário atual — sem direitos de administrador, sem aviso de UAC:
 
 - arquivos em `%LOCALAPPDATA%\Programs\minibook-toolkit`,
 - um atalho no Menu Iniciar em `Programs\MiniBook Toolkit`,
