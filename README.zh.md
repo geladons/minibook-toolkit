@@ -16,7 +16,7 @@
 
 ## 状态
 
-净室（clean-room）实现，`0.19.0`，MIT 许可证，不含任何第三方产品代码或资源。Windows 是主要测试平台——在一台真实日常使用的 CHUWI MiniBook X（Intel U300）上开发并验证，每一项外部可观测的测量都记录在 [`AGENT_LOG.md`](AGENT_LOG.md) 中。Linux 后端基于 `power-profiles-daemon` 实现并通过编译检查，但尚未在实体 Linux 硬件上运行。**524 个自动化测试全部通过。** 0.19.0 安装程序已在运行中的程序副本上验证。
+净室（clean-room）实现，`0.19.0`，MIT 许可证，不含任何第三方产品代码或资源。Windows 是主要测试平台——在一台真实日常使用的 CHUWI MiniBook X（Intel U300）上开发并验证，每一项外部可观测的测量都记录在 [`AGENT_LOG.md`](AGENT_LOG.md) 中。Linux 后端基于 `power-profiles-daemon` 实现并通过编译检查，但尚未在实体 Linux 硬件上运行。**527 个自动化测试全部通过。** 0.19.0 安装程序已在运行中的程序副本上验证。
 
 ## 截图
 

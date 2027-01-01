@@ -16,7 +16,7 @@
 
 ## Status
 
-Clean-room implementation, `0.19.0`, MIT-licensed, no third-party product code or assets. Windows is the primary tested platform — developed and validated on a real CHUWI MiniBook X (Intel U300) daily driver, with every externally observable measurement recorded in [`AGENT_LOG.md`](AGENT_LOG.md). The Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not yet run on physical Linux hardware. **524 automated tests passed.** The 0.19.0 installer was tested over a running copy of the app.
+Clean-room implementation, `0.19.0`, MIT-licensed, no third-party product code or assets. Windows is the primary tested platform — developed and validated on a real CHUWI MiniBook X (Intel U300) daily driver, with every externally observable measurement recorded in [`AGENT_LOG.md`](AGENT_LOG.md). The Linux backend is implemented against `power-profiles-daemon` and compile-checked, but has not yet run on physical Linux hardware. **527 automated tests passed.** The 0.19.0 installer was tested over a running copy of the app.
 
 ## Screenshots
 

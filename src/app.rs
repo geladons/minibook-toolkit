@@ -1157,6 +1157,35 @@ impl ToolkitApp {
         }
     }
 
+    /// Rebuild a missing shell registration after the recovery worker wakes us.
+    /// The worker probes cheaply in the background; this second probe immediately
+    /// before the rebuild prevents a delayed duplicate request from deleting a
+    /// registration that recovered in the meantime. Validation safe mode is
+    /// excluded because multiple validation/production instances make shell
+    /// registration ownership ambiguous by design.
+    fn recover_tray_registration(&mut self) {
+        #[cfg(windows)]
+        {
+            if crate::config::validation_safe_mode() {
+                return;
+            }
+            let guid = crate::tray::effective_tray_icon_guid();
+            if crate::tray::shell_registration_present(guid) {
+                return;
+            }
+            if let Some(tray) = &mut self.tray {
+                crate::logging::log_line("tray shell registration still missing; rebuilding");
+                if let Err(err) = tray.recover_registration() {
+                    crate::logging::log_line(&format!("tray registration rebuild failed: {err}"));
+                }
+            } else {
+                crate::logging::log_line(
+                    "tray registration recovery requested while controller is absent",
+                );
+            }
+        }
+    }
+
     fn process_command(&mut self, ctx: &egui::Context, command: TrayCommand) {
         match command {
             TrayCommand::SetMode(mode) => self.apply_mode(mode),
@@ -1166,6 +1195,7 @@ impl ToolkitApp {
             TrayCommand::ToggleWidget => self.set_widget_visible(ctx, !self.widget.visible),
             TrayCommand::OpenSettings => self.open_control_center(ctx),
             TrayCommand::OpenNativeMenu => self.open_native_menu(ctx),
+            TrayCommand::RecoverRegistration => self.recover_tray_registration(),
             TrayCommand::ToggleAutostart => self.toggle_autostart(),
             TrayCommand::ToggleAgentMode => self.set_agent_mode(!self.store.config.agent_mode),
             TrayCommand::ToggleKeepScreenOn => {

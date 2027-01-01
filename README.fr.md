@@ -16,7 +16,7 @@
 
 ## État
 
-Implémentation clean-room, `0.19.0`, sous licence MIT, sans code ni ressources provenant de produits tiers. Windows est la principale plateforme testée — développement et validation ont été réalisés sur un vrai CHUWI MiniBook X (Intel U300) utilisé quotidiennement, et chaque mesure observable depuis l'extérieur est consignée dans [`AGENT_LOG.md`](AGENT_LOG.md). Le backend Linux est implémenté contre `power-profiles-daemon` et vérifié à la compilation, mais n'a pas encore été exécuté sur du matériel Linux physique. **524 tests automatisés réussis.** L'installeur 0.19.0 a été testé sur une copie de l'application en cours d'exécution.
+Implémentation clean-room, `0.19.0`, sous licence MIT, sans code ni ressources provenant de produits tiers. Windows est la principale plateforme testée — développement et validation ont été réalisés sur un vrai CHUWI MiniBook X (Intel U300) utilisé quotidiennement, et chaque mesure observable depuis l'extérieur est consignée dans [`AGENT_LOG.md`](AGENT_LOG.md). Le backend Linux est implémenté contre `power-profiles-daemon` et vérifié à la compilation, mais n'a pas encore été exécuté sur du matériel Linux physique. **527 tests automatisés réussis.** L'installeur 0.19.0 a été testé sur une copie de l'application en cours d'exécution.
 
 ## Captures d'écran
 

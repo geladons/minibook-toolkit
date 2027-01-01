@@ -12,25 +12,142 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 /// and across the icon re-creations described below.
 pub(crate) const TRAY_ICON_GUID: u128 = 0x6a6e39f4a3a947f2b74a8d7680bb51d1;
 
-/// Effective shell identity. Release builds always use the fixed product GUID.
-/// Debug builds accept a hex override strictly as a development/validation
-/// hook so a dev instance can coexist with an installed production instance
-/// without fighting over the same shell registration; the override is ignored
-/// entirely in release binaries.
+/// Shared identity for validation instances. Windows GUID registration is not
+/// merely per-process: a second live process cannot add the same GUID, and the
+/// shell also binds registration state to the registering binary path. A
+/// validation instance beside production must therefore never default to the
+/// production identity. This fixed validation-only GUID keeps ordinary
+/// validation isolated in every build flavor; parallel validation instances
+/// still need the explicit override below.
+const VALIDATION_TRAY_ICON_GUID: u128 = 0x5f0d3a1c9b2e48f0a6c7d8e9f0a1b2c3;
+
+fn parse_tray_guid_override(text: &str) -> Option<u128> {
+    let hex = text
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    u128::from_str_radix(hex, 16).ok()
+}
+
+/// Effective shell identity. Production always uses the fixed product GUID.
+/// Validation safe mode uses the separate validation GUID in release binaries
+/// too: release-shaped validation is exactly the path that otherwise runs
+/// beside production and can steal the production shell registration. The hex
+/// override remains available to every validation flavor for the rare
+/// multi-validation case, and to debug development launches as before; it is
+/// ignored in release production binaries.
 pub(crate) fn effective_tray_icon_guid() -> u128 {
+    let override_value = std::env::var("MINIBOOK_TOOLKIT_TRAY_GUID")
+        .ok()
+        .and_then(|text| parse_tray_guid_override(&text));
     #[cfg(debug_assertions)]
-    {
-        if let Ok(text) = std::env::var("MINIBOOK_TOOLKIT_TRAY_GUID") {
-            let hex = text
-                .trim()
-                .trim_start_matches("0x")
-                .trim_start_matches("0X");
-            if let Ok(value) = u128::from_str_radix(hex, 16) {
-                return value;
-            }
+    if let Some(value) = override_value {
+        return value;
+    }
+    if crate::config::validation_safe_mode() {
+        if let Some(value) = override_value {
+            return value;
         }
+        return VALIDATION_TRAY_ICON_GUID;
     }
     TRAY_ICON_GUID
+}
+
+/// Best-effort removal of a previous shell registration before the first add.
+///
+/// Windows keys a GUID-registered notification icon by the GUID rather than by
+/// the current `(hwnd, uID)` pair. Upstream Windows-shell practitioners report
+/// that a crash/restart can leave the previous registration attached to the
+/// dead process, in which case a plain re-add fails until that registration is
+/// deleted. That is not the only possible failure — a live second process or
+/// a transiently refusing shell can also make the add fail — so this cleanup
+/// is deliberately paired with the bounded recovery worker below rather than
+/// treated as a complete explanation.
+///
+/// The normal production path is protected by the single-instance mutex before
+/// it reaches this point, so deleting the fixed GUID here cannot remove a live
+/// production peer's icon. Validation safe mode is the deliberate
+/// multi-instance exception and must not perform this cleanup.
+#[cfg(windows)]
+fn predelete_stale_shell_registration(guid: u128) {
+    if crate::config::validation_safe_mode() {
+        return;
+    }
+    use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_GUID, NIM_DELETE, NOTIFYICONDATAW};
+
+    let data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        uFlags: NIF_GUID,
+        guidItem: windows::core::GUID::from_u128(guid),
+        ..Default::default()
+    };
+    let removed = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) }.as_bool();
+    if removed {
+        crate::logging::log_line("tray startup: removed stale shell registration before re-add");
+    }
+}
+
+/// Whether the shell can currently locate a registration for this GUID. The
+/// API intentionally does not expose ownership. Production relies on the
+/// single-instance mutex plus validation-GUID separation; validation recovery
+/// is disabled because ownership would be ambiguous there.
+#[cfg(windows)]
+pub(crate) fn shell_registration_present(guid: u128) -> bool {
+    use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+
+    let data = NOTIFYICONIDENTIFIER {
+        cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        guidItem: windows::core::GUID::from_u128(guid),
+        ..Default::default()
+    };
+    unsafe { Shell_NotifyIconGetRect(&data) }.is_ok()
+}
+
+/// Bounded recovery cadence after a missing initial registration. The first
+/// probes catch the common Explorer-not-ready/transient shell window quickly;
+/// the later sparse probes cover a shell that stays unhealthy through early
+/// startup without creating a permanent high-frequency poller. Total runtime
+/// is bounded at about ninety minutes. Explorer restart recovery remains event
+/// driven through the tray-icon crate's `TaskbarCreated` handler.
+#[cfg(windows)]
+const REGISTRATION_RECOVERY_DELAYS_SECS: [u64; 12] =
+    [1, 3, 8, 15, 30, 60, 120, 300, 600, 900, 1800, 1800];
+
+#[cfg(windows)]
+fn spawn_registration_recovery(
+    egui_ctx: eframe::egui::Context,
+    command_sender: mpsc::Sender<TrayCommand>,
+    guid: u128,
+) {
+    if crate::config::validation_safe_mode() {
+        return;
+    }
+    let spawn_result = std::thread::Builder::new()
+        .name("minibook-toolkit-tray-recovery".to_owned())
+        .spawn(move || {
+            for delay_secs in REGISTRATION_RECOVERY_DELAYS_SECS {
+                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+                if shell_registration_present(guid) {
+                    return;
+                }
+                crate::logging::log_line(
+                    "tray shell registration missing; requesting registration rebuild",
+                );
+                if command_sender
+                    .send(TrayCommand::RecoverRegistration)
+                    .is_err()
+                {
+                    return;
+                }
+                egui_ctx.request_repaint();
+            }
+            crate::logging::log_line(
+                "tray shell registration recovery exhausted; tray icon remains unavailable",
+            );
+        });
+    if let Err(err) = spawn_result {
+        crate::logging::log_line(&format!("tray recovery worker spawn failed: {err}"));
+    }
 }
 
 /// Physical Shift state at the instant of the tray click. egui/winit modifier
@@ -93,6 +210,9 @@ pub enum TrayCommand {
     /// Physical pixel rect of the tray icon as delivered with either click
     /// event — fallback anchor for the panel and tray-monitor selection.
     TrayClickRect { x: f64, y: f64, w: f64, h: f64 },
+    /// Internal recovery-worker request after the shell reports no registration.
+    /// Never represented in a menu.
+    RecoverRegistration,
     About,
     Exit,
 }
@@ -431,6 +551,16 @@ impl TrayController {
         let _ = self.recreate(mode);
     }
 
+    /// Rebuild after the startup registration probe found no shell-visible
+    /// registration. `tray-icon` intentionally swallows the initial `NIM_ADD`
+    /// result so applications can start before Explorer; that design needs an
+    /// owner outside the crate when the transient shell window lasts longer
+    /// than one startup. The caller performs the authoritative shell probe
+    /// immediately before invoking this rebuild.
+    pub fn recover_registration(&mut self) -> Result<(), String> {
+        self.recreate(self.mode)
+    }
+
     /// Delete+add cycle of the tray registration. On Windows this is required
     /// even for mode refreshes (see `update_mode`); on every platform it is
     /// the only correct way to rebuild menu item strings after a language
@@ -542,7 +672,11 @@ pub fn create_tray(
     lang: Lang,
     command_sender: mpsc::Sender<TrayCommand>,
 ) -> Result<TrayController, String> {
-    install_event_handlers(egui_ctx, command_sender);
+    install_event_handlers(egui_ctx.clone(), command_sender.clone());
+    #[cfg(windows)]
+    let shell_guid = effective_tray_icon_guid();
+    #[cfg(windows)]
+    predelete_stale_shell_registration(shell_guid);
 
     let prepared = PreparedTray::build(
         initial_mode,
@@ -554,6 +688,8 @@ pub fn create_tray(
         lang,
     )?;
     let parts = prepared.register(initial_mode, lang)?;
+    #[cfg(windows)]
+    spawn_registration_recovery(egui_ctx, command_sender, shell_guid);
 
     Ok(TrayController {
         parts: Some(parts),
@@ -703,5 +839,35 @@ mod tests {
             click_command(MouseButton::Right, MouseButtonState::Down, false),
             None
         );
+    }
+
+    #[test]
+    fn validation_tray_identity_is_distinct_from_production() {
+        assert_ne!(VALIDATION_TRAY_ICON_GUID, TRAY_ICON_GUID);
+    }
+
+    #[test]
+    fn tray_guid_override_parser_accepts_hex_and_rejects_garbage() {
+        assert_eq!(
+            parse_tray_guid_override("0x6a6e39f4a3a947f2b74a8d7680bb51d1"),
+            Some(TRAY_ICON_GUID)
+        );
+        assert_eq!(
+            parse_tray_guid_override(" 5f0d3a1c9b2e48f0a6c7d8e9f0a1b2c3 "),
+            Some(VALIDATION_TRAY_ICON_GUID)
+        );
+        assert_eq!(parse_tray_guid_override("not-a-guid"), None);
+        assert_eq!(parse_tray_guid_override(""), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registration_recovery_backoff_is_early_sparse_and_bounded() {
+        assert_eq!(REGISTRATION_RECOVERY_DELAYS_SECS[0], 1);
+        assert!(REGISTRATION_RECOVERY_DELAYS_SECS
+            .windows(2)
+            .all(|pair| pair[1] >= pair[0]));
+        let total: u64 = REGISTRATION_RECOVERY_DELAYS_SECS.iter().sum();
+        assert!(total <= 2 * 60 * 60 + 60);
     }
 }

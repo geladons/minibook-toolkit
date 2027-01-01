@@ -16,7 +16,7 @@
 
 ## Status
 
-Clean-Room-Implementierung von Grund auf, `0.19.0`, MIT-lizenziert, ohne fremden Code oder fremde Assets. Windows ist die primäre, verifizierte Plattform: Entwicklung und Validierung erfolgten auf einem realen, alltäglich genutzten CHUWI MiniBook X (Intel U300), und jede extern beobachtbare Messung ist in [`AGENT_LOG.md`](AGENT_LOG.md) dokumentiert. Das Linux-Backend ist gegen `power-profiles-daemon` implementiert und kompiliert geprüft, wurde aber noch nicht auf physischer Linux-Hardware ausgeführt. **524 automatisierte Tests bestanden.** Der 0.19.0-Installer wurde über einer laufenden Kopie der App getestet.
+Clean-Room-Implementierung von Grund auf, `0.19.0`, MIT-lizenziert, ohne fremden Code oder fremde Assets. Windows ist die primäre, verifizierte Plattform: Entwicklung und Validierung erfolgten auf einem realen, alltäglich genutzten CHUWI MiniBook X (Intel U300), und jede extern beobachtbare Messung ist in [`AGENT_LOG.md`](AGENT_LOG.md) dokumentiert. Das Linux-Backend ist gegen `power-profiles-daemon` implementiert und kompiliert geprüft, wurde aber noch nicht auf physischer Linux-Hardware ausgeführt. **527 automatisierte Tests bestanden.** Der 0.19.0-Installer wurde über einer laufenden Kopie der App getestet.
 
 ## Screenshots
 

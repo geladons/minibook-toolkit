@@ -16,7 +16,7 @@
 
 ## Status
 
-Implementação clean-room do zero, `0.19.0`, licenciada sob MIT, sem código ou recursos de produtos de terceiros. Windows é a plataforma principal testada — desenvolvido e validado em um CHUWI MiniBook X (Intel U300) real usado diariamente, com cada medição observável externamente registrada em [`AGENT_LOG.md`](AGENT_LOG.md). O backend de Linux está implementado contra `power-profiles-daemon` e passa por verificação de compilação, mas ainda não foi executado em hardware Linux físico. **524 testes automatizados aprovados.** O instalador 0.19.0 foi testado sobre uma cópia do aplicativo em execução.
+Implementação clean-room do zero, `0.19.0`, licenciada sob MIT, sem código ou recursos de produtos de terceiros. Windows é a plataforma principal testada — desenvolvido e validado em um CHUWI MiniBook X (Intel U300) real usado diariamente, com cada medição observável externamente registrada em [`AGENT_LOG.md`](AGENT_LOG.md). O backend de Linux está implementado contra `power-profiles-daemon` e passa por verificação de compilação, mas ainda não foi executado em hardware Linux físico. **527 testes automatizados aprovados.** O instalador 0.19.0 foi testado sobre uma cópia do aplicativo em execução.
 
 ## Capturas de tela
 
