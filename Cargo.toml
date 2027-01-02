@@ -25,7 +25,10 @@ toml = { version = "1.2", default-features = false, features = ["std", "serde", 
 # The pure-Rust KSNI backend is used on Linux so the crate can compile without GTK development libraries.
 tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
 # egui/eframe with the lightweight OpenGL backend. WGPU and clipboard integrations
-# are deliberately disabled to keep download size, build time and binary size down.
+# are deliberately disabled to keep download size, build time, runtime memory and
+# GPU cost down. The wgpu/DX12 migration was live-validated and rejected because
+# it was dramatically more expensive while still failing across a display-adapter
+# restart.
 # `accesskit` is REQUIRED since round 6 (validation defect D5): without it the
 # widget, panel and settings window are invisible to screen readers — measured
 # UIA DescendantCount was 0. The cost is one small pure-Rust dependency tree.
@@ -83,6 +86,9 @@ windows = { version = "0.62.2", default-features = false, features = [
 # to SCM (including power events), so hand-rolling the service-control
 # dispatcher would add risk rather than remove it.
 windows-service = "0.8.1"
+# Same winit version as eframe. Used only to read the root HWND when preparing
+# transparent-window presentation; default features stay off.
+winit = { version = "0.30.13", default-features = false }
 
 [profile.release]
 # The UI is event-driven and computationally trivial, so optimize for size rather than peak speed.

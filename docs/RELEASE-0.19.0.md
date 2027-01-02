@@ -21,6 +21,14 @@
 - Short sessions remain visible as activity but are excluded from the weighted rate baseline until at least ten minutes of measured contiguous active drop exists.
 - The power timeline uses fixed wall-clock minute slots. Missing minutes stay missing instead of being interpolated, and the visible window adapts to the actual session span up to ninety minutes.
 
+## Transparent-window hardening and the rejected wgpu migration
+
+- Transparent Windows windows now replace the shared Win32 window-class background brush with the stock black brush once at startup. On the blur-behind transparent windows used by the widget this makes the legacy GDI redirection surface harmless instead of letting it appear as a white backing sheet after compositor trouble. The change is presentation-local and does not alter global Windows or registry state.
+- A complete wgpu/DX12 DirectComposition candidate was implemented and live-measured, but it is deliberately **not** shipped. In the live settings-window arrangement the candidate used about 261 MB private memory and 157 MB local GPU memory versus about 115 MB private and 31 MB GPU memory for the same glow UI. A ten-second CPU-delta sample also cost 1.781 CPU-seconds for the wgpu instance versus 0.078–0.344 CPU-seconds across the glow instances. These are machine-specific measurements, not universal constants, but the gap is structural enough to matter for a battery utility.
+- The decisive reliability test was a controlled Intel display-adapter disable/enable cycle. The DX12 candidate logged `0x887A0005` (`device instance suspended`) and then panicked inside egui-wgpu while allocating an index staging buffer; the process exited. The glow instances remained alive, although external adapter restarts can still corrupt their presentation — exactly why controlled Toolkit display operations continue to use the phoenix exit/relaunch design instead of pretending any renderer survives driver teardown in-process.
+- Vulkan was measured because it was much cheaper at the pure-device baseline (about 41–46 MB private and 10–15 MB GPU versus about 111–115 MB private and 76–80 MB GPU for DX12), but the eframe/Vulkan probe rendered black surfaces on this Intel driver. It is not a viable fallback here.
+- Multiple short API-initiated sleep/resume cycles did **not** reproduce the original post-resume white-sheet wedge in either glow or DX12. Therefore the migration had no proven sleep benefit either. The production renderer remains glow/OpenGL; wgpu is not compiled into the shipped artifact.
+
 ## Tray registration resilience
 
 - The first simple explanation — every force-kill leaves a dead GUID registration — was deliberately not kept as doctrine. A controlled harness showed Windows cleaning the registration in at least the ordinary force-kill case, and a successful GUID-only `NIM_DELETE` is not proof of a dead registration because it also deletes a live icon. Upstream Windows-shell practitioners still document crash/restart cases where deletion is required, so production startup retains a best-effort pre-delete guarded by the single-instance mutex.
@@ -39,8 +47,10 @@
 - Populated journal snapshot loads were normally in the low single-digit milliseconds (about 0.3–6.4 ms in steady state; cold post-restart loads reached 12.2/29.8 ms in the validation log).
 - The exact installer artifact below was tested over a running copy of the same build: exit 0, the running process terminated, both installed executable payloads matched the release hashes byte-for-byte, the configuration file hash was unchanged by installation, and the updated application restarted successfully. Silent installation intentionally skips post-install launch, so the updated copy was started explicitly after validation.
 - Live tray recovery validation then used the production shell GUID externally. The initial registration probe succeeded 4.33 seconds after launch at rectangle `711,1830,766,1920`; a GUID-only `NIM_DELETE` removed it, after which `Shell_NotifyIconGetRect` immediately returned `0x80004005`; the rebuilt registration was probeable again 1.21 seconds later at the same rectangle while the application remained running. The production log contained both expected lines: `tray shell registration missing; requesting registration rebuild` and `tray shell registration still missing; rebuilding`.
+- Transparent-window validation used a bright magenta/green backing. The final glow build logged `transparent-window setup: black class brush applied`, and the widget rendered its normal rounded translucent surface over that backing. During repeated validation launches the root sometimes first appeared as only its shadow/transparent shell until another UI surface or compositor activity forced a repaint; this remains an honest startup/compositor artifact to watch rather than proof that the black brush fixes the original wedge. Final release validation memory was approximately 109–112 MB private and 31 MB local GPU memory for the visible widget instance.
+- Update-over-running validation was repeated on the final artifact below after the transparency hardening: installer exit 0, the running GUI process terminated, no GUI process remained immediately after installation, both installed payload hashes matched byte-for-byte, the production configuration SHA-256 remained `72CDF61AA22B22C51DD6478CE80AD9BE888488ABC85A550FAC39F070D7071136`, and the updated application was restarted successfully.
 - Validation-GUID isolation was also checked live with a debug validation-safe-mode instance beside production: the production GUID and validation GUID were simultaneously probeable at distinct rectangles (`711,1830,766,1920` and `503,1707,553,1757`). After the validation process stopped, its registration disappeared while the production registration remained probeable.
-- Post-update read-only hardware IPC still reached the already deployed 0.18.0 hardware service: protocol 1, all prerequisite capabilities available, live telemetry present (CPU package 44.0 °C, EC CPU 46 °C, fan 3325 rpm at raw duty 46, package power approximately 5.19 W), firmware automatic fan control unchanged, and RAPL writes still correctly refused while ThrottleStop is running. No fan, RAPL, machine-power or hardware-service behavior changed in this release.
+- Post-update read-only hardware IPC still reached the already deployed 0.18.0 hardware service after the final artifact installation: protocol 1, all prerequisite capabilities available, live telemetry present (CPU package 53.0 °C, EC CPU 55 °C, fan 3667 rpm at raw duty 46), firmware automatic fan control unchanged, and RAPL writes still correctly refused while ThrottleStop is running. No fan, RAPL, machine-power or hardware-service behavior changed in this release.
 
 ## Agent-mode sleep investigation
 
@@ -48,13 +58,13 @@ The 35-second sleep inside validation was investigated because Agent mode was en
 
 ## Windows installer
 
-`minibook-toolkit-0.19.0-setup.exe` (4,333,846 bytes)
+`minibook-toolkit-0.19.0-setup.exe` (4,333,822 bytes)
 
-SHA-256: `27FB576957E0B3E269606B37E810E517986A3011EEDACAB7BE9F17BE7831E3C1`
+SHA-256: `5E1623195ACCA7D8547652EC105A5F3CE4C7C1A7FBB00860A918B4F79FA4A7C6`
 
 Payload SHA-256:
 
-- `minibook-toolkit.exe` (6,700,032 bytes): `E3C64D80AD37463645FFF610DD611051AAD45389823D72BBCE184F99C1335D26`
-- `minibook-toolkit-hw.exe` (720,896 bytes): `51FAA0558BB013973BA12D19E2EFB71CCD8F2097997A2866A53F7E6180ECBA7E`
+- `minibook-toolkit.exe` (6,701,056 bytes): `73FE8131D528ABD7304CC299EDA9D889195359498BF6CFC41D0616E4D70EBC12`
+- `minibook-toolkit-hw.exe` (720,896 bytes): `8A4146C698AFD099CC015A2911297F57ADE1F7B8FB9A05427528E3ADA976C55E`
 
-The installer is unsigned, so SmartScreen may warn. It installs only for the current user and does not itself install or update the already deployed privileged hardware service runtime image. Settings can offer the explicit repair/update service path when appropriate.
+The installer is unsigned, so SmartScreen may warn. On machines where Smart App Control is in enforcement mode the unsigned installer may instead be blocked outright; that is a known distribution limitation, not something the installer attempts to bypass. It installs only for the current user and does not itself install or update the already deployed privileged hardware service runtime image. Settings can offer the explicit repair/update service path when appropriate.

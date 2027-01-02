@@ -665,6 +665,8 @@ impl ToolkitApp {
         store: ConfigStore,
         backend_result: Result<Arc<dyn PowerBackend>, String>,
     ) -> Result<Self, String> {
+        #[cfg(windows)]
+        crate::transparency::prepare_transparent_window_class(cc);
         cc.egui_ctx.set_visuals(dark_visuals());
         crate::fonts::install(&cc.egui_ctx);
         let (backend, backend_error) = match backend_result {

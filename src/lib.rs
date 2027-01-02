@@ -17,6 +17,7 @@ pub mod displayctl;
 pub mod guardui;
 pub mod phoenix;
 pub mod refreshguard;
+pub mod transparency;
 pub mod displayunlock;
 pub mod displayguard;
 pub mod ecproto;
